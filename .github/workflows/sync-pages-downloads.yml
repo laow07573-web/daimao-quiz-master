@@ -1,0 +1,51 @@
+name: Sync Release Downloads to GitHub Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to mirror into gh-pages/downloads/'
+        required: true
+        default: 'v2.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout gh-pages
+        uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          fetch-depth: 1
+
+      - name: Mirror release assets and verify SHA-256
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p downloads
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            [ -z "$line" ] && continue
+            name="${line#*  }"
+            echo "Downloading ${name} from ${TAG}..."
+            curl -fsSL --retry 3 --retry-delay 2 -o "downloads/${name}" \
+              "https://github.com/${REPO}/releases/download/${TAG}/${name}"
+          done < downloads/SHA256SUMS.txt
+          (cd downloads && sha256sum -c SHA256SUMS.txt)
+          ls -lh downloads/
+
+      - name: Commit orphan gh-pages and push
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout --orphan gh-pages-next
+          git add -A
+          git commit -m "site: 猫卷官网 ${{ inputs.tag }}（GitHub Pages 同源直下）"
+          git branch -M gh-pages
+          git push --force origin gh-pages
