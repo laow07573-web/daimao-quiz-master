@@ -1,4 +1,4 @@
-﻿import 'dart:io';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -156,7 +156,8 @@ void main() {
     expect(find.text('年度坚持'), findsOneWidget);
     expect(find.text('近一年趋势'), findsOneWidget);
     expect(find.text('正确率排行'), findsOneWidget);
-    expect(find.text('错题统计'), findsOneWidget);
+    // v1.31：文案改为「到期与复习」口径（原「错题统计」与查询口径不符）
+    expect(find.text('到期与复习'), findsOneWidget);
 
     // 2. 周期切换（本周/本月/全部）无异常（切周期内部查 DB，走 runAsync）
     //    注意：先做顶部交互再滚到底部，否则标签会被滚出视口

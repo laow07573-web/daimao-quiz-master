@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../services/app_state.dart';
 import '../services/database_service.dart';
+import '../services/sync/sync_engine.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
 import '../utils/responsive.dart';
@@ -53,33 +57,69 @@ class _BackupScreenState extends State<BackupScreen> {
         '${suffix.isEmpty ? '' : '_$suffix'}.db';
     final path = '${dir.path}/$name';
 
-    if (mounted) setState(() => _status = '正在导出…');
-    final err = await DatabaseService.instance.exportBackup(
-      path,
-      includeApiKey: choice == _ExportMode.withApiKey,
-      password: password,
-    );
-    if (err != null) {
+    var shared = false;
+    try {
+      if (mounted) setState(() => _status = '正在导出…');
+      final err = await DatabaseService.instance.exportBackup(
+        path,
+        includeApiKey: choice == _ExportMode.withApiKey,
+        password: password,
+      );
+      if (err != null) {
+        if (!mounted) return;
+        setState(() => _status = '导出失败: $err');
+        return;
+      }
       if (!mounted) return;
-      setState(() => _status = '导出失败: $err');
+      setState(() => _status = choice == _ExportMode.withApiKey
+          ? '已导出（含 API Key，口令加密）。请牢记口令，丢失无法恢复。'
+          : '已导出（不含 API Key）。');
+      try {
+        await Share.shareXFiles([XFile(path)], subject: '猫卷数据库备份');
+        shared = true;
+      } catch (e) {
+        // 分享失败不再静默
+        if (!mounted) return;
+        setState(() => _status = '分享失败: $e');
+      }
+    } finally {
+      // 导出的备份（整库：题库 + 刷题记录 + 错题与批注，含 Key 时才是密文）
+      // 不能留在临时目录里：成功与失败路径都要清，与导入侧「解密出的明文副本
+      // 用完即删」（DatabaseService.importBackup 的 finally）同一口径。
+      _disposeTempExport(path, afterShare: shared);
+    }
+  }
+
+  /// 分享成功后延迟清理的宽限时长：留出分享目标读盘的时间。
+  static const Duration _cleanupGrace = Duration(seconds: 5);
+
+  /// 清掉导出的临时备份文件。
+  ///
+  /// [afterShare] 为 true 表示文件已经交给系统分享面板，**不能立刻删**：
+  /// Android 上 share_plus 会先把文件复制进自己的 cache/share_plus 再投递
+  /// 意图，删原件是安全的；但 Windows/Linux 的分享 UI 直接持有这个路径，
+  /// 接收方可能在 shareXFiles 返回之后才读盘——所以成功路径留
+  /// [_cleanupGrace] 再删，失败路径立即删（那时文件没被分享出去）。
+  void _disposeTempExport(String path, {required bool afterShare}) {
+    void remove() {
+      try {
+        final f = File(path);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {
+        // 清不掉也不影响导出结果：临时目录由系统回收，下次导出会换个新名字
+      }
+    }
+
+    if (!afterShare) {
+      remove();
       return;
     }
-    if (!mounted) return;
-    setState(() => _status = choice == _ExportMode.withApiKey
-        ? '已导出（含 API Key，口令加密）。请牢记口令，丢失无法恢复。'
-        : '已导出（不含 API Key）。');
-    try {
-      await Share.shareXFiles([XFile(path)], subject: '猫卷数据库备份');
-    } catch (e) {
-      // 分享失败不再静默
-      if (!mounted) return;
-      setState(() => _status = '分享失败: $e');
-    }
+    Timer(_cleanupGrace, remove);
   }
 
   /// 选择导出模式；返回 null 表示用户取消。
   Future<_ExportMode?> _askExportMode() {
-    return showDialog<_ExportMode>(
+    return showMaoDialog<_ExportMode>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('导出数据库备份'),
@@ -108,32 +148,34 @@ class _BackupScreenState extends State<BackupScreen> {
     final c1 = TextEditingController();
     final c2 = TextEditingController();
     String? error;
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setInner) => AlertDialog(
           title: const Text('设置备份口令'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                '导入这个备份时需要输入同一口令。口令丢失则备份无法恢复，请自行记牢。',
-                style: TextStyle(fontSize: 13),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: c1,
-                obscureText: true,
-                decoration:
-                    InputDecoration(labelText: '备份口令', errorText: error),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: c2,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: '再输入一次'),
-              ),
-            ],
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '导入这个备份时需要输入同一口令。口令丢失则备份无法恢复，请自行记牢。',
+                  style: TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: c1,
+                  obscureText: true,
+                  decoration:
+                      InputDecoration(labelText: '备份口令', errorText: error),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: c2,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '再输入一次'),
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -224,11 +266,33 @@ class _BackupScreenState extends State<BackupScreen> {
         return;
       }
       setState(() => _importStatus = '正在导入…');
+      AppState? appState;
+      try {
+        appState = context.read<AppState>();
+      } catch (_) {}
+      final sync = SyncEngine.instance;
+      final wasSyncStarted = sync.started;
+      if (wasSyncStarted) {
+        try {
+          await sync.stop();
+        } catch (_) {}
+      }
       final err =
           await DatabaseService.instance.importBackup(path, password: password);
+      if (err == null && appState != null) {
+        try {
+          await appState.init();
+        } catch (_) {}
+      }
+      if (wasSyncStarted) {
+        try {
+          await sync.start(autoSync: appState?.settings.autoSync ?? false);
+        } catch (_) {}
+      }
       if (!mounted) return;
-      setState(() =>
-          _importStatus = err == null ? '数据库已替换，请重启App使数据生效。' : '导入失败: $err');
+      setState(() => _importStatus = err == null
+          ? (appState != null ? '数据库已恢复并重新加载，数据已生效。' : '数据库已替换，请重启App使数据生效。')
+          : '导入失败: $err');
     } catch (e) {
       if (!mounted) return;
       setState(
@@ -241,22 +305,24 @@ class _BackupScreenState extends State<BackupScreen> {
   /// 输入备份口令。返回 null 表示用户取消。
   Future<String?> _askImportPassword() async {
     final c = TextEditingController();
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('备份已加密'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('这个备份导出时设置了口令，请输入以继续。', style: TextStyle(fontSize: 13)),
-            const SizedBox(height: 12),
-            TextField(
-              controller: c,
-              obscureText: true,
-              autofocus: true,
-              decoration: const InputDecoration(labelText: '备份口令'),
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('这个备份导出时设置了口令，请输入以继续。', style: TextStyle(fontSize: 13)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: c,
+                obscureText: true,
+                autofocus: true,
+                decoration: const InputDecoration(labelText: '备份口令'),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(

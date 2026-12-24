@@ -4,6 +4,7 @@ import '../../models/question.dart';
 import '../../models/question_image.dart';
 import '../../services/theme_service.dart';
 import '../../utils/design_tokens.dart';
+import '../../utils/text_direction_helper.dart';
 import '../kit/mj_kit.dart';
 import '../kit/mj_rich_question_text.dart';
 
@@ -46,29 +47,38 @@ class QuizQuestionCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               MJTag(question.typeLabel, tone: MJTagTone.accent),
-              const Spacer(),
-              if (meta != null)
-                Flexible(
+              // P3-③：不用 Spacer + Flexible 把元信息挤到 1 行——空间不够时
+              // 允许换到第二行，而不是直接截断成省略号。
+              if (meta != null) ...[
+                const SizedBox(width: MaoSpace.sm),
+                Expanded(
                   child: Text(meta,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.right,
-                      style: MaoType.microStyle
-                          .copyWith(color: ac.textTertiary)),
+                      style:
+                          MaoType.microStyle.copyWith(color: ac.textTertiary)),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: MaoSpace.sm),
           Container(height: MaoLine.width, color: ac.border),
           const SizedBox(height: MaoSpace.sm),
           // v12 配图：图片是题目的一部分，随占位符位置内联在题干里
-          MjRichQuestionText(
+          // 撑满宽度确保阿拉伯语/希伯来语等 RTL 题干正确右对齐
+          SizedBox(
+            width: double.infinity,
+            child: MjRichQuestionText(
               text: question.title,
               images: question.images,
               style: MaoType.h3Style
-                  .copyWith(height: 1.65, color: ac.textPrimary)),
+                  .copyWith(height: 1.65, color: ac.textPrimary),
+            ),
+          ),
         ],
       ),
     );
@@ -79,7 +89,7 @@ class QuizQuestionCard extends StatelessWidget {
 ///
 /// Linear 式小方块选择器：未选中显示字母、选中显示勾；
 /// [state] 用于答后着色（正确/错误/中性）。
-class QuizOptionRow extends StatelessWidget {
+class QuizOptionRow extends StatefulWidget {
   const QuizOptionRow({
     super.key,
     required this.label,
@@ -105,90 +115,180 @@ class QuizOptionRow extends StatelessWidget {
   final List<QuestionImage> images;
 
   @override
+  State<QuizOptionRow> createState() => _QuizOptionRowState();
+}
+
+class _QuizOptionRowState extends State<QuizOptionRow> {
+  bool _hovered = false;
+  int _wrongShakeTick = 0;
+
+  @override
+  void didUpdateWidget(covariant QuizOptionRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != QuizOptionState.wrong &&
+        widget.state == QuizOptionState.wrong) {
+      _wrongShakeTick++;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final interactive = widget.onTap != null;
 
     // 答后状态优先决定配色；未判定时用选中态
     Color bg;
     Color bd;
     Color fg;
-    IconData? badge;
-    switch (state) {
+    bool? stampCheck;
+    Color? edgeColor;
+    switch (widget.state) {
       case QuizOptionState.correct:
         bg = ac.successSoft;
         bd = ac.success;
         fg = ac.success;
-        badge = Icons.check;
+        stampCheck = true;
+        edgeColor = ac.success;
       case QuizOptionState.wrong:
         bg = ac.dangerSoft;
         bd = ac.danger;
         fg = ac.danger;
-        badge = Icons.close;
+        stampCheck = false;
+        edgeColor = ac.danger;
       case QuizOptionState.answered:
         bg = ac.surfaceAlt;
         bd = ac.border;
         fg = ac.textTertiary;
       case QuizOptionState.neutral:
-        bg = selected ? ac.accentSoft : ac.surface;
-        bd = selected ? ac.accent : ac.border;
-        fg = selected ? ac.accent : ac.textPrimary;
-        badge = selected ? Icons.check : null;
+        bg = widget.selected ? ac.accentSoft : ac.surface;
+        bd = widget.selected
+            ? ac.accent
+            : (_hovered && interactive ? ac.textPrimary : ac.border);
+        fg = widget.selected ? ac.accent : ac.textPrimary;
+        stampCheck = widget.selected ? true : null;
+        if (_hovered && interactive && !widget.selected) {
+          edgeColor = ac.textPrimary;
+        }
     }
+
+    final stateDur = MaoMotion.effective(context, MaoMotion.stateChange);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: MaoSpace.xs - 2),
-      // 判定/选中是状态反馈：底色与描边两色一起过渡，直接跳变会「闪」一下。
-      // 动画放最外层、Material 透明叠在其上——水波纹才能盖在渐变底色之上可见
-      child: AnimatedContainer(
-        duration: MaoMotion.effective(context, MaoMotion.fast),
-        curve: MaoMotion.standard,
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: MaoRadius.controlBorder,
-          // 描边恒 1px：粗细随选中变化会让盒子在点击瞬间缩放 0.4px（视觉#5），
-          // 选中/判定的权重交给 soft 底色与徽标（对齐 MJChip 的做法）
-          border: Border.all(color: bd, width: MaoLine.width),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: MaoRadius.controlBorder,
-          child: InkWell(
-            onTap: onTap,
-            borderRadius: MaoRadius.controlBorder,
-            splashColor: ac.accent.withOpacity(0.06),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                  horizontal: MaoSpace.sm, vertical: MaoSpace.sm + 1),
-              child: Row(
+      child: MaoShake(
+        shakeKey: _wrongShakeTick > 0 ? _wrongShakeTick : null,
+        child: MaoPressScale(
+          enabled: interactive,
+          scale: 0.975,
+          child: MouseRegion(
+            onEnter: interactive ? (_) => setState(() => _hovered = true) : null,
+            onExit: interactive ? (_) => setState(() => _hovered = false) : null,
+            child: AnimatedContainer(
+              duration: stateDur,
+              curve: MaoMotion.standard,
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: ac.isTelemetry
+                    ? BorderRadius.circular(14)
+                    : MaoRadius.controlBorder,
+                // 描边恒 1px：粗细随选中变化会让盒子在点击瞬间缩放 0.4px（视觉#5），
+                // 选中/判定的权重交给 soft 底色与徽标（对齐 MJChip 的做法）
+                border: Border.all(color: bd, width: MaoLine.width),
+              ),
+              child: Stack(
+                fit: StackFit.passthrough,
                 children: [
-                  Container(
-                    width: 22,
-                    height: 22,
-                    decoration: BoxDecoration(
-                      color: badge != null ? bd : Colors.transparent,
-                      borderRadius: MaoRadius.chipBorder,
-                      border: Border.all(color: bd, width: 1.2),
-                    ),
-                    child: Center(
-                      child: badge != null
-                          // 徽标底是 success/danger/accent 实底，前景一律取语义
-                          // onAccent，不写死白色（浅色主题下白图标会消失）
-                          ? Icon(badge, size: 13, color: ac.onAccent)
-                          : Text(label,
-                              style: MaoType.number(MaoType.micro,
-                                      weight: FontWeight.w600)
-                                  .copyWith(color: ac.textTertiary)),
+                  Material(
+                    color: Colors.transparent,
+                    borderRadius: ac.isTelemetry
+                        ? BorderRadius.circular(14)
+                        : MaoRadius.controlBorder,
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: widget.onTap,
+                      borderRadius: ac.isTelemetry
+                          ? BorderRadius.circular(14)
+                          : MaoRadius.controlBorder,
+                      splashColor: ac.accent.withOpacity(0.06),
+                      highlightColor: ac.accent.withOpacity(0.03),
+                      hoverColor: Colors.transparent,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: MaoSpace.sm, vertical: MaoSpace.sm + 1),
+                        child: Directionality(
+                          textDirection: detectTextDirection(widget.text),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: AnimatedContainer(
+                                duration: stateDur,
+                                curve: MaoMotion.mechanical,
+                                width: 22,
+                                height: 22,
+                                decoration: BoxDecoration(
+                                  color: stampCheck != null
+                                      ? bd
+                                      : Colors.transparent,
+                                  borderRadius: ac.isTelemetry
+                                      ? BorderRadius.circular(6)
+                                      : MaoRadius.chipBorder,
+                                  border: Border.all(color: bd, width: 1.2),
+                                ),
+                                child: Center(
+                                  child: stampCheck != null
+                                      // 批改勾/叉以路径一笔绘出，前景取语义 onAccent
+                                      ? MaoStampMark(
+                                          isCheck: stampCheck,
+                                          color: ac.onAccent,
+                                          size: 13,
+                                        )
+                                      : FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          child: Text(widget.label,
+                                              style: MaoType.number(
+                                                      MaoType.micro,
+                                                      weight: FontWeight.w600)
+                                                  .copyWith(
+                                                      color: ac.textTertiary)),
+                                        ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: MaoSpace.sm),
+                            Expanded(
+                              child: MjRichQuestionText(
+                                  text: widget.text,
+                                  images: widget.images,
+                                  style: MaoType.bodyStyle
+                                      .copyWith(height: 1.45, color: fg)),
+                            ),
+                            if (widget.trailing != null) widget.trailing!,
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                  const SizedBox(width: MaoSpace.sm),
-                  Expanded(
-                    child: MjRichQuestionText(
-                        text: text,
-                        images: images,
-                        style: MaoType.bodyStyle
-                            .copyWith(height: 1.45, color: fg)),
-                  ),
-                  if (trailing != null) trailing!,
+                  // 左侧 2~3px 批改/聚焦导引条（不占布局宽，零抖动）
+                  if (edgeColor != null)
+                    Positioned(
+                      left: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: widget.state == QuizOptionState.neutral ? 2 : 3,
+                      child: IgnorePointer(
+                        child: MaoInkLine(
+                          axis: Axis.vertical,
+                          thickness:
+                              widget.state == QuizOptionState.neutral ? 2 : 3,
+                          color: edgeColor,
+                          alignment: Alignment.topCenter,
+                          duration: MaoMotion.stateChange,
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -230,8 +330,8 @@ class QuizViewAnalysisCard extends StatelessWidget {
           Icon(Icons.lightbulb_outline, color: ac.accent, size: 17),
           const SizedBox(width: MaoSpace.xs),
           Text(exampleOnly ? '查看示例解析' : '查看AI解析',
-              style: MaoType.h3Style.copyWith(
-                  fontWeight: FontWeight.w600, color: ac.accent)),
+              style: MaoType.h3Style
+                  .copyWith(fontWeight: FontWeight.w600, color: ac.accent)),
         ],
       ),
     );
@@ -258,8 +358,8 @@ class QuizResultFeedback extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('正确答案: $correctAnswer',
-            style: MaoType.h3Style.copyWith(
-                fontWeight: FontWeight.w600, color: ac.success)),
+            style: MaoType.h3Style
+                .copyWith(fontWeight: FontWeight.w600, color: ac.success)),
         const SizedBox(height: MaoSpace.xxs),
         // v1.0.2 设计审查修复：答对时「你的答案」不再恒显示错误红色
         Text('你的答案: $userAnswer',
@@ -327,7 +427,7 @@ class QuizTrueFalseButtons extends StatelessWidget {
   }) {
     final ac = AppThemeColors.of(context);
     return AnimatedContainer(
-      duration: MaoMotion.fast,
+      duration: MaoMotion.effective(context, MaoMotion.fast),
       curve: MaoMotion.standard,
       decoration: BoxDecoration(
         color: selected ? softColor : ac.surface,
@@ -348,8 +448,8 @@ class QuizTrueFalseButtons extends StatelessWidget {
             padding: const EdgeInsets.symmetric(vertical: MaoSpace.md),
             child: Center(
               child: Text(label,
-                  style: MaoType.h3Style.copyWith(
-                      fontWeight: FontWeight.w600, color: color)),
+                  style: MaoType.h3Style
+                      .copyWith(fontWeight: FontWeight.w600, color: color)),
             ),
           ),
         ),

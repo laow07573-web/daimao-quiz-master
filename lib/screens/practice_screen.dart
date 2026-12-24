@@ -19,17 +19,17 @@ class PracticeEntryScreen extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('选择练习模式')),
       body: Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Icon(Icons.timer, size: 64, color: ac.accent),
             const SizedBox(height: 16),
             const Text('练习模式',
                 style: TextStyle(
-                    fontSize: MaoType.display, fontWeight: FontWeight.bold)),
+                    fontSize: MaoType.h1, fontWeight: FontWeight.bold)),
             const SizedBox(height: 32),
-            SizedBox(
-                width: 300,
+            ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
                 child: _card(
                     context,
                     ac,
@@ -39,8 +39,8 @@ class PracticeEntryScreen extends StatelessWidget {
                     '自由作答，随时手动提交',
                     () => _start(context, PracticeTiming.untimed, 0))),
             const SizedBox(height: 16),
-            SizedBox(
-                width: 300,
+            ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
                 child: _card(context, ac, Icons.timer, '限时练习', '倒计时自动交卷',
                     '模拟考试压力，设定时长', () => _pickMinutes(context))),
           ]),
@@ -75,9 +75,9 @@ class PracticeEntryScreen extends StatelessWidget {
                           fontSize: MaoType.body, color: ac.textSecondary)),
                   Text(hint,
                       style: TextStyle(
-                          fontSize: MaoType.caption, color: ac.border)),
+                          fontSize: MaoType.caption, color: ac.textTertiary)),
                 ])),
-            Icon(Icons.chevron_right, color: ac.border),
+            Icon(Icons.chevron_right, color: ac.textTertiary),
           ]),
         ),
       ),
@@ -89,30 +89,33 @@ class PracticeEntryScreen extends StatelessWidget {
       context: context,
       // 平板适配：弹窗限宽居中
       constraints: const BoxConstraints(maxWidth: kSheetMaxWidth),
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('设定练习时长（分钟）',
-              style:
-                  TextStyle(fontSize: MaoType.h2, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 20),
-          Wrap(spacing: 12, runSpacing: 12, children: [
-            ...[15, 30, 45, 60, 90, 120].map((m) => ChoiceChip(
-                label: Text('$m 分钟'),
-                selected: false,
-                onSelected: (_) {
-                  Navigator.pop(ctx);
-                  _start(context, PracticeTiming.timed, m);
-                })),
-            ChoiceChip(
-                label: const Text('自定义'),
-                selected: false,
-                onSelected: (_) {
-                  Navigator.pop(ctx);
-                  _showCustomInput(context);
-                }),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text('设定练习时长（分钟）',
+                style:
+                    TextStyle(fontSize: MaoType.h2, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 20),
+            Wrap(spacing: 12, runSpacing: 12, children: [
+              ...[15, 30, 45, 60, 90, 120].map((m) => ChoiceChip(
+                  label: Text('$m 分钟'),
+                  selected: false,
+                  onSelected: (_) {
+                    Navigator.pop(ctx);
+                    _start(context, PracticeTiming.timed, m);
+                  })),
+              ChoiceChip(
+                  label: const Text('自定义'),
+                  selected: false,
+                  onSelected: (_) {
+                    Navigator.pop(ctx);
+                    _showCustomInput(context);
+                  }),
+            ]),
           ]),
-        ]),
+        ),
       ),
     );
   }
@@ -332,8 +335,10 @@ class _PracticeResultScreenState extends State<PracticeResultScreen> {
                   curve: MaoMotion.emphasized,
                   builder: (context, t, child) => Opacity(
                     opacity: t.clamp(0.0, 1.0),
+                    // 0.92 起缩放（原 0.86）：0.9–0.97 才是"落定"的体感区间，
+                    // 0.86 会读成"弹出来"，与这套精密语言不符
                     child:
-                        Transform.scale(scale: 0.86 + 0.14 * t, child: child),
+                        Transform.scale(scale: 0.92 + 0.08 * t, child: child),
                   ),
                   child: Column(children: [
                     Icon(Icons.celebration, size: 64, color: ac.accent),

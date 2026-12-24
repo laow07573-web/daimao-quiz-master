@@ -48,6 +48,10 @@ $repoName = 'daimao-quiz-master'
 $API = "https://api.github.com/repos/$REPO"
 $EXPECTED_CERT = '43a9e0a1'   # prefix of the official signing cert SHA-256
 
+# 工具链路径统一解析：JAVA_HOME / keytool / Inno Setup 的 ISCC.exe 都不再写死本机路径
+# （解析顺序与缺失时的报错见 tools\toolchain_paths.ps1）
+. (Join-Path $PSScriptRoot 'toolchain_paths.ps1')
+
 function Step($n, $msg) { Write-Host ''; Write-Host ("=== [{0}] {1}" -f $n, $msg) -ForegroundColor Cyan }
 function Fail($msg) { Write-Host $msg -ForegroundColor Red; throw $msg }
 function Hash($p) { (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower() }
@@ -122,7 +126,7 @@ if (-not $SkipTests) {
 
 # ---- 3. build Windows + universal APK ------------------------------------------
 Step '3/8' 'building Windows + universal APK'
-$env:JAVA_HOME = 'D:\dev\jdk21'
+$env:JAVA_HOME = Resolve-MaoJuanJavaHome
 # 通用版只打 arm + arm64：x86 / x64 只有模拟器用得上，真实设备全是 arm。
 # 不传 --target-platform 会把它们一起打进来，实测 47 -> 64 MiB（还会触发
 # GitHub「单文件超过 50MB」的建议值警告）。
@@ -150,7 +154,7 @@ if (-not ($out -match 'PASS')) {
 
 # ---- 5. signature --------------------------------------------------------------
 Step '5/8' 'signature check'
-$certs = & 'D:\dev\jdk21\bin\keytool.exe' -printcert -jarfile $universalSrc 2>&1
+$certs = & (Resolve-MaoJuanKeytool) -printcert -jarfile $universalSrc 2>&1
 $line = ($certs | Select-String -Pattern 'SHA256' | Select-Object -First 1).ToString()
 Write-Host "    $line"
 # keytool 输出形如 SHA256: 43:A9:...（冒号分隔），比对前先去掉冒号与空白
@@ -177,7 +181,7 @@ $pkgDir = Join-Path $dist ("猫卷-Windows-{0}" -f (Get-Date -Format 'yyyyMMdd')
 & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'package_windows.ps1') -PkgDir $pkgDir | Out-Null
 if (-not (Test-Path $pkgDir)) { Fail "portable package dir not produced: $pkgDir" }
 $iss = Join-Path $PSScriptRoot 'maojuan_setup.iss'
-& 'C:\Users\CTSwe\AppData\Local\Programs\Inno Setup 6\ISCC.exe' "/DMyAppVersion=$Version" "/DSrcDir=$pkgDir" $iss | Out-Null
+& (Resolve-MaoJuanInnoSetupCompiler) "/DMyAppVersion=$Version" "/DSrcDir=$pkgDir" $iss | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail 'Inno Setup compile failed' }
 
 $setupSrc = Get-ChildItem $dist -Filter '*.windows-setup.exe' -ErrorAction SilentlyContinue |
@@ -204,7 +208,8 @@ foreach ($n in @($apkArm64Name, $apkUnivName, $setupName, $portableName)) {
 # 推广页 window.MAOJUAN 里的 sha256 与版本号必须与本次产物一致，否则页面展示
 # 过期校验值 / 下载 404。这里按 dist 里的四个产物就地改写 promo/index.html
 # （无 BOM，保持原样），版本号也一并同步——避免「改了 pubspec 忘了改推广页」。
-$promo = Join-Path $root 'promo\index.html'
+# 官网源文件已移出 App 仓库，统一放在 D:\dev\猫卷宣传\官网\promo
+$promo = Join-Path (Join-Path (Split-Path $root -Parent) '猫卷宣传\官网\promo') 'index.html'
 $promoText = [System.IO.File]::ReadAllText($promo, [System.Text.Encoding]::UTF8)
 $promoHashes = @{
     apk      = Hash $apkArm64Dst

@@ -28,42 +28,53 @@ class SyncConflictBanner extends StatelessWidget {
     final sync = context.watch<SyncEngine?>();
     if (sync == null) return const SizedBox.shrink();
     final conflicts = sync.pendingConflicts;
-    if (conflicts.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: MaoSpace.sm),
-      child: MJSurface(
-        tone: MJTone.alt,
-        onTap: () => _showConflictSheet(context, sync, conflicts),
-        padding: const EdgeInsets.symmetric(
-            horizontal: MaoSpace.sm, vertical: MaoSpace.sm),
-        child: Row(
-          children: [
-            Icon(Icons.sync_problem_outlined, size: 18, color: ac.accent),
-            const SizedBox(width: MaoSpace.xs),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '有 ${conflicts.length} 个同名题库待处理',
-                    style: TextStyle(
-                        fontSize: MaoType.body,
-                        fontWeight: FontWeight.w600,
-                        color: ac.textPrimary),
-                  ),
-                  const SizedBox(height: 1),
-                  Text(
-                    '同步时发现同名题库内容不一样，需要你决定是覆盖还是增添',
-                    style: TextStyle(
-                        fontSize: MaoType.caption, color: ac.textSecondary),
-                  ),
-                ],
+    // 出现/消失都要有过渡：这条横幅挂在**首页**，硬切会把下面的状态卡与本周战绩
+    // 整体顶下去（处理完再弹回来）。走 L2 内容替换 + AnimatedSize 平滑高度，
+    // 不做任何入场编排——首页是高频页面，这里只需要「不突兀」。
+    return MJSwitchFade(
+      switchKey: conflicts.isEmpty ? 'none' : 'conflicts-${conflicts.length}',
+      slideDistance: 6,
+      child: conflicts.isEmpty
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.only(bottom: MaoSpace.sm),
+              child: MJSurface(
+                tone: MJTone.alt,
+                onTap: () => _showConflictSheet(context, sync, conflicts),
+                padding: const EdgeInsets.symmetric(
+                    horizontal: MaoSpace.sm, vertical: MaoSpace.sm),
+                child: Row(
+                  children: [
+                    Icon(Icons.sync_problem_outlined,
+                        size: 18, color: ac.accent),
+                    const SizedBox(width: MaoSpace.xs),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '有 ${conflicts.length} 个同名题库待处理',
+                            style: TextStyle(
+                                fontSize: MaoType.body,
+                                fontWeight: FontWeight.w600,
+                                color: ac.textPrimary),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            '同步时发现同名题库内容不一样，需要你决定是覆盖还是增添',
+                            style: TextStyle(
+                                fontSize: MaoType.caption,
+                                color: ac.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(Icons.chevron_right_rounded,
+                        size: 16, color: ac.textTertiary),
+                  ],
+                ),
               ),
             ),
-            Icon(Icons.chevron_right_rounded, size: 16, color: ac.textTertiary),
-          ],
-        ),
-      ),
     );
   }
 
@@ -128,11 +139,16 @@ class SyncConflictBanner extends StatelessWidget {
     final messenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context);
     final affected = await sync.resolveConflict(conflict, overwrite: overwrite);
+    // P0-2 收口：覆盖会把本机学习记录按题目指纹重挂到新题上；确实无法对应的
+    // 记录条数由服务层给出。这里是用户唯一能看到结果的落点，必须如实转达，
+    // 不能让记录悄悄消失；没有丢弃时该说明是空串，保持原来的干净提示。
+    final dropped = sync.lastConflictOutcome?.droppedRecordMessage ?? '';
+    final notice = dropped.isEmpty ? '' : '\n$dropped';
     navigator.pop();
     messenger.showSnackBar(SnackBar(
       content: Text(overwrite
-          ? '已用对端内容覆盖「${conflict.name}」'
-          : '已把对端多出的 $affected 题增添到「${conflict.name}」'),
+          ? '已用对端内容覆盖「${conflict.name}」$notice'
+          : '已把对端多出的 $affected 题增添到「${conflict.name}」$notice'),
     ));
   }
 }

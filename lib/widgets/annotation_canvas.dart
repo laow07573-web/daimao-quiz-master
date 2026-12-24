@@ -2,6 +2,8 @@ import '../services/theme_service.dart';
 import 'package:flutter/material.dart';
 
 import '../models/ink_annotation.dart';
+import '../services/pen_channel.dart';
+import '../services/pen_pressure_windows.dart';
 import 'annotation_controller.dart';
 
 /// 手写批注画布（v1.0.3 手写批注，REQ-013 流畅性）
@@ -49,15 +51,27 @@ class _AnnotationCanvasState extends State<AnnotationCanvas> {
     );
   }
 
-  /// 压感回退（v1.0.3 数位板兼容）：部分鼠标/驱动上报 pressure 为 0，
-  /// 回退 1.0 避免笔画消失级细线；支持压感的触摸/触控笔/Windows Ink 正常取真实值。
-  double _pressure(double raw) => raw <= 0 ? 1.0 : raw;
+  /// 压感取值：
+  /// 1. Windows 上用原生侧旁听 WM_POINTER 取到的真笔压（Windows Ink 驱动走这条）；
+  /// 2. 少数驱动只喂 Wintab，退而取 Wintab 的读数；
+  /// 3. 都没有（鼠标）→ Flutter 上报值或 1.0，由控制器用速度模拟粗细。
+  double _pressure(double raw) {
+    // 0 也算有效读数——笔尖刚接触板面时压力就是从 0 起跳的。
+    final pen = PenChannel.latest();
+    if (pen != null) return pen;
+    // Windows 上引擎恒报 0，但鼠标按下的默认值可能是 1.0，所以 Wintab
+    // 有数据时优先用它，避免被引擎的占位值挡住。
+    final w = WintabPressure.instance?.latest();
+    if (w != null) return w;
+    return raw > 0 ? raw : 1.0;
+  }
 
   void _onDown(PointerDownEvent e) {
     final size = _canvasSize;
     switch (c.tool) {
       case AnnoTool.pen:
-        c.beginStroke(_normalize(e.localPosition), _pressure(e.pressure));
+        c.beginStroke(_normalize(e.localPosition), _pressure(e.pressure),
+            timeMs: e.timeStamp.inMilliseconds);
       case AnnoTool.eraser:
         c.eraseAt(e.localPosition, size);
       case AnnoTool.select:
@@ -73,7 +87,8 @@ class _AnnotationCanvasState extends State<AnnotationCanvas> {
     final size = _canvasSize;
     switch (c.tool) {
       case AnnoTool.pen:
-        c.extendStroke(_normalize(e.localPosition), _pressure(e.pressure));
+        c.extendStroke(_normalize(e.localPosition), _pressure(e.pressure),
+            timeMs: e.timeStamp.inMilliseconds);
       case AnnoTool.eraser:
         c.eraseAt(e.localPosition, size);
       case AnnoTool.select:
@@ -228,6 +243,11 @@ class _InkPainter extends CustomPainter {
       return;
     }
     if (s.isEmpty) return;
+    // 变宽笔迹（压感 / 速度模拟）：逐段插值绘制，见 _paintVariableStroke
+    if (s.widths != null && s.widths!.length == s.pointCount) {
+      _paintVariableStroke(canvas, size, s, color);
+      return;
+    }
     final path = Path();
     var prev = s.pointAt(0);
     path.moveTo(prev.dx * size.width, prev.dy * size.height);
@@ -249,6 +269,28 @@ class _InkPainter extends CustomPainter {
     canvas.drawPath(path, paint);
   }
 
+  /// 变宽笔迹（压感 / 速度模拟）：逐段按两端宽度画线。
+  ///
+  /// 控制器已把点抽稀到 ~1px 间距，圆头笔帽让相邻段自然接成连续粗细带；
+  /// 段数多时仍只是一次 drawLine / 段，远低于一帧的绘制预算。
+  void _paintVariableStroke(
+      Canvas canvas, Size size, InkStroke s, Color color) {
+    final ws = s.widths!;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..color = color;
+    var prev = Offset(s.pts[0] * size.width, s.pts[1] * size.height);
+    for (int i = 1; i < s.pointCount; i++) {
+      final cur =
+          Offset(s.pts[i * 2] * size.width, s.pts[i * 2 + 1] * size.height);
+      paint.strokeWidth = ((ws[i - 1] + ws[i]) / 2).clamp(0.6, 64.0);
+      canvas.drawLine(prev, cur, paint);
+      prev = cur;
+    }
+  }
+
   Color _strokeColor(InkStroke s) {
     final c = Color(s.color);
     // 荧光笔半透明（REQ-008 粗头笔，划重点不遮挡内容）
@@ -258,5 +300,8 @@ class _InkPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_InkPainter oldDelegate) => true;
+  bool shouldRepaint(_InkPainter oldDelegate) =>
+      oldDelegate.controller != controller ||
+      oldDelegate.frameFilter != frameFilter ||
+      oldDelegate.ac != ac;
 }

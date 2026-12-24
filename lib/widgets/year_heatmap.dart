@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import '../services/theme_service.dart';
@@ -52,144 +55,193 @@ class YearHeatmap extends StatefulWidget {
 }
 
 class _YearHeatmapState extends State<YearHeatmap> {
+  List<_HeatWeek> _cachedWeeks = const [];
+  int? _cachedYear;
+  final ScrollController _hScrollCtrl = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _ensureWeeks();
+  }
+
+  @override
+  void didUpdateWidget(covariant YearHeatmap oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _ensureWeeks();
+  }
+
+  @override
+  void dispose() {
+    _hScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _ensureWeeks() {
+    if (_cachedYear != widget.year || _cachedWeeks.isEmpty) {
+      _cachedYear = widget.year;
+      _cachedWeeks = _buildWeeks();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final weeks = _buildWeeks();
+    final weeks = _cachedWeeks;
 
-    // 用 LayoutBuilder 取「本组件实际可用宽度」（而非屏幕宽度）：
-    // 统计页在宽屏下是双列卡片，可用宽远小于屏幕。
-    // 网格用 Expanded 列均分宽度：无论容器多窄都不会横向溢出。
+    // 窄屏下 53 列如果强行均分，格子会缩到 2.65px、月份字缩到 2.3px 无法辨识；
+    // 当自然列宽 < 11dp 时自动启用横向滚动（最小格子列宽 11.5dp），
+    // 月份标签跨多列绘制不再压扁进单列。
     return LayoutBuilder(
       builder: (context, constraints) {
-        final gridW = constraints.maxWidth - _labelWidth;
-        final cellW = (gridW / weeks.length).clamp(3.0, 15.0);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // ── 月份标签行（与周列对齐）──
-            Padding(
-              padding: const EdgeInsets.only(
-                  left: _labelWidth, bottom: MaoSpace.xxs),
-              child: Row(
-                children: [
-                  for (var i = 0; i < weeks.length; i++)
-                    Expanded(
-                      child: (weeks[i].monthLabel != null)
-                          ? FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                weeks[i].monthLabel!,
-                                style: MaoType.microStyle.copyWith(
-                                    color: ac.textTertiary, fontSize: 9.5),
-                              ),
-                            )
-                          : const SizedBox.shrink(),
+        final availW = math.max(0.0, constraints.maxWidth - _labelWidth);
+        final naturalCellW = weeks.isEmpty ? 0.0 : availW / weeks.length;
+        final needsScroll = naturalCellW < 11.0;
+        final cellW = needsScroll
+            ? 12.0
+            : math.min(naturalCellW, _maxCellW);
+        final gridW = cellW * weeks.length;
+
+        final monthStrip = SizedBox(
+          width: gridW,
+          height: 14,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              for (var i = 0; i < weeks.length; i++)
+                if (weeks[i].monthLabel != null)
+                  Positioned(
+                    left: i * cellW,
+                    top: 0,
+                    child: Text(
+                      weeks[i].monthLabel!,
+                      maxLines: 1,
+                      style: MaoType.microStyle.copyWith(
+                        color: ac.textTertiary,
+                        fontSize: 9.5,
+                        height: 1.1,
+                      ),
                     ),
-                ],
+                  ),
+            ],
+          ),
+        );
+
+        final weekdayCol = SizedBox(
+          width: _labelWidth,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var d = 0; d < 7; d++)
+                SizedBox(
+                  height: cellW,
+                  child: (d == 0 || d == 2 || d == 4)
+                      ? Align(
+                          alignment: Alignment.centerLeft,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              const ['一', '二', '三', '四', '五', '六', '日'][d],
+                              style: MaoType.microStyle.copyWith(
+                                  color: ac.textTertiary,
+                                  fontSize: MaoType.micro),
+                            ),
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+                ),
+            ],
+          ),
+        );
+
+        final gridPaint = RepaintBoundary(
+          // 手势仍是网格级：一个 Tooltip（manual）+ 一个 GestureDetector +
+          // 坐标命中测试，长按气泡与点击回调行为不变。
+          // 宽度固定为 gridW = cellW × 列数（与上面两处同一个 cellW），
+          // 而不是用 Expanded 撑满容器——否则宽屏下格子会大于标签行高。
+          child: SizedBox(
+            width: gridW,
+            child: Tooltip(
+              // 单实例：manual 触发，由下面的手势层调用
+              key: _tipKey,
+              message: _tipMessage,
+              triggerMode: TooltipTriggerMode.manual,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: (d) {
+                  final key = _dayKeyAt(d.localPosition, gridW, weeks);
+                  if (key != null) widget.onDayTap?.call(key);
+                },
+                onLongPressStart: (d) =>
+                    _showTip(d.localPosition, gridW, weeks),
+                onLongPressMoveUpdate: (d) =>
+                    _showTip(d.localPosition, gridW, weeks),
+                onLongPressEnd: (_) => _hideTip(),
+                child: CustomPaint(
+                  // 测试与命中测试都靠它精确定位网格画布
+                  key: YearHeatmap.gridCanvasKey,
+                  size: Size(gridW, cellW * 7),
+                  painter: _HeatmapPainter(
+                    weeks: weeks,
+                    colW: cellW,
+                    dailyTotals: widget.dailyTotals,
+                    vacationDays: widget.vacationDays,
+                    todayKey: widget.todayKey,
+                    accent: ac.accent,
+                    danger: ac.danger,
+                    empty: ac.surfaceAlt,
+                    dotMatrix: ac.isTelemetry,
+                    onDayTap: widget.onDayTap,
+                    textDirection: Directionality.of(context),
+                  ),
+                ),
               ),
             ),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // ── 星期标签列（一/三/五，避免拥挤）──
-                SizedBox(
-                  width: _labelWidth,
+          ),
+        );
+
+        if (needsScroll) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: weekdayCol,
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  controller: _hScrollCtrl,
+                  scrollDirection: Axis.horizontal,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (var d = 0; d < 7; d++)
-                        SizedBox(
-                          height: cellW,
-                          child: (d == 0 || d == 2 || d == 4)
-                              ? Align(
-                                  alignment: Alignment.centerLeft,
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    alignment: Alignment.centerLeft,
-                                    child: Text(
-                                      const [
-                                        '一',
-                                        '二',
-                                        '三',
-                                        '四',
-                                        '五',
-                                        '六',
-                                        '日'
-                                      ][d],
-                                      style: MaoType.microStyle.copyWith(
-                                          color: ac.textTertiary,
-                                          fontSize: 9.5),
-                                    ),
-                                  ),
-                                )
-                              : const SizedBox.shrink(),
-                        ),
+                      monthStrip,
+                      const SizedBox(height: 2),
+                      gridPaint,
                     ],
                   ),
                 ),
-                // ── 热力网格：53×7 = 371 格 ──
-                //
-                // 性能（2026-10-09，用 profile 构建 + FrameTiming 实测得出的结论）：
-                // 统计页卡顿的**唯一**大头是进入时的首帧——实测 build 峰值 103ms、
-                // raster 峰值 95.5ms（同一页滚动时 build 仅 1.1ms、raster 2.7ms）。
-                // 成本来自「371 个格子各是一个 widget」：Container + AspectRatio +
-                // Padding + Semantics，一次性构建与绘制 371 份。
-                //
-                // 因此整块网格改为**一次 CustomPaint**：
-                //   · widget 数 371 → 1，首帧构建几乎归零；
-                //   · 绘制合并成一批 drawRRect，raster 同步下降；
-                //   · 无障碍没有退化——用 CustomPainter.semanticsBuilder 仍然逐格
-                //     生成语义节点（标签文案与原来一字不差、可点）；
-                //   · 外观完全不变：同样的色阶、1.2 内缩、2 圆角、今天的描边。
-                //
-                // 手势仍是网格级：一个 Tooltip（manual）+ 一个 GestureDetector +
-                // 坐标命中测试，长按气泡与点击回调行为不变。
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, grid) {
-                      final gridW = grid.maxWidth;
-                      final colW = weeks.isEmpty ? 0.0 : gridW / weeks.length;
-                      return Tooltip(
-                        // 单实例：manual 触发，由下面的手势层调用
-                        key: _tipKey,
-                        message: _tipMessage,
-                        triggerMode: TooltipTriggerMode.manual,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTapUp: (d) {
-                            final key =
-                                _dayKeyAt(d.localPosition, gridW, weeks);
-                            if (key != null) widget.onDayTap?.call(key);
-                          },
-                          onLongPressStart: (d) =>
-                              _showTip(d.localPosition, gridW, weeks),
-                          onLongPressMoveUpdate: (d) =>
-                              _showTip(d.localPosition, gridW, weeks),
-                          onLongPressEnd: (_) => _hideTip(),
-                          child: CustomPaint(
-                            // 测试与命中测试都靠它精确定位网格画布
-                            key: YearHeatmap.gridCanvasKey,
-                            size: Size(gridW, colW * 7),
-                            painter: _HeatmapPainter(
-                              weeks: weeks,
-                              colW: colW,
-                              dailyTotals: widget.dailyTotals,
-                              vacationDays: widget.vacationDays,
-                              todayKey: widget.todayKey,
-                              accent: ac.accent,
-                              danger: ac.danger,
-                              empty: ac.surfaceAlt,
-                              onDayTap: widget.onDayTap,
-                              textDirection: Directionality.of(context),
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
+              ),
+            ],
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(left: _labelWidth),
+              child: monthStrip,
+            ),
+            const SizedBox(height: 2),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                weekdayCol,
+                gridPaint,
               ],
             ),
           ],
@@ -199,6 +251,10 @@ class _YearHeatmapState extends State<YearHeatmap> {
   }
 
   static const double _labelWidth = 16;
+
+  /// 单列宽度上限（格子的边长，正方形）：宽屏下不让热力图被拉成一排大色块。
+  /// 上限只作用于 cellW 一处，标签行高与网格列宽都由它派生 → 三者永远一致。
+  static const double _maxCellW = 15;
 
   /// 网格级 Tooltip（整块共用一个实例，长按/移动时更新文案并显示）。
   final GlobalKey<TooltipState> _tipKey = GlobalKey<TooltipState>();
@@ -297,6 +353,7 @@ class _HeatmapPainter extends CustomPainter {
     required this.accent,
     required this.danger,
     required this.empty,
+    this.dotMatrix = false,
     required this.onDayTap,
     required this.textDirection,
   });
@@ -309,6 +366,7 @@ class _HeatmapPainter extends CustomPainter {
   final Color accent;
   final Color danger;
   final Color empty;
+  final bool dotMatrix;
   final ValueChanged<String>? onDayTap;
 
   /// 语义节点必须显式带方向：渲染层无法自行推断
@@ -339,12 +397,20 @@ class _HeatmapPainter extends CustomPainter {
           colW - _gap * 2,
         );
         if (rect.width <= 0 || rect.height <= 0) continue;
-        final rrect =
-            RRect.fromRectAndRadius(rect, const Radius.circular(_radius));
         fill.color = _levelColor(total, day.key);
-        canvas.drawRRect(rrect, fill);
-        if (todayKey == day.key) {
-          canvas.drawRRect(rrect.deflate(_todayBorder / 2), stroke);
+        if (dotMatrix) {
+          final r = math.min(rect.width, rect.height) * 0.44;
+          canvas.drawCircle(rect.center, r, fill);
+          if (todayKey == day.key) {
+            canvas.drawCircle(rect.center, math.max(1.0, r - 0.3), stroke);
+          }
+        } else {
+          final rrect =
+              RRect.fromRectAndRadius(rect, const Radius.circular(_radius));
+          canvas.drawRRect(rrect, fill);
+          if (todayKey == day.key) {
+            canvas.drawRRect(rrect.deflate(_todayBorder / 2), stroke);
+          }
         }
       }
     }
@@ -386,13 +452,15 @@ class _HeatmapPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _HeatmapPainter old) =>
-      old.weeks != weeks ||
+      !identical(old.weeks, weeks) ||
       old.colW != colW ||
       old.todayKey != todayKey ||
       old.accent != accent ||
+      old.empty != empty ||
+      old.dotMatrix != dotMatrix ||
       old.dailyTotals.length != dailyTotals.length ||
       !identical(old.dailyTotals, dailyTotals) ||
-      old.vacationDays.length != vacationDays.length;
+      !setEquals(old.vacationDays, vacationDays);
 
   @override
   bool shouldRebuildSemantics(covariant _HeatmapPainter old) =>

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as im;
 import 'package:flashcard_app/models/question.dart';
 import 'package:flashcard_app/models/question_image.dart';
 import 'package:flashcard_app/services/bank_file_service.dart';
@@ -231,6 +232,8 @@ void main() {
       final tmp = Directory.systemTemp.createTempSync('mj_json_img_');
       addTearDown(() => tmp.deleteSync(recursive: true));
       final f = File('${tmp.path}/t.json');
+      final validPng = Uint8List.fromList(
+          im.encodePng(im.Image(width: 3, height: 2)));
       f.writeAsStringSync(jsonEncode([
         {
           'title': '带图题{{img:0}}',
@@ -241,7 +244,7 @@ void main() {
               'mime': 'image/png',
               'width': 3,
               'height': 2,
-              'data_b64': base64Encode(Uint8List.fromList([9, 9])),
+              'data_b64': base64Encode(validPng),
             },
             {'position': 1, 'data_b64': '!!不是base64!!'},
           ],
@@ -253,7 +256,7 @@ void main() {
       expect(qs.single.images, hasLength(1));
       expect(qs.single.images.single.position, 0);
       expect(qs.single.images.single.mime, 'image/png');
-      expect(qs.single.images.single.content, [9, 9]);
+      expect(qs.single.images.single.content, validPng);
     });
 
     test('旧文件（无 images 键）照常导入', () async {

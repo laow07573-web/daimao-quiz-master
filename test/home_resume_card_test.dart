@@ -94,10 +94,7 @@ void main() {
     ]);
     final qs = await db.getQuestionsByBank(bankId);
     final sid = await db.insertSession(QuizSession(
-        bankIds: '$bankId',
-        mode: 'single',
-        totalQuestions: 3,
-        startTime: now));
+        bankIds: '$bankId', mode: 'single', totalQuestions: 3, startTime: now));
     await db.insertSessionBanks(sid, [bankId]);
     await db.insertSessionQuestions(sid, qs);
     await db.insertAnswerRecord(AnswerRecord(
@@ -123,8 +120,8 @@ void main() {
         reason: '首页是回来看的第一屏，续刷入口必须在这里（不能只在「开始」页）');
     // 进度副标题：3 题已答 1 题
     expect(find.textContaining('已答 1/3'), findsOneWidget);
-    // 与「开始」页共用同一个组件，两处外观不会分叉
-    expect(find.byType(MJResumeCard), findsOneWidget);
+    // 手机书架工作台把续刷放进红色主行动，不再额外叠一张卡片
+    expect(find.byType(MJResumeCard), findsNothing);
 
     await teardownTree(tester);
   });

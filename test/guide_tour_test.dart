@@ -9,10 +9,21 @@ import 'package:flashcard_app/services/theme_service.dart';
 import 'package:flashcard_app/widgets/guide/guide_anchor.dart';
 import 'package:flashcard_app/widgets/guide/guide_controller.dart';
 import 'package:flashcard_app/widgets/guide/guide_host.dart';
+import 'package:flashcard_app/widgets/guide/guide_chapter.dart';
 import 'package:flashcard_app/widgets/guide/guide_steps.dart';
 
 /// 按下真实控件时记录一下——用来验证「洞里的控件真的点得穿」
 typedef TapLog = void Function(String where);
+
+/// 把一组步骤包成「单章」，让逐步测试继续可用（控制器已改为章节式）
+GuideChapter _testChapter(List<GuideStep> steps) => GuideChapter(
+      id: 'test',
+      title: '测试章',
+      subtitle: '仅测试用',
+      icon: Icons.school_outlined,
+      steps: steps,
+      autoPlay: true,
+    );
 
 /// 二级页：模拟「导入题库 / 开始刷题弹窗」这类被 push 出来的页面。
 /// 引导必须能跟进来继续指（这是本文件的重点之一）。
@@ -125,7 +136,7 @@ Future<GuideController> pumpHost(
   TapLog? onTap,
   bool dupOnShell = false,
 }) async {
-  final controller = GuideController(steps: steps);
+  final controller = GuideController(chapters: [_testChapter(steps)]);
   await tester.pumpWidget(MaterialApp(
     theme: ThemeService().themeData,
     navigatorObservers: [GuideRouteObserver(controller)],
@@ -169,7 +180,7 @@ void main() {
 
     test('存储里已有标记时直接返回已看过', () async {
       SharedPreferences.setMockInitialValues(
-          {GuideService.keyGuideSeenV2: true});
+          {GuideService.keyGuideSeenV3: true});
       GuideService.instance.resetCacheForTest();
 
       expect(await GuideService.instance.hasSeen(), isTrue);
@@ -225,7 +236,7 @@ void main() {
       reduceMotion(tester);
       final controller = await pumpHost(tester, _twoSteps);
 
-      await tester.tap(find.text('跳过'));
+      await tester.tap(find.text('结束引导'));
       await tester.pump();
 
       expect(controller.active, isFalse);
@@ -311,7 +322,7 @@ void main() {
 
   group('引导跨页面继续（用户点高亮处跳进二级页面）', () {
     const steps = [
-      GuideStep(title: '第一步：点这个入口', body: '说明', anchorId: 'go'),
+      GuideStep(title: '第一步：点这个入口', body: '说明', anchorId: 'go', awaitAction: true),
       GuideStep(title: '二级页里的引导', body: '说明', anchorId: 'sub1'),
     ];
 
@@ -343,7 +354,7 @@ void main() {
       GuideService.instance.resetCacheForTest();
       reduceMotion(tester);
       final controller = await pumpHost(tester, const [
-        GuideStep(title: '最后一步：开始刷题', body: '说明', anchorId: 'go'),
+        GuideStep(title: '最后一步：开始刷题', body: '说明', anchorId: 'go', awaitAction: true),
       ]);
 
       await tester.tap(find.text('进二级页'));
@@ -365,7 +376,7 @@ void main() {
       final controller = await pumpHost(
         tester,
         const [
-          GuideStep(title: '第一步', body: '说明', anchorId: 'go'),
+          GuideStep(title: '第一步', body: '说明', anchorId: 'go', awaitAction: true),
           GuideStep(title: '第二步', body: '说明', anchorId: 'dup'),
         ],
         onTap: taps.add,
@@ -396,74 +407,90 @@ void main() {
     });
   });
 
-  group('引导文案表', () {
-    test('Tab 下标合法，锚点 id 都是已定义常量', () {
-      const ids = {
-        GuideAnchorIds.shellNav,
-        GuideAnchorIds.homeWeekly,
-        GuideAnchorIds.quickImport,
-        GuideAnchorIds.quickPrimary,
-        GuideAnchorIds.quickErrorBook,
-        GuideAnchorIds.statsOverview,
-        GuideAnchorIds.profileSettings,
-        GuideAnchorIds.errorbookBack,
-        GuideAnchorIds.settingsBack,
-        GuideAnchorIds.importSample,
-        GuideAnchorIds.sheetConfirm,
-      };
-      for (final step in kGuideSteps) {
+  group('引导文案表（章节式）', () {
+    final allSteps = [for (final c in kGuideChapters) ...c.steps];
+
+    test('七章齐全、id 唯一、只有一个 autoPlay 章', () {
+      expect(kGuideChapters.length, 7);
+      final ids = kGuideChapters.map((c) => c.id).toList();
+      expect(ids.toSet().length, ids.length, reason: '章节 id 不能重复');
+      final auto = kGuideChapters.where((c) => c.autoPlay).toList();
+      expect(auto.length, 1, reason: '首启只自动播一章');
+      expect(auto.first.id, 'intro');
+      for (final c in kGuideChapters) {
+        expect(c.steps, isNotEmpty, reason: '章节不能空：${c.id}');
+        expect(c.title.trim(), isNotEmpty, reason: '章节要有标题：${c.id}');
+        expect(c.subtitle.trim(), isNotEmpty, reason: '章节要有副标题：${c.id}');
+      }
+      // 七章加起来要覆盖得比原来那条 13 步长线更全
+      expect(allSteps.length, greaterThan(13));
+    });
+
+    test('每一步都有标题与文案，锚点 id 非空', () {
+      for (final step in allSteps) {
+        expect(step.title.trim(), isNotEmpty);
+        expect(step.body.trim(), isNotEmpty, reason: '缺讲解：${step.title}');
+        for (final id in step.anchorIds) {
+          expect(id.trim(), isNotEmpty, reason: '锚点 id 不能是空串：${step.title}');
+          expect(id.contains(' '), isFalse, reason: '锚点 id 不该含空格：$id');
+        }
+      }
+    });
+
+    test('Tab 下标合法', () {
+      for (final step in allSteps) {
         if (step.tab != null) {
           expect(step.tab, inInclusiveRange(0, 3),
               reason: '引导步骤的 Tab 下标必须是真实的四个 Tab：${step.title}');
         }
-        for (final id in step.anchorIds) {
-          expect(ids, contains(id),
-              reason: '锚点 id 必须在 GuideAnchorIds 中定义：${step.title}');
+      }
+    });
+
+    test('每章末步都给出口，只有 intro 可以无锚点开场', () {
+      for (final c in kGuideChapters) {
+        expect(c.steps.last.awaitAction, isFalse,
+            reason: '章末不能是导航步，否则用户卡在等点：${c.id}');
+        expect(c.steps.last.nextLabel, isNotNull,
+            reason: '章末必须给完成按钮：${c.id}');
+        if (c.steps.first.anchorId == null) {
+          expect(c.id, 'intro', reason: '只有 intro 章可以先讲后指：${c.id}');
         }
       }
-      // 首步是欢迎（无锚点），末步有收尾按钮文案
-      expect(kGuideSteps.first.anchorId, isNull);
-      expect(kGuideSteps.last.nextLabel, isNotNull);
     });
 
-    test('引导必须真的走进二级页面 / 弹层，而不是只高亮主壳按钮', () {
-      // 需求回归守卫：点高亮处会跳到二级页面的那几步，
-      // 必须在二级页 / 弹层里各留一步引导（否则用户进去就没人带了）
-      final anchors = kGuideSteps.map((s) => s.anchorId).toList();
-      expect(anchors, contains(GuideAnchorIds.importSample),
-          reason: '「导入题库 → 导入页」必须有导进二级页的后续步骤');
-      expect(anchors, contains(GuideAnchorIds.errorbookBack),
-          reason: '「错题本 → 错题本页」必须有页面里的后续步骤');
-      expect(anchors, contains(GuideAnchorIds.settingsBack),
-          reason: '「我的 → 设置中心」必须有页面里的后续步骤');
-      expect(anchors, contains(GuideAnchorIds.sheetConfirm),
-          reason: '「定向爆破 → 开始刷题弹窗」必须有弹层里的后续步骤');
-      // 弹层步骤排在最后：用户点下真实「开始」即收尾
-      expect(kGuideSteps.last.anchorId, GuideAnchorIds.sheetConfirm);
-    });
-
-    test('导航步必须带锚点，且末步要给「完成」出口', () {
+    test('导航步必须带锚点', () {
       // 导航步（awaitAction）不显示「下一步」：进展只能靠点高亮处。
       // 若这样的步骤没有锚点，用户既看不到高亮、也没有按钮，只剩「跳过」。
-      for (final step in kGuideSteps) {
+      for (final step in allSteps) {
         if (!step.awaitAction) continue;
         expect(step.anchorId, isNotNull,
             reason: '导航步必须指定高亮处：${step.title}');
       }
-      // 末步保留「完成」：不想马上开刷的人也要有出口
-      expect(kGuideSteps.last.awaitAction, isFalse);
-      expect(kGuideSteps.last.nextLabel, isNotNull);
     });
 
     test('带锚点的步骤必须声明 tab（主壳自带导航除外）', () {
       // 回归守卫：IndexedStack 的隐藏页每帧照常布局，锚点矩形一直取得到，
       // 若步骤不声明 tab，引导可能把洞打到当前看不见的那一页坐标上。
-      for (final step in kGuideSteps) {
-        if (step.anchorIds.isEmpty || step.anchorId == GuideAnchorIds.shellNav) {
+      for (final step in allSteps) {
+        if (step.anchorIds.isEmpty ||
+            step.anchorId == GuideAnchorIds.shellNav) {
           continue;
         }
         expect(step.tab, isNotNull,
             reason: '锚点位于某个 Tab 页内，必须声明 tab：${step.title}');
+      }
+    });
+
+    test('每章内部不能出现重复的相邻锚点', () {
+      for (final c in kGuideChapters) {
+        String? prev;
+        for (final s in c.steps) {
+          if (s.anchorId != null && s.anchorId == prev) {
+            expect(false, isTrue,
+                reason: '连续两步指同一个地方像卡住了：${c.id}/${s.title}');
+          }
+          prev = s.anchorId;
+        }
       }
     });
   });

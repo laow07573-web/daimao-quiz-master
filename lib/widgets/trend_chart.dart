@@ -44,6 +44,16 @@ class TrendChart extends StatefulWidget {
   State<TrendChart> createState() => _TrendChartState();
 }
 
+/// 把按时间升序的日数据按「7 天一周」从**尾部对齐**分页。
+///
+/// 语义由 test/trend_chart_test.dart 锁定（改动前先读那份测试）：
+/// - 每页恒 7 天，最后一页的最后一天 = 数据最后一天；
+/// - 不足 7 天时整段作为单页；
+/// - 其余情况**头部不足一周的碎片会被丢弃**（30 天 → 4 页，前 2 天不要）。
+///   注意 7 ≤ n < 14 时只会得到 1 页、丢掉 n-7 天：这是「每页必须整周、
+///   才能与自然周列对齐」的代价，不是 off-by-one；
+/// - 趋势图现在改成了连续视口（见 [_TrendChartState]：一屏内拖动 + 缩放），
+///   生产代码已不再调用本函数，保留它是为了不破坏既有测试与外部调用方。
 List<List<Map<String, dynamic>>> chunkDays(List<Map<String, dynamic>> days) {
   final pages = <List<Map<String, dynamic>>>[];
   if (days.isEmpty) return pages;
@@ -52,16 +62,16 @@ List<List<Map<String, dynamic>>> chunkDays(List<Map<String, dynamic>> days) {
     pages.add(List.of(days));
     return pages;
   }
-  final startIdx = n % 7;
-  var i = startIdx == 0 ? 0 : startIdx;
-  while (i < n) {
+  // 尾部对齐：起点 = n % 7（0 表示恰好整周，不丢任何数据）
+  for (var i = n % 7; i < n; i += 7) {
     pages.add(days.sublist(i, math.min(i + 7, n)));
-    i += 7;
   }
   return pages;
 }
 
-/// 鏁存暟鍒诲�?步长�?/2/5�?0鈦匡�?
+/// 整数刻度步长：把原始步长规整到 1 / 2 / 5 × 10ⁿ 档。
+///
+/// 例：2.5 → 5、7 → 10、101 → 200；非正输入返回 1（调用方约定先取 max(raw, 1)）。
 double niceStep(double raw) {
   if (raw <= 0) return 1;
   final exp = (math.log(raw) / math.ln10).floor();
@@ -73,8 +83,12 @@ double niceStep(double raw) {
   return 10 * base;
 }
 
+/// 把实色 [base] 按强度 [strength]（0..1）混到 [surface] 上，得到一档实色。
 ///
-///
+/// 为什么档位用实色而不是 `withOpacity`：墨黑主题的强调色接近中性，
+/// 透明度叠底会退化成灰阶、三档分不出来（见测试里的「墨黑主题修复」）。
+/// 另外当 base 的饱和度落在 (0, 0.16) 这段「接近灰」的区间时，会补一点饱和度
+/// （0.18 + 0.22×t，沿用 base 的色相），避免档位之间只剩明度差、显得发灰。
 Color levelShade(Color base, Color surface, double strength) {
   final t = strength.clamp(0.0, 1.0);
   final mixed = Color.lerp(surface, base, t)!;
@@ -86,260 +100,16 @@ Color levelShade(Color base, Color surface, double strength) {
       .toColor();
 }
 
-///
+/// 正确率三档配色：≥80 强档 / ≥60 中档 / <60 危险档（都是实色档位）。
 Color accuracyTierColor(double rate, AppThemeColors ac) {
   if (rate >= 80) return levelShade(ac.accent, ac.surface, 0.75);
   if (rate >= 60) return levelShade(ac.accent, ac.surface, 0.45);
   return levelShade(ac.danger, ac.surface, 0.75);
 }
 
-// ============================================================
-//
-// ============================================================
-
-@immutable
-class TrendTick {
-  const TrendTick(this.value, this.label);
-
-  final double value;
-  final String label;
-
-  @override
-  bool operator ==(Object other) =>
-      other is TrendTick && other.value == value && other.label == label;
-
-  @override
-  int get hashCode => Object.hash(value, label);
-
-  @override
-  String toString() => 'TrendTick($value, "$label")';
-}
-
-@immutable
-class TrendPlot {
-  const TrendPlot({
-    required this.size,
-    required this.dayCount,
-    required this.chartMax,
-    required this.checkInThreshold,
-  });
-
-  final Size size;
-  final int dayCount;
-  final double chartMax;
-  final int checkInThreshold;
-
-  static const double leftPad = 26;
-
-  static const double rightPad = 10;
-
-  static const double topPad = 14;
-
-  static const double bottomPad = 20;
-
-  Rect get rect => Rect.fromLTRB(
-        leftPad,
-        topPad,
-        math.max(leftPad, size.width - rightPad),
-        math.max(topPad, size.height - bottomPad),
-      );
-
-  double get slotWidth => dayCount <= 0 ? 0 : rect.width / dayCount;
-
-  double x(int i) => rect.left + (i + 0.5) * slotWidth;
-
-  double yForVolume(num value) {
-    final t = chartMax <= 0 ? 0.0 : (value / chartMax).clamp(0.0, 1.0);
-    return rect.bottom - rect.height * t;
-  }
-
-  double yForAccuracy(double percent) => yForVolume(percent / 100 * chartMax);
-
-  List<double> get gridValues =>
-      chartMax <= 0 ? const [0.0] : [0.0, chartMax / 2, chartMax];
-
-  List<TrendTick> get ticks => chartMax <= 0
-      ? const [TrendTick(0, '0')]
-      : [const TrendTick(0, '0'), TrendTick(chartMax, _formatNumber(chartMax))];
-
-  double? get checkInY {
-    if (checkInThreshold < 0 || checkInThreshold > chartMax) return null;
-    return yForVolume(checkInThreshold);
-  }
-
-  int dayIndexAt(double dx) {
-    if (slotWidth <= 0) return -1;
-    final idx = ((dx - rect.left) / slotWidth).floor();
-    return (idx < 0 || idx >= dayCount) ? -1 : idx;
-  }
-}
-
+/// 刻度数字：整数不带小数位，否则保留 1 位。
 String _formatNumber(double v) =>
     v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
-
-///
-Path volumeCurvePath(
-  List<Offset> points, {
-  double? startX,
-  double? endX,
-}) {
-  final path = Path();
-  if (points.isEmpty) return path;
-  final first = points.first;
-  final last = points.last;
-  final left = startX ?? first.dx;
-  final right = endX ?? last.dx;
-  path.moveTo(left, first.dy);
-  if (left != first.dx) path.lineTo(first.dx, first.dy);
-  if (points.length == 1) {
-    path.lineTo(right, last.dy);
-    return path;
-  }
-  for (var i = 0; i < points.length - 1; i++) {
-    _appendSmoothCubic(
-      path,
-      points[i],
-      points[i + 1],
-      points[i == 0 ? 0 : i - 1],
-      points[i + 2 >= points.length ? points.length - 1 : i + 2],
-    );
-  }
-  if (right != last.dx) path.lineTo(right, last.dy);
-  return path;
-}
-
-///
-Path volumeAreaPath(
-  List<Offset> points, {
-  required double baselineY,
-  double? startX,
-  double? endX,
-}) {
-  final path = Path();
-  if (points.isEmpty) return path;
-  final left = startX ?? points.first.dx;
-  final right = endX ?? points.last.dx;
-  path.addPath(
-    volumeCurvePath(points, startX: startX, endX: endX),
-    Offset.zero,
-  );
-  path.lineTo(right, baselineY);
-  path.lineTo(left, baselineY);
-  path.close();
-  return path;
-}
-
-@immutable
-class AccuracyDot {
-  const AccuracyDot({
-    required this.index,
-    required this.center,
-    required this.isEndpoint,
-  });
-
-  final int index;
-  final Offset center;
-  final bool isEndpoint;
-
-  @override
-  bool operator ==(Object other) =>
-      other is AccuracyDot &&
-      other.index == index &&
-      other.center == center &&
-      other.isEndpoint == isEndpoint;
-
-  @override
-  int get hashCode => Object.hash(index, center, isEndpoint);
-
-  @override
-  String toString() => 'AccuracyDot($index, $center, endpoint: $isEndpoint)';
-}
-
-List<AccuracyDot> accuracyDots(List<Offset?> points) {
-  final dots = <AccuracyDot>[];
-  for (var i = 0; i < points.length; i++) {
-    final center = points[i];
-    if (center == null) continue;
-    final prev = i > 0 ? points[i - 1] : null;
-    final next = i + 1 < points.length ? points[i + 1] : null;
-    dots.add(AccuracyDot(
-      index: i,
-      center: center,
-      isEndpoint: prev == null || next == null,
-    ));
-  }
-  return dots;
-}
-
-List<List<int>> accuracyRuns(List<Offset?> points) {
-  final runs = <List<int>>[];
-  int? start;
-  for (var i = 0; i < points.length; i++) {
-    if (points[i] != null) {
-      start ??= i;
-    } else if (start != null) {
-      runs.add([start, i - 1]);
-      start = null;
-    }
-  }
-  if (start != null) runs.add([start, points.length - 1]);
-  return runs;
-}
-
-///
-@immutable
-class TrendColors {
-  const TrendColors({
-    required this.areaStroke,
-    required this.areaTop,
-    required this.areaBottom,
-    required this.lineHalo,
-    required this.dotRing,
-    required this.grid,
-    required this.label,
-    required this.guide,
-    required this.guideLabel,
-    required this.selection,
-    required this.bubbleBackground,
-    required this.bubbleForeground,
-  });
-
-  factory TrendColors.of(AppThemeColors ac) => TrendColors(
-        areaStroke: ac.accent,
-        areaTop: ac.accent.withOpacity(0.30),
-        areaBottom: ac.accent.withOpacity(0.0),
-        lineHalo: ac.surface.withOpacity(0.70),
-        dotRing: ac.surface,
-        grid: ac.border,
-        label: ac.textSecondary,
-        guide: ac.warning.withOpacity(0.75),
-        guideLabel: ac.textTertiary,
-        selection: ac.accent.withOpacity(0.35),
-        bubbleBackground: ac.accent,
-        bubbleForeground: ac.onAccent,
-      );
-
-  final Color areaStroke;
-
-  final Color areaTop;
-  final Color areaBottom;
-
-  /// 姝ｇ‘鐜囨�?绾跨殑闈㈡澘鑹插簳琛笌绔偣鍦嗙幆
-  final Color lineHalo;
-  final Color dotRing;
-
-  final Color grid;
-  final Color label;
-
-  final Color guide;
-  final Color guideLabel;
-
-  final Color selection;
-
-  /// 鐐瑰�??�?�?
-  final Color bubbleBackground;
-  final Color bubbleForeground;
-}
 
 /// 默认可视窗口（最近 [span] 天）在 `dayCount` 天数据里的起点。
 ///
@@ -352,24 +122,9 @@ double latestWindowStart(int dayCount, double span) {
   return math.max(0.0, dayCount - s);
 }
 
-/// 行情图配色：参考主流加密货币 K 线（涨青绿、跌玫红、平灰），
-/// 正确率曲线改用金色——用户反馈原来的虚线（主题色）和柱体在色相上太接近，
-/// 盯久了视觉疲劳，两条数据线要"一眼分得开"。
-class TrendPalette {
-  const TrendPalette._();
-
-  /// 涨：#0ECB81（交易所常用的绿）
-  static const up = Color(0xFF0ECB81);
-
-  /// 跌：#F6465D（交易所常用的红）
-  static const down = Color(0xFFF6465D);
-
-  /// 持平 / 缺前一天：中性灰，只画一小段，不参与涨跌叙事
-  static const flat = Color(0xFF787B86);
-
-  /// 正确率折线：金色，与涨跌柱体色相拉开
-  static const accuracy = Color(0xFFF0B90B);
-}
+/// 瑞士版行情图配色（2026-10-19 改）：柱体只用墨色——涨=实块、跌=同色 35%、
+/// 持平=细标记，方向靠柱体的上下位置读出来；正确率虚线用唯一的强调红。
+/// 不再保留任何独立色板常量，颜色一律从 [AppThemeColors] 取，深浅主题都自洽。
 
 /// 柱体宽度：始终取「一天所占宽度」的固定比例，所以无论放大缩小，
 /// 柱与柱的间距都是等比恒定的（用户反馈放大后柱子孤零零、间距忽大忽小）。
@@ -409,6 +164,7 @@ class _TrendChartState extends State<TrendChart> {
 
   /// 被点选的日期（画竖向指示线 + 高亮），null = 未选中。
   int? _selectedIndex;
+  int? _prevSelectedIndex;
 
   double get _maxSpan => math.max(1, widget.days.length.toDouble());
 
@@ -493,18 +249,71 @@ class _TrendChartState extends State<TrendChart> {
       return const SizedBox(height: 200, child: Center(child: Text('暂无数据')));
     }
     final ac = AppThemeColors.of(context);
+    // 「全序列只有不到 2 天数据」时折线画不出来，展示空态。
+    // 注意必须按全量 widget.days 判断而非仅按当前平移/缩放窗口，否则用户拖到
+    // 空白时段时交互手势层会被空态替换掉，永久锁死、拖不回有数据的区间。
+    var totalActiveDays = 0;
+    for (final day in widget.days) {
+      if (((day['total'] as num?)?.toInt() ?? 0) > 0) {
+        totalActiveDays++;
+        if (totalActiveDays >= 2) break;
+      }
+    }
+    if (totalActiveDays < 2) {
+      return SizedBox(
+        height: 200,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.show_chart_rounded, size: 28, color: ac.border),
+              const SizedBox(height: MaoSpace.xs),
+              Text('这段时间还没有足够的记录',
+                  style:
+                      MaoType.captionStyle.copyWith(color: ac.textSecondary)),
+              const SizedBox(height: 2),
+              Text('刷几天题就能看到趋势了',
+                  style: MaoType.microStyle.copyWith(color: ac.textTertiary)),
+            ],
+          ),
+        ),
+      );
+    }
     final first = _clampedDate(_start.round());
     final last = _clampedDate((_start + _span - 1).round());
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // 可视范围提示：放大后不至于"不知道自己在看哪一段"
-        Text(
-          '${first.month}/${first.day} – ${last.month}/${last.day} · 共 ${_span.round()} 天',
-          style: MaoType.microStyle.copyWith(color: ac.textTertiary),
+        // 顶部元信息行：日期窗口 + 清晰图例（刷题量柱 + 正确率曲线）
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '${first.month}/${first.day} – ${last.month}/${last.day} · 共 ${_span.round()} 天',
+                style: MaoType.microStyle.copyWith(color: ac.textTertiary),
+              ),
+            ),
+            Container(
+              width: 8,
+              height: 8,
+              color: ac.textPrimary.withOpacity(0.24),
+              margin: const EdgeInsets.only(right: 4),
+            ),
+            Text('题量',
+                style: MaoType.microStyle.copyWith(color: ac.textSecondary)),
+            const SizedBox(width: MaoSpace.sm),
+            Container(
+              width: 12,
+              height: 2,
+              color: ac.accent,
+              margin: const EdgeInsets.only(right: 4),
+            ),
+            Text('正确率',
+                style: MaoType.microStyle.copyWith(color: ac.textSecondary)),
+          ],
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 8),
         SizedBox(
           height: 200,
           child: LayoutBuilder(builder: (context, c) {
@@ -512,8 +321,15 @@ class _TrendChartState extends State<TrendChart> {
               key: const ValueKey('trend_interactive_viewer'),
               onPointerSignal: (e) {
                 if (e is PointerScrollEvent) {
-                  _zoom(e.scrollDelta.dy > 0 ? 0.9 : 1.1, e.localPosition.dx,
-                      c.maxWidth);
+                  // 必须走 pointerSignalResolver 并只由本图表消费：否则外层
+                  // SingleChildScrollView 会同时拿到滚轮信号，表现为「在图上一
+                  // 滚，整页跟着上下滑」。
+                  GestureBinding.instance.pointerSignalResolver
+                      .register(e, (event) {
+                    final ev = event as PointerScrollEvent;
+                    _zoom(ev.scrollDelta.dy > 0 ? 0.9 : 1.1,
+                        ev.localPosition.dx, c.maxWidth);
+                  });
                 }
               },
               child: GestureDetector(
@@ -532,20 +348,43 @@ class _TrendChartState extends State<TrendChart> {
                     final hasData =
                         ((widget.days[i]['total'] as num?)?.toDouble() ?? 0) >
                             0;
-                    setState(() => _selectedIndex = hasData ? i : null);
+                    setState(() {
+                      _prevSelectedIndex = _selectedIndex;
+                      _selectedIndex = hasData ? i : null;
+                    });
                     if (hasData) widget.onDaySelected?.call(widget.days[i]);
                   }
                 },
-                child: CustomPaint(
-                    painter: _TrendPainter(
+                child: RepaintBoundary(
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween<double>(
+                      end: _selectedIndex?.toDouble() ?? -1.0,
+                    ),
+                    duration: MaoMotion.effective(
+                      context,
+                      (_selectedIndex == null || _prevSelectedIndex == null)
+                          ? Duration.zero
+                          : MaoMotion.stateChange,
+                    ),
+                    curve: MaoMotion.vernierCurve,
+                    builder: (context, animatedSel, _) => CustomPaint(
+                      painter: _TrendPainter(
                         days: widget.days,
                         derived: derived,
                         start: _start,
                         span: _span,
                         selectedIndex: _selectedIndex,
+                        crosshairPosition:
+                            _selectedIndex != null && animatedSel >= 0
+                                ? animatedSel
+                                : null,
                         ac: ac,
-                        checkInThreshold: widget.checkInThreshold),
-                    size: Size.infinite),
+                        checkInThreshold: widget.checkInThreshold,
+                      ),
+                      size: Size.infinite,
+                    ),
+                  ),
+                ),
               ),
             );
           }),
@@ -658,122 +497,303 @@ class _TrendPainter extends CustomPainter {
       required this.start,
       required this.span,
       required this.selectedIndex,
+      this.crosshairPosition,
       required this.ac,
       required this.checkInThreshold,
       required this.derived});
   final List<Map<String, dynamic>> days;
 
-  /// 预计算的日期索引与纵轴上限（每帧复用，绘制期 O(1)）。
+  /// 预计算的日期索引与全局纵轴上限（每帧复用，绘制期 O(1)）。
   final TrendDerived derived;
   final double start, span;
   final int? selectedIndex;
+  final double? crosshairPosition;
   final AppThemeColors ac;
   final int checkInThreshold;
+
+  /// 当前可视窗口内动态纵轴上限：取可视日最大题量按 niceStep 规整，
+  /// 避免窗口里只有几题却被一年前的 300 题峰值压扁。
+  double _visibleMax(int lo, int hi) {
+    var maxV = 0.0;
+    for (var i = lo; i <= hi; i++) {
+      final v = (days[i]['total'] as num?)?.toDouble() ?? 0;
+      if (v > maxV) maxV = v;
+    }
+    if (maxV <= 0) return math.max(10.0, derived.chartMax);
+    final rawStep = math.max(1.0, (maxV * 1.15) / 2);
+    final step = niceStep(rawStep);
+    return math.max(step * 2, 10.0);
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     if (days.isEmpty) return;
+    final lo = math.max(0, start.floor() - 1);
+    final hi = math.min(days.length - 1, (start + span).ceil() + 1);
+    final visLo = math.max(0, start.floor());
+    final visHi = math.min(days.length - 1, (start + span - 1).ceil());
+    final chartMax = _visibleMax(visLo, visHi);
+
     final vp = TrendViewport(
         size: size,
         count: days.length,
         start: start,
         span: span,
-        chartMax: derived.chartMax);
-    final grid = Paint()
+        chartMax: chartMax);
+
+    // 1) 极轻水平网格：底部基线实线，50%/100% 极细虚线，减少视觉压迫
+    final baseLine = Paint()
       ..color = ac.border
-      ..strokeWidth = .7;
-    for (final v in [0.0, vp.chartMax / 2, vp.chartMax]) {
-      canvas.drawLine(
-          Offset(vp.rect.left, vp.y(v)), Offset(vp.rect.right, vp.y(v)), grid);
+      ..strokeWidth = 1.0;
+    final subtleGrid = Paint()
+      ..color = ac.border.withOpacity(0.55)
+      ..strokeWidth = 0.7;
+    canvas.drawLine(
+        Offset(vp.rect.left, vp.rect.bottom),
+        Offset(vp.rect.right, vp.rect.bottom),
+        baseLine);
+    for (final ratio in const [0.5, 1.0]) {
+      final y = vp.rect.bottom - ratio * vp.rect.height;
+      _dash(canvas, Offset(vp.rect.left, y), Offset(vp.rect.right, y),
+          subtleGrid, dash: 3, gap: 4);
     }
-    final lo = math.max(0, start.floor() - 1),
-        hi = math.min(days.length - 1, (start + span).ceil() + 1);
-    // 柱宽 = 一天所占宽度的固定比例 → 无论放大缩小，柱间间距都等比恒定，
-    // 不会出现"放大后一根柱子孤零零、间距忽大忽小"（真机反馈）。
+
+    canvas.save();
+    canvas.clipRect(vp.rect.inflate(1));
+
+    // 2) 每日刷题量柱状图（从 0 基线稳健生长）
+    //    常规日用低存在感柔和墨灰，避免抢走正确率曲线主角地位；
+    //    达到打卡阈值日顶缘落一条 2px 清晰墨冠；选中日抬深为实墨。
     final slotWidth = vp.rect.width / math.max(1e-6, span);
-    final barWidth = candleWidthFor(slotWidth);
-    // 柱体：开盘 = 前一自然日最终刷题量，收盘 = 今日刷题量；涨绿跌红、无影线。
+    final barWidth = candleWidthFor(slotWidth).clamp(2.5, 18.0);
+    final activePts = <(int, Offset, double)>[];
+
     for (var i = lo; i <= hi; i++) {
       final d = days[i];
-      final close = (d['total'] as num?)?.toDouble() ?? 0;
-      final open = derived.openFor(d['date'] as DateTime);
+      final total = (d['total'] as num?)?.toDouble() ?? 0;
+      if (total <= 0) continue;
+
       final x = vp.x(i.toDouble());
-      if (close <= 0) continue;
-      if (open == null || open == close) {
-        // 缺前一天或与昨天持平：一小段中性标记，不编造涨跌
-        canvas.drawRect(
-            Rect.fromCenter(
-                center: Offset(x, vp.y(close)),
-                width: barWidth,
-                height: math.max(2, barWidth * 0.18)),
-            Paint()..color = TrendPalette.flat);
-      } else {
-        final color = close > open ? TrendPalette.up : TrendPalette.down;
-        canvas.drawRect(
-            Rect.fromLTRB(x - barWidth / 2, vp.y(math.max(open, close)),
-                x + barWidth / 2, vp.y(math.min(open, close))),
-            Paint()..color = color);
+      final topY = vp.y(total).clamp(vp.rect.top, vp.rect.bottom - 2.0);
+      final isSelected = selectedIndex == i;
+      final hitGoal = total >= checkInThreshold;
+
+      final barRect = Rect.fromLTRB(
+        x - barWidth / 2,
+        topY,
+        x + barWidth / 2,
+        vp.rect.bottom,
+      );
+      final fillColor = isSelected
+          ? ac.textPrimary.withOpacity(0.82)
+          : hitGoal
+              ? ac.textPrimary.withOpacity(0.32)
+              : ac.textPrimary.withOpacity(0.18);
+      canvas.drawRect(barRect, Paint()..color = fillColor);
+
+      // 柱顶 1.5px 精密平冠：让矮柱子也有清晰顶边读数
+      canvas.drawRect(
+        Rect.fromLTRB(barRect.left, topY, barRect.right,
+            math.min(topY + 1.5, vp.rect.bottom)),
+        Paint()
+          ..color = isSelected
+              ? ac.textPrimary
+              : ac.textPrimary.withOpacity(hitGoal ? 0.65 : 0.35),
+      );
+
+      final acc =
+          ((d['accuracy'] as num?)?.toDouble() ?? 0).clamp(0.0, 100.0);
+      final ay = vp.rect.bottom - (acc / 100.0) * vp.rect.height;
+      activePts.add((i, Offset(x, ay), acc));
+    }
+
+    // 3) 选中日的竖向游标指示线（画在柱体之上、正确率曲线之下）
+    final crossPos = crosshairPosition ?? selectedIndex?.toDouble();
+    if (crossPos != null && crossPos >= lo && crossPos <= hi) {
+      final sx = vp.x(crossPos);
+      canvas.drawLine(
+        Offset(sx, vp.rect.top),
+        Offset(sx, vp.rect.bottom),
+        Paint()
+          ..color = ac.accent.withOpacity(0.35)
+          ..strokeWidth = 1.0,
+      );
+    }
+
+    // 4) 正确率连续平滑曲线（跨有记录日连贯绘制，不再因隔天未刷题断成碎片）
+    //    连续相邻日走实线，跨空窗日用柔和虚线桥接，真实区分「连续趋势」与「跨日桥接」。
+    if (activePts.isNotEmpty) {
+      // 4a. 曲线下方极淡面积光晕（仅在相邻/近距点间铺一层 8% 强调色，增强节奏层次）
+      if (activePts.length >= 2) {
+        final fullCurve = Path()..moveTo(activePts.first.$2.dx, activePts.first.$2.dy);
+        for (var k = 0; k < activePts.length - 1; k++) {
+          final p0 = activePts[math.max(0, k - 1)].$2;
+          final p1 = activePts[k].$2;
+          final p2 = activePts[k + 1].$2;
+          final p3 = activePts[math.min(activePts.length - 1, k + 2)].$2;
+          _appendSmoothCubic(fullCurve, p1, p2, p0, p3);
+        }
+        final areaPath = Path.from(fullCurve)
+          ..lineTo(activePts.last.$2.dx, vp.rect.bottom)
+          ..lineTo(activePts.first.$2.dx, vp.rect.bottom)
+          ..close();
+        final areaPaint = Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              ac.accent.withOpacity(0.11),
+              ac.accent.withOpacity(0.0),
+            ],
+          ).createShader(vp.rect);
+        canvas.drawPath(areaPath, areaPaint);
+
+        // 4b. 分段画线：间隔 ≤ 2 天走实心平滑贝塞尔曲线；跨长空窗走轻虚线桥接
+        final solidLine = Paint()
+          ..color = ac.accent
+          ..strokeWidth = 2.0
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.square;
+        final bridgeLine = Paint()
+          ..color = ac.accent.withOpacity(0.55)
+          ..strokeWidth = 1.4
+          ..style = PaintingStyle.stroke;
+
+        for (var k = 0; k < activePts.length - 1; k++) {
+          final idx1 = activePts[k].$1;
+          final idx2 = activePts[k + 1].$1;
+          final p0 = activePts[math.max(0, k - 1)].$2;
+          final p1 = activePts[k].$2;
+          final p2 = activePts[k + 1].$2;
+          final p3 = activePts[math.min(activePts.length - 1, k + 2)].$2;
+          final seg = smoothSegment(p1, p2, p0, p3);
+          if (idx2 - idx1 <= 2) {
+            canvas.drawPath(seg, solidLine);
+          } else {
+            _dashPath(canvas, seg, bridgeLine, dash: 4, gap: 4);
+          }
+        }
+      }
+
+      // 4c. 每个有记录日落一枚精致纸底描边数据方点（选中日放大为实心强调方点）
+      final dotFill = Paint()..color = ac.surface;
+      final dotStroke = Paint()
+        ..color = ac.accent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6;
+      final selectedFill = Paint()..color = ac.accent;
+      final showAllDots = activePts.length <= 36;
+
+      for (final item in activePts) {
+        final idx = item.$1;
+        final pt = item.$2;
+        final isSel = selectedIndex == idx;
+        if (isSel) {
+          canvas.drawRect(
+            Rect.fromCenter(center: pt, width: 7, height: 7),
+            selectedFill,
+          );
+          canvas.drawRect(
+            Rect.fromCenter(center: pt, width: 11, height: 11),
+            Paint()
+              ..color = ac.accent.withOpacity(0.28)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.0,
+          );
+        } else if (showAllDots) {
+          final r = Rect.fromCenter(center: pt, width: 5, height: 5);
+          canvas.drawRect(r, dotFill);
+          canvas.drawRect(r, dotStroke);
+        }
       }
     }
-    // 选中日的竖向指示线：画在柱体之上、曲线之下
-    if (selectedIndex != null && selectedIndex! >= lo && selectedIndex! <= hi) {
-      final sx = vp.x(selectedIndex!.toDouble());
-      canvas.drawLine(Offset(sx, vp.rect.top), Offset(sx, vp.rect.bottom),
-          Paint()..color = TrendPalette.accuracy.withOpacity(0.35));
-    }
-    // 正确率虚线：金色、细、画在柱体之后（图层在上），与涨跌柱体色相拉开距离。
-    final line = Paint()
-      ..color = TrendPalette.accuracy
-      ..strokeWidth = 1.6
-      ..style = PaintingStyle.stroke;
-    for (var i = lo; i < hi; i++) {
-      final a = days[i], b = days[i + 1];
-      final ta = (a['total'] as num?)?.toDouble() ?? 0,
-          tb = (b['total'] as num?)?.toDouble() ?? 0;
-      if (ta <= 0 || tb <= 0) continue;
-      final p1 = Offset(
-          vp.x(i.toDouble()),
-          vp.rect.bottom -
-              (((a['accuracy'] as num?)?.toDouble() ?? 0).clamp(0, 100) / 100) *
-                  vp.rect.height);
-      final p2 = Offset(
-          vp.x((i + 1).toDouble()),
-          vp.rect.bottom -
-              (((b['accuracy'] as num?)?.toDouble() ?? 0).clamp(0, 100) / 100) *
-                  vp.rect.height);
-      _dash(canvas, p1, p2, line);
-    }
-    _text(canvas, '0', Offset(4, vp.rect.bottom - 8), ac.textSecondary);
-    _text(canvas, _formatNumber(vp.chartMax), Offset(2, vp.rect.top - 2),
+
+    canvas.restore();
+
+    // 5) 固定坐标轴刻度（左侧题量 0 / 50% / max；右侧正确率 0% / 50% / 100%）
+    _text(canvas, '0', Offset(4, vp.rect.bottom - 7), ac.textTertiary);
+    _text(canvas, _formatNumber(vp.chartMax / 2),
+        Offset(2, vp.rect.top + vp.rect.height / 2 - 6), ac.textTertiary);
+    _text(canvas, _formatNumber(vp.chartMax), Offset(2, vp.rect.top - 5),
         ac.textSecondary);
-    _text(canvas, '100%', Offset(vp.rect.right + 3, vp.rect.top - 2),
-        ac.textSecondary);
-    _text(canvas, '0%', Offset(vp.rect.right + 8, vp.rect.bottom - 8),
-        ac.textSecondary);
-    final step = math.max(1, (span / 7).ceil()).toInt();
-    for (var i = lo; i <= hi; i += step) {
+    _text(canvas, '100%', Offset(vp.rect.right + 4, vp.rect.top - 5),
+        ac.accent.withOpacity(0.85));
+    _text(canvas, '50%',
+        Offset(vp.rect.right + 6, vp.rect.top + vp.rect.height / 2 - 6),
+        ac.textTertiary);
+    _text(canvas, '0%', Offset(vp.rect.right + 8, vp.rect.bottom - 7),
+        ac.textTertiary);
+
+    // 6) 横轴日期刻度（按实际绘图区像素宽度动态算最大刻度数，防窄屏标签碰撞重叠）
+    final maxTicks = (vp.rect.width / 48).floor().clamp(3, 6);
+    final step = math.max(1, (span / (maxTicks - 1)).ceil()).toInt();
+    final first = start.ceil(), last = (start + span).floor();
+    var lastRightEdge = -1e9;
+    for (var i = math.max(first, lo); i <= math.min(last, hi); i += step) {
       final d = days[i]['date'] as DateTime;
-      _text(canvas, '${d.month}/${d.day}',
-          Offset(vp.x(i.toDouble()), vp.rect.bottom + 4), ac.textSecondary,
+      final label = '${d.month}/${d.day}';
+      final w = _measure(label).width;
+      final cx = vp.x(i.toDouble())
+          .clamp(vp.rect.left + w / 2, vp.rect.right - w / 2);
+      final leftEdge = cx - w / 2;
+      if (leftEdge < lastRightEdge + 6) continue;
+      lastRightEdge = cx + w / 2;
+      _text(canvas, label, Offset(cx, vp.rect.bottom + 6), ac.textSecondary,
           center: true);
     }
   }
 
-  void _dash(Canvas c, Offset a, Offset b, Paint p) {
+  Size _measure(String s) {
+    final tp = TextPainter(
+      text: TextSpan(
+          text: s,
+          style: TextStyle(
+              fontFamily: 'MiSans',
+              fontSize: MaoType.micro,
+              fontFeatures: MaoType.tabular,
+              color: ac.textSecondary)),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final size = tp.size;
+    tp.dispose();
+    return size;
+  }
+
+  void _dash(Canvas c, Offset a, Offset b, Paint p,
+      {double dash = 4, double gap = 4}) {
     final d = b - a, n = d.distance;
     if (n == 0) return;
     final u = d / n;
-    for (var t = 0.0; t < n; t += 6) {
-      c.drawLine(a + u * t, a + u * math.min(t + 3, n), p);
+    final stride = dash + gap;
+    for (var t = 0.0; t < n; t += stride) {
+      c.drawLine(a + u * t, a + u * math.min(t + dash, n), p);
+    }
+  }
+
+  void _dashPath(Canvas c, Path path, Paint p,
+      {double dash = 4, double gap = 4}) {
+    final stride = dash + gap;
+    for (final metric in path.computeMetrics()) {
+      for (var d = 0.0; d < metric.length; d += stride) {
+        c.drawPath(
+            metric.extractPath(d, math.min(d + dash, metric.length)), p);
+      }
     }
   }
 
   void _text(Canvas c, String s, Offset p, Color color, {bool center = false}) {
     final tp = TextPainter(
         text: TextSpan(
-            text: s, style: TextStyle(fontSize: MaoType.micro, color: color)),
+            text: s,
+            style: TextStyle(
+                fontFamily: 'MiSans',
+                fontSize: MaoType.micro,
+                fontFeatures: MaoType.tabular,
+                color: color)),
         textDirection: TextDirection.ltr)
       ..layout();
     tp.paint(c, Offset(center ? p.dx - tp.width / 2 : p.dx, p.dy));
+    tp.dispose();
   }
 
   @override
@@ -783,10 +803,15 @@ class _TrendPainter extends CustomPainter {
       old.start != start ||
       old.span != span ||
       old.selectedIndex != selectedIndex ||
+      old.crosshairPosition != crosshairPosition ||
+      old.checkInThreshold != checkInThreshold ||
       old.ac != ac;
 }
 
-/// Smooth helper retained for callers; chart now uses discrete daily line segments.
+/// 两点间的 Catmull-Rom → 三次贝塞尔平滑段；控制点钳在两点包围盒内，不过冲。
+///
+/// 行情图本身改用逐日直线段（离散的每日数据画成曲线会伪造中间趋势），
+/// 本函数保留给其他调用方与测试复用，签名保持稳定。
 Path smoothSegment(Offset p1, Offset p2, Offset p0, Offset p3) {
   final path = Path()..moveTo(p1.dx, p1.dy);
   _appendSmoothCubic(path, p1, p2, p0, p3);

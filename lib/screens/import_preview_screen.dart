@@ -4,11 +4,15 @@ import 'package:provider/provider.dart';
 import '../models/question.dart';
 import '../models/question_image.dart';
 import '../services/app_state.dart';
+import '../services/debug_log_service.dart';
 import '../services/theme_service.dart';
 import '../utils/responsive.dart';
 import '../utils/question_image_tokens.dart';
+import '../utils/text_direction_helper.dart';
 import '../widgets/kit/mj_kit.dart';
 import '../widgets/kit/mj_rich_question_text.dart';
+import '../widgets/guide/guide_anchor.dart';
+import '../widgets/guide/guide_steps.dart';
 
 class ImportPreviewScreen extends StatefulWidget {
   const ImportPreviewScreen({super.key});
@@ -20,6 +24,7 @@ class ImportPreviewScreen extends StatefulWidget {
 class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
   int? _editingIndex;
   bool _confirming = false;
+  bool _proofreading = false;
   String? _confirmError;
   // v1.27：顶部统计徽章可点击，点击后列表只展示对应校验分类的题目，
   // 再次点击同一徽章取消筛选。
@@ -66,7 +71,15 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
         // 有效题数（含撤销窗口内的删除项）
         final alive = questions.length - _pendingDeletes.length;
 
-        return Scaffold(
+        return PopScope(
+          // 系统返回键和 AppBar「取消」走同一套确认；无题可丢时直接放行。
+          canPop: questions.isEmpty && !_confirming,
+          onPopInvokedWithResult: (didPop, _) async {
+            if (didPop) return;
+            final nav = Navigator.of(context);
+            if (await _confirmDiscard(appState) && mounted) nav.pop();
+          },
+          child: Scaffold(
           backgroundColor: ac.background,
           appBar: AppBar(
             title: Text('预览: ${appState.previewBankName}'),
@@ -80,29 +93,9 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                     ? null
                     : () async {
                         final nav = Navigator.of(context);
-                        final discard = await MJDialog.show<bool>(
-                          context,
-                          title: '放弃本次导入？',
-                          content: Text('放弃 $alive 道题的解析结果？已做的编辑也会丢失'),
-                          actions: [
-                            MJButton(
-                              label: '继续编辑',
-                              kind: MJButtonKind.secondary,
-                              dense: true,
-                              onPressed: () => Navigator.pop(context, false),
-                            ),
-                            MJButton(
-                              label: '放弃',
-                              kind: MJButtonKind.danger,
-                              dense: true,
-                              onPressed: () => Navigator.pop(context, true),
-                            ),
-                          ],
-                        );
-                        if (discard != true || !mounted) return;
-                        appState.clearPreview();
-                        // v1.0.2 修复：放弃后返回上一页（此前只清数据，停留在死页面）
-                        nav.pop();
+                        if (await _confirmDiscard(appState) && mounted) {
+                          nav.pop();
+                        }
                       },
                 child: Text('取消',
                     style: TextStyle(
@@ -137,31 +130,41 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                           ),
                         // 统计栏（v1.27：徽章可点击筛选对应分类题目）
                         Container(
+                          width: double.infinity,
                           padding: const EdgeInsets.symmetric(
                               horizontal: MaoSpace.md, vertical: MaoSpace.xs),
                           color: ac.card,
-                          child: Row(
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               _buildStatusBadge(
                                   validCount, warnCount, errorCount),
-                              const Spacer(),
-                              // v1.27：筛选中提示（再点徽章可取消）
-                              if (_filter != _PreviewFilter.all) ...[
-                                Text('已筛出 ${shown.length} 题 · 再点徽章可取消',
-                                    style: TextStyle(
-                                        fontSize: MaoType.caption,
-                                        color: ac.textSecondary)),
-                                const SizedBox(width: 8),
-                              ],
-                              Text('共 $alive 题',
-                                  style: TextStyle(
-                                      fontSize: MaoType.body,
-                                      color: ac.textSecondary)),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  if (_filter != _PreviewFilter.all)
+                                    Text('已筛出 ${shown.length} 题 · 再点徽章可取消',
+                                        style: TextStyle(
+                                            fontSize: MaoType.caption,
+                                            color: ac.textSecondary)),
+                                  Text('共 $alive 题',
+                                      style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.textSecondary)),
+                                ],
+                              ),
                             ],
                           ),
                         ),
 
                         // v1.0.2 设计审查修复：分块解析失败横幅（显性提示，不再伪装成功）
+                        // v1.32：失败块 = 这一段题目根本没进预览，用危险色标出来，
+                        // 避免用户看到「解析完成」就直接确认，事后才发现少题。
                         if (appState.previewParseErrors.isNotEmpty)
                           Container(
                             width: double.infinity,
@@ -169,17 +172,30 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                                 MaoSpace.sm, MaoSpace.xs, MaoSpace.sm, 0),
                             padding: const EdgeInsets.all(MaoSpace.sm),
                             decoration: BoxDecoration(
-                              color: ac.surfaceAlt,
+                              color: ac.danger.withOpacity(0.06),
                               borderRadius: MaoRadius.smallBorder,
                               border: Border.all(
-                                  color: ac.border, width: MaoLine.width),
+                                  color: ac.danger.withOpacity(0.45),
+                                  width: MaoLine.width),
                             ),
-                            child: Text(
-                              '${appState.previewParseErrors.length} 个分块解析失败（已跳过）：'
-                              '${appState.previewParseErrors.join('；')}',
-                              style: TextStyle(
-                                  fontSize: MaoType.caption,
-                                  color: ac.textSecondary),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${appState.previewParseErrors.length} 个分块解析失败，相应题目缺失，建议重试导入',
+                                  style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      fontWeight: FontWeight.w600,
+                                      color: ac.danger),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  appState.previewParseErrors.join('；'),
+                                  style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      color: ac.textSecondary),
+                                ),
+                              ],
                             ),
                           ),
 
@@ -342,7 +358,9 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                                 : () => _confirmImport(appState),
                         child: Text(
                           _confirming
-                              ? '正在导入…'
+                              ? (_proofreading
+                                  ? '正在校对…'
+                                  : '正在导入…')
                               : '${_confirmError == null ? '确认导入' : '重试导入'} $alive 道题目',
                           style: const TextStyle(fontSize: MaoType.h3),
                         ),
@@ -350,9 +368,38 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                     ),
                   ),
                 ),
+        ),
         );
       },
     );
+  }
+
+  /// 返回/取消共用：确认放弃本次预览。确认后清空预览数据并返回 true。
+  Future<bool> _confirmDiscard(AppState appState) async {
+    if (_confirming) return false;
+    final alive = appState.previewQuestions.length - _pendingDeletes.length;
+    final discard = await MJDialog.show<bool>(
+      context,
+      title: '放弃本次导入？',
+      content: Text('放弃 $alive 道题的解析结果？已做的编辑也会丢失'),
+      actions: [
+        MJButton(
+          label: '继续编辑',
+          kind: MJButtonKind.secondary,
+          dense: true,
+          onPressed: () => Navigator.pop(context, false),
+        ),
+        MJButton(
+          label: '放弃',
+          kind: MJButtonKind.danger,
+          dense: true,
+          onPressed: () => Navigator.pop(context, true),
+        ),
+      ],
+    );
+    if (discard != true || !mounted) return false;
+    appState.clearPreview();
+    return true;
   }
 
   Future<void> _confirmImport(AppState appState) async {
@@ -360,19 +407,41 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
     final messenger = ScaffoldMessenger.of(context);
     final nav = Navigator.of(context);
     final ac = AppThemeColors.of(context);
-    // 提交期间不再允许撤销改变本次快照。
     messenger.clearSnackBars();
     setState(() {
       _confirming = true;
       _confirmError = null;
     });
     try {
-      await appState.confirmImport(excludedIndices: Set.of(_pendingDeletes));
+      // F2 导入校对：先检查再导入，有问题时让用户决定
+      if (appState.settings.importProofread) {
+        final issues = await _runProofread(appState, ac);
+        if (!mounted) return;
+        if (issues == null) {
+          // 用户选择"返回修改"，中止导入
+          setState(() => _confirming = false);
+          return;
+        }
+      }
+
+      final bankId = await appState.confirmImport(
+          excludedIndices: Set.of(_pendingDeletes));
       if (!mounted) return;
       messenger.showSnackBar(SnackBar(
         content: Text(appState.importStatus),
         backgroundColor: ac.success,
       ));
+      // v1.30：导入成功后询问放入哪个分组（可跳过，稍后在题库管理里长按拖动）
+      final bank = appState.banks.where((b) => b.id == bankId);
+      await _askGroupAfterImport(
+        appState,
+        bank.isEmpty ? '新题库' : bank.first.name,
+        bankId,
+      );
+      if (!mounted) return;
+      // F5：导入成功后，若检测到章节结构则提示用户
+      await _notifyChaptersIfAny(appState, bankId);
+      if (!mounted) return;
       nav.popUntil((route) => route.isFirst);
     } catch (error) {
       if (!mounted) return;
@@ -381,6 +450,215 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
       });
     } finally {
       if (mounted) setState(() => _confirming = false);
+    }
+  }
+
+  /// F2：运行 AI 校对，展示问题列表。
+  /// 返回 issues 列表（用户选"直接导入"或无问题）；返回 null 表示用户要返回修改。
+  Future<List<Map<String, dynamic>>?> _runProofread(
+      AppState appState, AppThemeColors ac) async {
+    // 先把按钮改为校对提示
+    setState(() { _proofreading = true; });
+
+    List<Map<String, dynamic>> issues;
+    try {
+      issues = await appState.proofreadPreviewQuestions();
+    } catch (e) {
+      DebugLogService.instance.log('PROOFREAD_UI', 'error: $e');
+      issues = [];
+    } finally {
+      if (mounted) setState(() { _proofreading = false; });
+    }
+    if (!mounted) return issues; // 无问题直接通过
+
+    if (issues.isEmpty) {
+      // 无问题：短暂提示后继续
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('✅ 校对完成，未发现可疑题目'),
+        backgroundColor: ac.success,
+        duration: const Duration(seconds: 2),
+      ));
+      return issues;
+    }
+
+    // 有问题：弹出问题列表，让用户决定
+    final goBack = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _ProofreadResultDialog(
+        issues: issues,
+        questions: appState.previewQuestions,
+        ac: ac,
+      ),
+    );
+    if (!mounted) return issues;
+    if (goBack == true) return null; // 用户选择返回修改
+    return issues; // 用户选择直接导入
+  }
+
+  /// F5：导入完成后，若题目含章节信息则告知用户。
+  /// 章节已在导入时自动写入，这里只是透出「已按章节标记」的信息。
+  Future<void> _notifyChaptersIfAny(AppState appState, int bankId) async {
+    final chapters = await appState.getBankChapters(bankId);
+    if (chapters.isEmpty) return;
+    if (!mounted) return;
+    final ac = AppThemeColors.of(context);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('检测到章节结构'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '已自动识别 ${chapters.length} 个章节，题目已按章节标记，可在题库内容页按章节筛选。',
+              style: MaoType.bodyStyle.copyWith(color: ac.textSecondary),
+            ),
+            const SizedBox(height: MaoSpace.sm),
+            ...chapters.take(5).map((c) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(children: [
+                    Icon(Icons.bookmark_outline,
+                        size: 14, color: ac.accent),
+                    const SizedBox(width: 6),
+                    Expanded(
+                        child: Text(c,
+                            style: MaoType.captionStyle
+                                .copyWith(color: ac.textPrimary),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis)),
+                  ]),
+                )),
+            if (chapters.length > 5)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('…还有 ${chapters.length - 5} 个章节',
+                    style: MaoType.captionStyle
+                        .copyWith(color: ac.textSecondary)),
+              ),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// v1.30：导入完成后的分组选择窗。
+  /// 没有分组时给「新建分组」入口，建完直接归入。
+  Future<void> _askGroupAfterImport(
+      AppState appState, String bankName, int bankId) async {
+    // 一个分组都没有时不打扰用户（问了也无从选择），
+    // 归组入口在题库管理页：长按卡片拖到分组即可。
+    if (appState.groups.isEmpty) return;
+    final ac = AppThemeColors.of(context);
+    final picked = <int>{};
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => GuideAnchor(
+          // 引导锚点：导入完成后的归组弹窗（弹层锚点，配 awaitAction 用）
+          id: GuideAnchorIds.importGroupSheet,
+          child: AlertDialog(
+            title: const Text('放入哪个分组？'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '「$bankName」已导入成功。现在归组，或稍后在题库管理里长按卡片拖到分组。',
+                  style: MaoType.bodyStyle.copyWith(color: ac.textSecondary),
+                ),
+                const SizedBox(height: MaoSpace.sm),
+                if (appState.groups.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text('还没有分组，点「新建分组」即可创建并归入。',
+                        style: MaoType.captionStyle
+                            .copyWith(color: ac.textSecondary)),
+                  ),
+                for (final g in appState.groups)
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    value: picked.contains(g.id),
+                    title: Text(g.name,
+                        style: TextStyle(
+                            fontSize: MaoType.body, color: ac.textPrimary)),
+                    onChanged: (v) => setLocal(() {
+                      if (v == true) {
+                        picked.add(g.id!);
+                      } else {
+                        picked.remove(g.id!);
+                      }
+                    }),
+                  ),
+                if (appState.groups.isNotEmpty)
+                  Text('一个题库可以同时属于多个分组',
+                      style: MaoType.captionStyle
+                          .copyWith(color: ac.textSecondary)),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('稍后再说'),
+            ),
+            TextButton(
+              onPressed: () async {
+                final ctrl = TextEditingController();
+                final name = await showDialog<String>(
+                  context: ctx,
+                  builder: (dctx) => AlertDialog(
+                    title: const Text('新建分组'),
+                    content: TextField(
+                      controller: ctrl,
+                      autofocus: true,
+                      maxLength: 20,
+                      decoration: const InputDecoration(
+                          labelText: '分组名', border: OutlineInputBorder()),
+                      onSubmitted: (v) => Navigator.pop(dctx, v.trim()),
+                    ),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(dctx),
+                          child: const Text('取消')),
+                      FilledButton(
+                        onPressed: () =>
+                            Navigator.pop(dctx, ctrl.text.trim()),
+                        child: const Text('确定'),
+                      ),
+                    ],
+                  ),
+                );
+                ctrl.dispose();
+                if (name == null || name.isEmpty) return;
+                final id = await appState.createGroup(name);
+                if (id != null) {
+                  await appState.setBankGroups(bankId, [id]);
+                }
+                if (ctx.mounted) Navigator.pop(ctx, false);
+              },
+              child: const Text('新建分组'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+        ),
+      ),
+    );
+    if (confirmed == true && picked.isNotEmpty) {
+      await appState.setBankGroups(bankId, picked.toList());
     }
   }
 
@@ -441,7 +719,10 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
         duration: const Duration(seconds: 5),
         action: SnackBarAction(
           label: '撤销',
-          onPressed: () => setState(() => _pendingDeletes.remove(index)),
+          onPressed: () {
+            if (!mounted) return;
+            setState(() => _pendingDeletes.remove(index));
+          },
         ),
       ),
     );
@@ -452,8 +733,10 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
     if (q.title.trim().isEmpty) {
       errors.add(_QuestionError('缺少题干', true));
     }
+    // v1.32：扫描版题库常见情况是题干/选项都在，但答案在书末或另外页面，
+    // 若把「缺少答案」当阻断性错误会让用户无法导入 → 降为警告，允许导入后补填。
     if (q.correctAnswer.trim().isEmpty) {
-      errors.add(_QuestionError('缺少答案', true));
+      errors.add(_QuestionError('缺少答案（可导入后在题库里编辑补填）', false));
     } else if ((q.questionType == 'single_choice' ||
             q.questionType == 'multi_choice') &&
         // v1.27 修复：选项不止四个（E/F…）时，答案含 A-Z 均为合法，
@@ -461,6 +744,13 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
         !RegExp(r'^[A-Za-z,]+$').hasMatch(q.correctAnswer)) {
       // v1.0.2: 答案格式校验只查选择题（填空/名解/简答为文本答案）
       errors.add(_QuestionError('答案格式异常', false));
+    }
+    // P2-5：选择题没有选项 = 刷题页无从作答的死题，预览阶段先标出来
+    // （警告而非错误：仍允许导入后编辑补选项）。
+    if ((q.questionType == 'single_choice' ||
+            q.questionType == 'multi_choice') &&
+        q.options.isEmpty) {
+      errors.add(_QuestionError('缺少选项（原文可能没解析出选项）', false));
     }
     return errors;
   }
@@ -538,10 +828,29 @@ class _QuestionCard extends StatelessWidget {
                           fontSize: MaoType.caption, color: ac.accent)),
                 ),
                 const SizedBox(width: 8),
-                if (question.questionType == 'multi_choice')
-                  _Tag('多选', ac.warning),
-                if (question.questionType == 'true_false')
-                  _Tag('判断', ac.success),
+                // 题型标签：单选是默认题型不标，其余六种都要显示，
+                // 否则填空/名解/简答/问答在预览里看不出题型
+                if (question.questionType != 'single_choice')
+                  _Tag(
+                    question.typeLabel,
+                    switch (question.questionType) {
+                      'multi_choice' => ac.warning,
+                      'true_false' => ac.success,
+                      'fill_blank' => ac.accent,
+                      _ => ac.textTertiary,
+                    },
+                  ),
+                // 知识点标签：模板里填了「知识点」列 / 【知识点】行时，导入前
+                // 就能核对标签是否落在正确题上（缺标签可去设置页批量补）。
+                if ((question.knowledgePoint ?? '').trim().isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: _Tag(
+                      question.knowledgePoint!.trim(),
+                      ac.textSecondary,
+                    ),
+                  ),
+                ],
                 const Spacer(),
                 IconButton(
                     icon: const Icon(Icons.edit_outlined, size: 18),
@@ -580,6 +889,7 @@ class _QuestionCard extends StatelessWidget {
                   )
                 : Text(
                     question.title.isEmpty ? '(空题干)' : question.title,
+                    textDirection: detectTextDirection(question.title),
                     style: TextStyle(
                       fontSize: MaoType.body,
                       fontWeight: FontWeight.w500,
@@ -600,11 +910,15 @@ class _QuestionCard extends StatelessWidget {
                 spacing: 16,
                 runSpacing: 2,
                 children: [
-                  ...question.optionsWithLabels.map((o) => Text(
-                        stripImageTokens(o),
-                        style: TextStyle(
-                            fontSize: MaoType.body, color: ac.textSecondary),
-                      )),
+                  ...question.optionsWithLabels.map((o) {
+                    final cleaned = stripImageTokens(o);
+                    return Text(
+                      cleaned,
+                      textDirection: detectTextDirection(cleaned),
+                      style: TextStyle(
+                          fontSize: MaoType.body, color: ac.textSecondary),
+                    );
+                  }),
                   if (question.options.any((o) => imageSlotsIn(o).isNotEmpty))
                     Text('〔选项含图〕',
                         style: TextStyle(
@@ -619,6 +933,7 @@ class _QuestionCard extends StatelessWidget {
                 MaoSpace.sm, 0, MaoSpace.sm, MaoSpace.xxs),
             child: Text(
               '答案: ${question.correctAnswer.isEmpty ? '(未识别)' : question.correctAnswer}',
+              textDirection: detectTextDirection(question.correctAnswer),
               style: TextStyle(
                 fontSize: MaoType.body,
                 color: question.correctAnswer.isEmpty ? ac.danger : ac.success,
@@ -644,10 +959,13 @@ class _QuestionCard extends StatelessWidget {
                               color: e.isError ? ac.danger : ac.warning,
                             ),
                             const SizedBox(width: 4),
-                            Text(e.message,
-                                style: TextStyle(
-                                    fontSize: MaoType.caption,
-                                    color: e.isError ? ac.danger : ac.warning)),
+                            Expanded(
+                              child: Text(e.message,
+                                  style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      color:
+                                          e.isError ? ac.danger : ac.warning)),
+                            ),
                           ],
                         ))
                     .toList(),
@@ -760,10 +1078,11 @@ class _EditCardState extends State<_EditCard> {
 
   void _removeOption(int i) {
     if (_optCtrls.length <= 2) return; // 至少保留 2 行选项输入。
+    late final TextEditingController removed;
     setState(() {
-      _optCtrls[i].dispose();
-      _optCtrls.removeAt(i);
+      removed = _optCtrls.removeAt(i);
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => removed.dispose());
   }
 
   @override
@@ -887,6 +1206,10 @@ class _EditCardState extends State<_EditCard> {
               const SizedBox(width: 8),
               ElevatedButton(
                 onPressed: () {
+                  final rawAns = _answerCtrl.text.trim();
+                  final isChoice =
+                      widget.question.questionType == 'single_choice' ||
+                          widget.question.questionType == 'multi_choice';
                   widget.onSave(widget.question.copyWith(
                     title: _titleCtrl.text.trim(),
                     // v1.27：收集全部非空选项（不再限四个，选项顺序即标签顺序）
@@ -894,7 +1217,7 @@ class _EditCardState extends State<_EditCard> {
                       for (final c in _optCtrls)
                         if (c.text.trim().isNotEmpty) c.text.trim(),
                     ],
-                    correctAnswer: _answerCtrl.text.trim().toUpperCase(),
+                    correctAnswer: isChoice ? rawAns.toUpperCase() : rawAns,
                     analysis: _analysisCtrl.text.trim().isEmpty
                         ? null
                         : _analysisCtrl.text.trim(),
@@ -910,9 +1233,19 @@ class _EditCardState extends State<_EditCard> {
     );
   }
 
-  /// v1.27：选项输入动态布局——每行两个选项，行尾可删除（保留至少 2 行）
+  /// v1.27：选项输入动态布局——宽屏每行两个选项，窄屏单列防挤压
   List<Widget> _buildOptionRows() {
+    final wide = MediaQuery.sizeOf(context).width >= 520;
     final rows = <Widget>[];
+    if (!wide) {
+      for (var i = 0; i < _optCtrls.length; i++) {
+        rows.add(Padding(
+          padding: const EdgeInsets.only(bottom: MaoSpace.xs),
+          child: _optFieldWithDelete(i),
+        ));
+      }
+      return rows;
+    }
     for (var i = 0; i < _optCtrls.length; i += 2) {
       final hasSecond = i + 1 < _optCtrls.length;
       rows.add(Padding(
@@ -960,6 +1293,114 @@ class _EditCardState extends State<_EditCard> {
         labelStyle: const TextStyle(fontSize: MaoType.caption),
       ),
       style: const TextStyle(fontSize: MaoType.body),
+    );
+  }
+}
+
+/// F2 导入校对结果弹窗：列出 AI 发现的可疑题目，
+/// 用户逐条查看后选择「返回修改」或「直接导入」。
+class _ProofreadResultDialog extends StatelessWidget {
+  final List<Map<String, dynamic>> issues;
+  final List<Question> questions;
+  final AppThemeColors ac;
+
+  const _ProofreadResultDialog({
+    required this.issues,
+    required this.questions,
+    required this.ac,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(MaoRadius.card)),
+      title: Row(
+        children: [
+          Icon(Icons.warning_amber_rounded, color: ac.warning, size: 22),
+          const SizedBox(width: 8),
+          Text('发现 ${issues.length} 道可疑题目',
+              style: TextStyle(
+                  fontSize: MaoType.h3,
+                  fontWeight: FontWeight.w600,
+                  color: ac.textPrimary)),
+        ],
+      ),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: issues.length,
+          itemBuilder: (context, i) {
+            final issue = issues[i];
+            final idx = (issue['index'] as int?) ?? -1;
+            final q =
+                idx >= 0 && idx < questions.length ? questions[idx] : null;
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: ac.surfaceAlt,
+                borderRadius: BorderRadius.circular(MaoRadius.small),
+                border: Border.all(color: ac.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('第 ${idx + 1} 题',
+                      style: TextStyle(
+                          fontSize: MaoType.caption,
+                          color: ac.accent,
+                          fontWeight: FontWeight.w600)),
+                  if (q != null)
+                    Text(q.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: MaoType.caption,
+                            color: ac.textSecondary,
+                            height: 1.4)),
+                  const SizedBox(height: 6),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.error_outline,
+                          size: 14, color: ac.danger),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(issue['issue']?.toString() ?? '',
+                            style: TextStyle(
+                                fontSize: MaoType.caption,
+                                color: ac.textPrimary,
+                                height: 1.4)),
+                      ),
+                    ],
+                  ),
+                  if ((issue['suggestion']?.toString() ?? '').isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4, left: 18),
+                      child: Text('建议：${issue['suggestion']}',
+                          style: TextStyle(
+                              fontSize: MaoType.caption,
+                              color: ac.textSecondary,
+                              height: 1.4)),
+                    ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('返回修改'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('直接导入'),
+        ),
+      ],
     );
   }
 }

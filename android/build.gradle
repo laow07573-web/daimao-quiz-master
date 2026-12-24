@@ -10,9 +10,19 @@ buildscript {
 
 allprojects {
     repositories {
-        // Local Flutter engine maven (io.flutter artifacts assembled from SDK cache,
-        // because download.flutter.io is unreachable from this network)
-        maven { url 'file:///D:/dev/flutter_engine_maven' }
+        // 离线 Flutter engine maven（从 SDK 缓存组装出的 io.flutter 产物；只有在
+        // download.flutter.io 不可达的网络里才需要）。以前这里写死本机绝对 file:// 路径，
+        // 换机即失效 —— 现在按 ① gradle 属性 -PflutterEngineMaven=<dir>
+        // ② 环境变量 FLUTTER_ENGINE_MAVEN ③ 仓库的兄弟目录 <仓库同级>/flutter_engine_maven
+        // 的顺序探测；都没有就跳过并打印一行说明（联网环境用下面的公共镜像即可）。
+        def engineMavenProp = findProperty('flutterEngineMaven') ?: System.getenv('FLUTTER_ENGINE_MAVEN')
+        def engineMavenDir = engineMavenProp ? file(engineMavenProp) : rootProject.file('../../flutter_engine_maven')
+        if (engineMavenDir.exists()) {
+            maven { url engineMavenDir.toURI().toString() }
+        } else {
+            logger.lifecycle("[maojuan] 未找到离线 Flutter engine maven（${engineMavenDir}）；跳过。" +
+                '需要离线构建时用 -PflutterEngineMaven=<dir> 或 FLUTTER_ENGINE_MAVEN=<dir> 指定。')
+        }
         maven { url 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' }
         mavenCentral()
     }

@@ -61,8 +61,9 @@ class StatsService {
         days = 3650;
     }
     final daily = await _db.getDailyStats(days);
-    // 假期冻结：读取假期设置生成日期集合
-    final vacation = <String>{};
+    // 假期冻结：O(1) 日历日区间判定，不再逐日展开成 Set（避免跨年长假占内存或 DST 偏移）
+    DateTime? vacStart;
+    DateTime? vacEnd;
     final enabled =
         (await _db.getSetting('vacation_mode_enabled') ?? '0') == '1';
     if (enabled) {
@@ -71,22 +72,21 @@ class StatsService {
       final start = s != null ? DateTime.tryParse(s) : null;
       final end = e != null ? DateTime.tryParse(e) : null;
       if (start != null && end != null) {
-        var cur = DateTime(start.year, start.month, start.day);
-        final last = DateTime(end.year, end.month, end.day);
-        while (!cur.isAfter(last)) {
-          vacation.add(
-              '${cur.year}-${cur.month.toString().padLeft(2, '0')}-${cur.day.toString().padLeft(2, '0')}');
-          cur = cur.add(const Duration(days: 1));
-        }
+        vacStart = DateTime(start.year, start.month, start.day);
+        vacEnd = DateTime(end.year, end.month, end.day);
       }
     }
-    String key(DateTime d) =>
-        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    bool inVacation(DateTime dt) {
+      if (vacStart == null || vacEnd == null) return false;
+      final d = DateTime(dt.year, dt.month, dt.day);
+      return !d.isBefore(vacStart) && !d.isAfter(vacEnd);
+    }
+
     var best = 0;
     var run = 0;
     for (final d in daily) {
       final dt = d['date'] as DateTime;
-      if (vacation.contains(key(dt))) continue;
+      if (inVacation(dt)) continue;
       if ((d['total'] as int) >= 50) {
         run++;
         if (run > best) best = run;

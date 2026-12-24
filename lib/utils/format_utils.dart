@@ -45,11 +45,12 @@ String fmtDurationCompact(int seconds) {
 }
 
 /// FSRS 可见化：相对天数标签（按自然日粒度）。
+/// 用 UTC 零点计算日历日差，避免夏令时切换日（23/25 小时）导致 inDays 偏差 1 天。
 /// 返回 '已到期N天' / '今天' / '明天' / 'N天后'
 String relativeDayLabel(DateTime due, {DateTime? now}) {
   final n = now ?? DateTime.now();
-  final today = DateTime(n.year, n.month, n.day);
-  final d = DateTime(due.year, due.month, due.day);
+  final today = DateTime.utc(n.year, n.month, n.day);
+  final d = DateTime.utc(due.year, due.month, due.day);
   final diff = d.difference(today).inDays;
   if (diff < 0) return '已到期${-diff}天';
   if (diff == 0) return '今天';
@@ -65,6 +66,12 @@ String answerHintText(String questionType) {
   switch (questionType) {
     case 'multi_choice':
       return '可多选，选好后点「确认提交」';
+    case 'cloze':
+      return '点击墨色遮罩块揭露答案，再按记忆掌握度自评';
+    case 'image_occlusion':
+      return '点击红色/墨色遮挡框揭开原图标注，再按记忆掌握度自评';
+    case 'calc':
+      return '可先开草稿纸演算，输入等价数值/分数/单位后提交';
     case 'fill_blank':
     case 'ming_jie':
     case 'jian_da':

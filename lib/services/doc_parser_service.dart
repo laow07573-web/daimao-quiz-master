@@ -4,8 +4,34 @@ import 'dart:isolate';
 import 'package:archive/archive_io.dart';
 import 'package:xml/xml.dart';
 import '../models/question.dart';
+import '../utils/bounded_zip_reader.dart';
+import '../utils/math_symbol_normalizer.dart';
 
 class DocParserService {
+  static const int _maxDocxFileBytes = 50 * 1024 * 1024;
+  static const int _maxDocumentXmlBytes = 20 * 1024 * 1024;
+
+  static XmlDocument? _readDocumentXml(String filePath) {
+    final file = File(filePath);
+    if (!file.existsSync() || file.lengthSync() > _maxDocxFileBytes) {
+      return null;
+    }
+    final fileBytes = file.readAsBytesSync();
+    final archive = ZipDecoder().decodeBytes(fileBytes, verify: false);
+    if (archive.files.length > 2000) return null;
+    ArchiveFile? docXml;
+    for (final f in archive) {
+      if (f.name == 'word/document.xml') {
+        docXml = f;
+        break;
+      }
+    }
+    if (docXml == null || docXml.size > _maxDocumentXmlBytes) return null;
+    final raw =
+        readArchiveFileBounded(docXml, _maxDocumentXmlBytes, label: 'DOCX 文档');
+    final xmlContent = utf8.decode(raw, allowMalformed: true);
+    return XmlDocument.parse(xmlContent);
+  }
 
   /// 从 DOCX 文件中提取原始纯文本
   static Future<String> extractRawText(String filePath) async {
@@ -14,22 +40,13 @@ class DocParserService {
 
   static String _extractRawTextSync(String filePath) {
     try {
-      final fileBytes = File(filePath).readAsBytesSync();
-      final archive = ZipDecoder().decodeBytes(fileBytes);
-      ArchiveFile? docXml;
-      for (final f in archive) {
-        if (f.name == 'word/document.xml') {
-          docXml = f;
-          break;
-        }
-      }
-      if (docXml == null) return '';
-      final xmlContent = utf8.decode(docXml.content as List<int>);
-      final document = XmlDocument.parse(xmlContent);
+      final document = _readDocumentXml(filePath);
+      if (document == null) return '';
       final paragraphs = <String>[];
       for (final p in document.findAllElements('w:p')) {
         final texts = p.findAllElements('w:t');
-        final line = texts.map((t) => t.innerText).join('').trim();
+        final line =
+            MathSymbolNormalizer.normalize(texts.map((t) => t.innerText).join('').trim());
         if (line.isNotEmpty) paragraphs.add(line);
       }
       return paragraphs.join('\n');
@@ -38,16 +55,22 @@ class DocParserService {
     }
   }
 
-  /// 检测文件格式：'docx' / 'doc' / 'unknown'
+  /// 检测文件格式：'docx' / 'doc' / 'unknown'（仅读前 4 字节魔数，避免阻塞主线程）
   static String detectFormat(String filePath) {
+    RandomAccessFile? raf;
     try {
-      final bytes = File(filePath).readAsBytesSync();
+      raf = File(filePath).openSync(mode: FileMode.read);
+      final bytes = raf.readSync(4);
       if (bytes.length < 4) return 'unknown';
       if (bytes[0] == 0x50 && bytes[1] == 0x4B) return 'docx';
       if (bytes[0] == 0xD0 && bytes[1] == 0xCF) return 'doc';
       return 'unknown';
     } catch (_) {
       return 'unknown';
+    } finally {
+      try {
+        raf?.closeSync();
+      } catch (_) {}
     }
   }
 
@@ -60,29 +83,16 @@ class DocParserService {
   /// 解析单个 DOCX 文件核心逻辑
   static List<Question> _parseDocxFile(String filePath, int bankId) {
     try {
-      final fileBytes = File(filePath).readAsBytesSync();
-      final archive = ZipDecoder().decodeBytes(fileBytes);
-
-      // 查找 document.xml
-      ArchiveFile? docXml;
-      for (final file in archive) {
-        if (file.name == 'word/document.xml') {
-          docXml = file;
-          break;
-        }
-      }
-
-      if (docXml == null) return [];
-
-      final xmlContent = utf8.decode(docXml.content as List<int>);
-      final document = XmlDocument.parse(xmlContent);
+      final document = _readDocumentXml(filePath);
+      if (document == null) return [];
 
       // 提取所有段落文本
       final paragraphs = <String>[];
       final elements = document.findAllElements('w:p');
       for (final p in elements) {
         final texts = p.findAllElements('w:t');
-        final line = texts.map((t) => t.innerText).join('');
+        final line = MathSymbolNormalizer.normalize(
+            texts.map((t) => t.innerText).join(''));
         final trimmed = line.trim();
         if (trimmed.isNotEmpty) {
           paragraphs.add(trimmed);
@@ -237,51 +247,69 @@ class DocParserService {
           options.add(_cleanOption(line, optLabel));
         }
       } else if (_isAnswerLine(line)) {
-        correctAnswer = _extractAnswer(line);
+        correctAnswer = _extractAnswer(line, hasOptions: options.isNotEmpty);
       } else if (_isAnalysisLine(line)) {
-        analysis = line.replaceFirst(RegExp(r'^[解析：:]\s*'), '');
-      } else if (!seenLabeledOption && options.isEmpty) {
+        final stripped = line.replaceFirst(RegExp(r'^(?:【?解析】?)[：:\s]*'), '');
+        analysis = analysis == null || analysis.isEmpty
+            ? stripped
+            : '$analysis\n$stripped';
+      } else if (!seenLabeledOption && options.isEmpty && analysis == null) {
         // 首个选项可能没有 A. 前缀，直接当作选项 A
         options.add(line);
+      } else if (analysis != null) {
+        // 已进入解析段：后续多行统一拼接到解析中
+        analysis = analysis.isEmpty ? line : '$analysis\n$line';
       } else if (seenLabeledOption && options.isNotEmpty) {
         // 已有带标签选项的情况下，后续无标签短线可能是续行或新选项
         // 如果是短文本（不含句号），当作选项
         if (line.length < 80 && !line.contains('。') && !line.contains('；')) {
           options.add(line);
-        } else if (correctAnswer == null && analysis == null) {
-          analysis = (analysis ?? '') + '\n$line';
+        } else if (correctAnswer == null) {
+          analysis = line;
         }
-      } else if (correctAnswer == null && analysis == null) {
-        analysis = (analysis ?? '') + '\n$line';
+      } else if (correctAnswer == null) {
+        analysis = line;
       }
     }
 
     if (title.trim().isEmpty) return null;
 
     // 尝试从所有文本中提取答案
-    if (correctAnswer == null) {
-      correctAnswer = _tryExtractAnswerFromText(allText);
-    }
+    correctAnswer ??=
+        _tryExtractAnswerFromText(allText, hasOptions: options.isNotEmpty);
 
     // 推测题型
     String questionType = 'single_choice';
-    if (correctAnswer != null && correctAnswer.contains(',')) {
+    if (options.isNotEmpty &&
+        correctAnswer != null &&
+        correctAnswer.contains(',')) {
       questionType = 'multi_choice';
     } else if (options.isEmpty) {
       // 无选项：看答案判断是填空还是判断
       final ans = correctAnswer?.trim().toUpperCase() ?? '';
-      if (RegExp(r'^(对|错|正确|错误|√|×|A|B)$').hasMatch(ans)) {
+      if (ans == 'A' || ans == 'B') {
+        // 代码审查修复：答案记作 A/B 的判断题，必须翻成「对/错」。
+        // 判断题 UI 只提交对/错、判分侧也不认 A/B，原样保留会让这类题
+        // 无论怎么答都判错，题面还显示正确答案为「A」。
+        correctAnswer = ans == 'A' ? '对' : '错';
+        questionType = 'true_false';
+      } else if (RegExp(r'^(对|错|正确|错误|√|×)$').hasMatch(ans)) {
         questionType = 'true_false';
       } else {
         questionType = 'fill_blank';
       }
     }
 
+    final formattedAnswer =
+        (questionType == 'single_choice' || questionType == 'multi_choice')
+            ? (correctAnswer?.trim().toUpperCase() ?? '')
+            : (correctAnswer?.trim() ?? '');
+
     return Question(
       bankId: bankId,
       title: title.trim(),
       options: options,
-      correctAnswer: correctAnswer?.trim().toUpperCase() ?? '',
+      correctAnswer: formattedAnswer,
       analysis: analysis?.trim(),
       questionType: questionType,
       source: source,
@@ -315,25 +343,46 @@ class DocParserService {
   }
 
   static bool _isAnswerLine(String line) {
-    return RegExp(r'^[答案参考正确][答案案确]?[：:\s]*', caseSensitive: false)
+    return RegExp(r'^(?:【?(?:参考|正确)?答案】?)[：:\s]*', caseSensitive: false)
         .hasMatch(line);
   }
 
-  static String? _extractAnswer(String line) {
-    // 匹配 A-Z（含分隔符，供多选归一；支持 E/F 等五选以上）或 对/错 或 √/×
-    final match = RegExp(r'[答案参考正确][答案案确]?[：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)',
-            caseSensitive: false)
-        .firstMatch(line);
-    if (match != null) {
-      return _normalizeMultiAnswer(match.group(1)!);
+  static String? _extractAnswer(String line, {bool hasOptions = false}) {
+    const prefix = r'(?:【?(?:参考|正确)?答案】?)[：:\s]*';
+    // 先提取前缀后的剩余文本，避免普通句子中的字母或 "正确" 字样误匹配
+    final afterPrefix = RegExp('^$prefix(.+)\$', caseSensitive: false)
+        .firstMatch(line.trim())
+        ?.group(1)
+        ?.trim();
+    if (afterPrefix != null && afterPrefix.isNotEmpty) {
+      // 有选项时按选择题字母多选归一；无选项时仅单字母 A/B 视为判断题兼容写法，
+      // 避免把填空题的化学式/英文词（如 NaCl、DNA）拆成多选字母 A,C,L,N。
+      if (hasOptions &&
+          RegExp(r'^[A-Za-z](?:[A-Za-z、，,;；/\s和及]*[A-Za-z])?$')
+              .hasMatch(afterPrefix)) {
+        return _normalizeMultiAnswer(afterPrefix);
+      }
+      if (!hasOptions && RegExp(r'^[ABab]$').hasMatch(afterPrefix)) {
+        return afterPrefix.toUpperCase();
+      }
+      // 判断题（先检查否定/错误类，避免 "不对" 被 "对" 误判）
+      if (RegExp(r'^(?:不对|不正确|错误|错|×)$').hasMatch(afterPrefix)) {
+        return '错';
+      }
+      if (RegExp(r'^(?:正确|对|√)$').hasMatch(afterPrefix)) {
+        return '对';
+      }
+      // 填空题：保留原始大小写与文本
+      return afterPrefix;
     }
-    // 尝试直接匹配字母
-    final letterMatch =
-        RegExp(r'([A-Za-z][A-Za-z、，,;；/\s]*)').firstMatch(line);
-    if (letterMatch != null) {
-      return _normalizeMultiAnswer(letterMatch.group(1)!);
+    // 兜底：行内不带标准前缀时的提取
+    if (hasOptions) {
+      final letterMatch =
+          RegExp(r'([A-Za-z][A-Za-z、，,;；/\s]*)').firstMatch(line);
+      if (letterMatch != null) {
+        return _normalizeMultiAnswer(letterMatch.group(1)!);
+      }
     }
-    // 判断题（先检查否定/错误类，避免 "不对" 被 "对" 误判）
     if (line.contains('不对') ||
         line.contains('不正确') ||
         line.contains('错误') ||
@@ -344,23 +393,11 @@ class DocParserService {
     if (line.contains('正确') || line.contains('对') || line.contains('√')) {
       return '对';
     }
-    // 填空题：提取 "答案：" 后的全部文本
-    final textMatch = RegExp(r'[答案参考正确][答案案确]?[：:\s]+(.+)',
-            caseSensitive: false)
-        .firstMatch(line);
-    if (textMatch != null) {
-      final text = textMatch.group(1)!.trim();
-      if (text.isNotEmpty && !RegExp(r'^[A-Za-z]+$').hasMatch(text)) {
-        return text;
-      }
-    }
     return null;
   }
 
   static bool _isAnalysisLine(String line) {
-    return line.startsWith('解析') ||
-        line.startsWith('【解析】') ||
-        line.startsWith('【答案】');
+    return line.startsWith('解析') || line.startsWith('【解析】');
   }
 
   /// 多选答案归一（v1.0.2）：A、C / A, C / AC / A和C → A,C（支持 A-Z 五选以上）
@@ -379,30 +416,35 @@ class DocParserService {
   }
 
   /// 尝试从整段文本中提取答案
-  static String? _tryExtractAnswerFromText(String text) {
-    // 在全部文本中搜索"答案"关键词
-    final patterns = [
-      RegExp(r'答案[：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)', caseSensitive: false),
-      RegExp(r'正确答案[：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)', caseSensitive: false),
-      RegExp(r'参考[答案][：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)', caseSensitive: false),
-      RegExp(r'正确[答案][：:\s]*([对错√×])', caseSensitive: false),
-    ];
-
-    for (final p in patterns) {
-      final match = p.firstMatch(text);
-      if (match != null) {
-        final v = match.group(1)!;
-        if (RegExp(r'^[对错√×]$').hasMatch(v)) return v;
-        return _normalizeMultiAnswer(v);
+  static String? _tryExtractAnswerFromText(String text,
+      {bool hasOptions = false}) {
+    if (hasOptions) {
+      final patterns = [
+        RegExp(r'答案[：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)', caseSensitive: false),
+        RegExp(r'正确答案[：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)',
+            caseSensitive: false),
+        RegExp(r'参考答案[：:\s]*([A-Za-z][A-Za-z、，,;；/\s]*)',
+            caseSensitive: false),
+      ];
+      for (final p in patterns) {
+        final match = p.firstMatch(text);
+        if (match != null) {
+          return _normalizeMultiAnswer(match.group(1)!);
+        }
       }
     }
+    final tfMatch = RegExp(r'(?:正确|参考)?答案[：:\s]*([对错√×])', caseSensitive: false)
+        .firstMatch(text);
+    if (tfMatch != null) return tfMatch.group(1);
+
     // 填空题：提取 "答案：" 后的全部文本
-    final textMatch = RegExp(r'[答案参考正确][答案案确]?[：:\s]+(.+?)(?:\n|$|解析|【)',
+    final textMatch = RegExp(
+            r'(?:【?(?:参考|正确)?答案】?)[：:\s]+(.+?)(?:\n|$|解析|【)',
             caseSensitive: false)
         .firstMatch(text);
     if (textMatch != null) {
       final t = textMatch.group(1)!.trim();
-      if (t.isNotEmpty && !RegExp(r'^[A-Da-d]+$').hasMatch(t)) return t;
+      if (t.isNotEmpty) return t;
     }
     return null;
   }

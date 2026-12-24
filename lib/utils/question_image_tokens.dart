@@ -31,8 +31,10 @@ List<QuestionTextSegment> splitByImageTokens(String text) {
   final out = <QuestionTextSegment>[];
   var cursor = 0;
   for (final m in questionImageTokenPattern.allMatches(text)) {
+    final slot = int.tryParse(m.group(1)!);
+    if (slot == null) continue;
     if (m.start > cursor) out.add(QuestionTextRun(text.substring(cursor, m.start)));
-    out.add(QuestionImageSlot(int.parse(m.group(1)!)));
+    out.add(QuestionImageSlot(slot));
     cursor = m.end;
   }
   if (cursor < text.length) out.add(QuestionTextRun(text.substring(cursor)));
@@ -41,10 +43,12 @@ List<QuestionTextSegment> splitByImageTokens(String text) {
 
 /// 文本中出现的图片槽位（升序去重）
 Set<int> imageSlotsIn(String text) {
-  return questionImageTokenPattern
-      .allMatches(text)
-      .map((m) => int.parse(m.group(1)!))
-      .toSet();
+  final out = <int>{};
+  for (final m in questionImageTokenPattern.allMatches(text)) {
+    final slot = int.tryParse(m.group(1)!);
+    if (slot != null) out.add(slot);
+  }
+  return out;
 }
 
 /// 摘要用：去掉占位符（列表行/单行标题里无法内联出图，只留纯文字）
@@ -64,10 +68,11 @@ typedef QuestionImagesRewrite = ({
   String title,
   List<String> options,
   String? analysis,
+  String? material,
   List<QuestionImage> images,
 });
 
-/// 把题目的 (title, options, analysis) 里的图片槽位按阅读顺序
+/// 把题目的 (title, options, analysis, material) 里的图片槽位按阅读顺序
 /// 重编为题内 0..m-1，并从 [pool]（文档级全局槽位 → 图）产出该题配图。
 ///
 /// [pool] 里没有的槽位仍保留占位（渲染时显示「图片缺失」），绝不静默丢图位。
@@ -76,6 +81,7 @@ QuestionImagesRewrite rewriteQuestionImages({
   required String title,
   required List<String> options,
   required String? analysis,
+  String? material,
   required Map<int, QuestionImage> pool,
 }) {
   var next = 0;
@@ -84,7 +90,8 @@ QuestionImagesRewrite rewriteQuestionImages({
   String mapText(String s) {
     final normalized = normalizeImageTokens(s);
     return normalized.replaceAllMapped(questionImageTokenPattern, (m) {
-      final global = int.parse(m.group(1)!);
+      final global = int.tryParse(m.group(1)!);
+      if (global == null) return m.group(0)!;
       final local = next++;
       final src = pool[global];
       if (src != null) images.add(src.asDraftAt(local));
@@ -96,16 +103,19 @@ QuestionImagesRewrite rewriteQuestionImages({
     title: mapText(title),
     options: options.map(mapText).toList(),
     analysis: analysis == null ? null : mapText(analysis),
+    material: material == null ? null : mapText(material),
     images: images,
   );
 }
 
 /// 编辑保存后的删除清理：把 [deletedSlots] 对应的占位符从所有文本字段清掉。
-/// 图片删除即从题目内容中移除（含不可编辑的选项/解析字段）。
-({String title, List<String> options, String? analysis}) stripDeletedImageSlots({
+/// 图片删除即从题目内容中移除（含不可编辑的选项/解析/材料字段）。
+({String title, List<String> options, String? analysis, String? material})
+    stripDeletedImageSlots({
   required String title,
   required List<String> options,
   required String? analysis,
+  String? material,
   required Set<int> deletedSlots,
 }) {
   String strip(String s) {
@@ -120,6 +130,7 @@ QuestionImagesRewrite rewriteQuestionImages({
     title: strip(title),
     options: options.map(strip).toList(),
     analysis: analysis == null ? null : strip(analysis),
+    material: material == null ? null : strip(material),
   );
 }
 
@@ -141,26 +152,34 @@ MaterializeResult materializeQuestionImages({
   required List<Question> questions,
   required Map<int, QuestionImage> pool,
 }) {
+  // 先把容错占位符（如 {{图3}}、img:3）归一为规范 {{img:N}}，确保后续
+  // 「上图」搬移和 used 统计与 rewriteQuestionImages 完全同口径（防重复挂图）。
+  final moved = [
+    for (final q in questions)
+      q.copyWith(
+        title: normalizeImageTokens(q.title),
+        options: q.options.map(normalizeImageTokens).toList(),
+        analysis: q.analysis == null ? null : normalizeImageTokens(q.analysis!),
+        material: q.material == null ? null : normalizeImageTokens(q.material!),
+      ),
+  ];
+
   // 「上图所示」版式：图在两题之间时，占位符会以上一题的尾巴收场。
   // 下一题首行提到上图/前图的，把尾巴上的占位符搬到该题最前——
-  // 这是文本层的确定性修正，不猜几何（反向的「下图所示」尾巴图保持原题不动）
-  final moved = <Question>[];
-  for (var i = 0; i < questions.length; i++) {
-    var title = questions[i].title;
-    if (i + 1 < questions.length &&
-        RegExp(r'上图|前图').hasMatch(questions[i + 1].title.split('\n').first)) {
-      final trailing = RegExp(r'(?:\{\{img:\d+\}\}\s*)+$');
-      final m = trailing.firstMatch(title.trimRight());
+  // 原地顺次更新不跳过 i+1，连续两题都是「上图」也能逐题正确搬移。
+  final trailing = RegExp(r'(?:\{\{img:\d+\}\}\s*)+$');
+  for (var i = 0; i + 1 < moved.length; i++) {
+    if (RegExp(r'上图|前图').hasMatch(moved[i + 1].title.split('\n').first)) {
+      final title = moved[i].title.trimRight();
+      final m = trailing.firstMatch(title);
       if (m != null) {
         final tokens = m.group(0)!.trim();
-        title = title.replaceRange(m.start, m.end, '').trimRight();
-        moved.add(questions[i].copyWith(title: title));
-        moved.add(questions[i + 1].copyWith(title: '$tokens\n${questions[i + 1].title}'));
-        i++; // 下一题已并入处理
-        continue;
+        final trimmedTitle = title.replaceRange(m.start, m.end, '').trimRight();
+        moved[i] = moved[i].copyWith(title: trimmedTitle);
+        moved[i + 1] =
+            moved[i + 1].copyWith(title: '$tokens\n${moved[i + 1].title}');
       }
     }
-    moved.add(questions[i].copyWith(title: title));
   }
 
   final used = <int>{};
@@ -170,6 +189,7 @@ MaterializeResult materializeQuestionImages({
       used.addAll(imageSlotsIn(o));
     }
     if (q.analysis != null) used.addAll(imageSlotsIn(q.analysis!));
+    if (q.material != null) used.addAll(imageSlotsIn(q.material!));
   }
 
   final out = <Question>[];
@@ -178,12 +198,14 @@ MaterializeResult materializeQuestionImages({
       title: q.title,
       options: q.options,
       analysis: q.analysis,
+      material: q.material,
       pool: pool,
     );
     out.add(q.copyWith(
       title: r.title,
       options: r.options,
       analysis: r.analysis,
+      material: r.material,
       images: r.images,
     ));
   }
@@ -229,6 +251,7 @@ int nextFreeSlot(Question q) {
     scan(o);
   }
   scan(q.analysis);
+  scan(q.material);
   for (final i in q.images) {
     if (i.position > max) max = i.position;
   }

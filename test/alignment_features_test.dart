@@ -81,7 +81,15 @@ void main() {
         await db.getFullQuestionsByKnowledgePoint('未打标签', 'all');
     expect(untaggedQuestions.map((q) => q.id).toSet(), {untaggedId});
 
-    expect(await db.getUntaggedErrorCount(), 1);
+    expect(await db.getUntaggedQuestionCount(), 1);
+  });
+
+  test('打标签覆盖模板导入/未做错的题，不再限定错题本', () async {
+    final db = DatabaseService.instance;
+    final id = await seedBank(); // 不在 error_book 里
+    expect(await db.getUntaggedQuestionCount(), 1);
+    final pending = await db.getUntaggedQuestions();
+    expect(pending.map((q) => q.id), contains(id));
   });
 
   test('AI 失败标记不进入知识点分组（与正确率排行同口径）', () async {
@@ -94,7 +102,7 @@ void main() {
     final byKp = {for (final k in kps) k['kp'] as String: k['cnt'] as int};
     // v1.0.2 设计审查修复：AI 失败标记不再产生伪分组
     expect(byKp.containsKey('AI请求失败'), isFalse);
-    expect(await db.getUntaggedErrorCount(), 0);
+    expect(await db.getUntaggedQuestionCount(), 0);
     // 打标签成功
     await db.updateQuestionKnowledgePoint(id, '免疫应答');
     final kps2 = await db.getKnowledgePointStats('all');

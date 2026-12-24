@@ -14,11 +14,26 @@ class TamperCheck {
   /// SHA-256 → Base64 → 取前 16 位（与 MainActivity.getSignatureHash 输出格式一致）
   static const String officialHash = 'Q6ngoZDOGzAlUFW0';
 
+  /// 构建模式判据。**默认值即生产行为**（`kDebugMode`）。
+  ///
+  /// `@visibleForTesting` 注入点：flutter test 只有 debug/JIT（没有
+  /// `--release`/`--profile`），比对分支此前在宿主上永远被短路，等于「真正的
+  /// 防篡改比对没有测试」；单测把它置 false 就能在宿主上跑 release 语义。
+  @visibleForTesting
+  static bool Function() isDebugBuild = () => kDebugMode;
+
+  /// 平台判据。**默认值即生产行为**（`Platform.isAndroid`）。
+  ///
+  /// `@visibleForTesting` 注入点：宿主不是 Android，比对分支的第二道门同样
+  /// 打不开；单测把它置 true 才能走到原生通道比对。
+  @visibleForTesting
+  static bool Function() isAndroid = () => Platform.isAndroid;
+
   static Future<bool> verify() async {
     try {
-      if (kDebugMode) return true;
+      if (isDebugBuild()) return true;
 
-      if (Platform.isAndroid) {
+      if (isAndroid()) {
         return await _verifyAndroid();
       }
       // 桌面/其他平台无签名校验概念，放行

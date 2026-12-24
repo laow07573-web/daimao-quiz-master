@@ -19,14 +19,28 @@ if (flutterRoot == null) {
     throw new Exception("Flutter SDK not found. Define location with flutter.sdk in the local.properties file.")
 }
 
-def flutterVersionCode = localProperties.getProperty('flutter.versionCode')
-if (flutterVersionCode == null) {
-    flutterVersionCode = '1'
+// ── 版本号：唯一来源是 pubspec.yaml ──────────────────────────────────────────
+// 以前读 local.properties 的 flutter.versionName/flutter.versionCode，而那个文件
+// 被 .gitignore 忽略、由 flutter 工具在构建时写入：干净克隆（或陈旧的 local.properties）
+// 就会退回 '1' / '1.0'，与 pubspec 声明的版本对不上。
+// 现在直接解析 ../pubspec.yaml 的 `version: x.y.z+build`；缺失/格式不对一律 fail-fast，
+// 绝不静默退回 1/1.0。
+def pubspecFile = rootProject.file('../pubspec.yaml')
+if (!pubspecFile.exists()) {
+    throw new GradleException("找不到 pubspec.yaml（期望：${pubspecFile}），无法确定 versionName/versionCode")
 }
-
-def flutterVersionName = localProperties.getProperty('flutter.versionName')
-if (flutterVersionName == null) {
-    flutterVersionName = '1.0'
+def versionMatch = (pubspecFile.text =~ /(?m)^version:\s*([^\s#]+)\s*$/)
+if (!versionMatch.find()) {
+    throw new GradleException('pubspec.yaml 里没有顶层 `version:` 行（期望形如 version: 1.29.0+21）')
+}
+def pubspecVersion = versionMatch.group(1)
+def pubspecParts = pubspecVersion.split('\\+', 2)
+def flutterVersionName = pubspecParts[0].trim()
+def flutterVersionCode = pubspecParts.length > 1 ? pubspecParts[1].trim() : null
+if (!(flutterVersionName ==~ /\d+(\.\d+)*/) || flutterVersionCode == null
+        || !(flutterVersionCode ==~ /\d+/)) {
+    throw new GradleException(
+        "pubspec.yaml 的 version 必须是 `<名称>+<构建号>` 且构建号为正整数（当前：${pubspecVersion}）")
 }
 
 // ── ABI 过滤：把 Flutter 的 --target-platform 映射成 ndk.abiFilters ──────────

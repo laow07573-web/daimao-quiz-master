@@ -49,6 +49,7 @@ class _GuideAnchorState extends State<GuideAnchor> {
 
   GuideController? _controller;
   Route<dynamic>? _route;
+  String? _registeredId;
 
   @override
   void didChangeDependencies() {
@@ -61,15 +62,21 @@ class _GuideAnchorState extends State<GuideAnchor> {
     _unregister();
     _controller = controller;
     _route = route;
-    controller?.registry.register(widget.id, _key, route);
+    if (controller != null) {
+      _registeredId = widget.id;
+      controller.registry.register(widget.id, _key, route);
+    }
   }
 
   @override
   void didUpdateWidget(GuideAnchor oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.id != widget.id) {
-      _unregister();
-      _controller?.registry.register(widget.id, _key, _route);
+    if (oldWidget.id != widget.id && _controller != null) {
+      if (_registeredId != null) {
+        _controller!.registry.unregister(_registeredId!, _key);
+      }
+      _registeredId = widget.id;
+      _controller!.registry.register(widget.id, _key, _route);
     }
   }
 
@@ -80,7 +87,10 @@ class _GuideAnchorState extends State<GuideAnchor> {
   }
 
   void _unregister() {
-    _controller?.registry.unregister(widget.id, _key);
+    if (_controller != null && _registeredId != null) {
+      _controller!.registry.unregister(_registeredId!, _key);
+    }
+    _registeredId = null;
     _controller = null;
     _route = null;
   }

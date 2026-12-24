@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import '../../services/theme_service.dart';
 import '../../utils/design_tokens.dart';
@@ -23,7 +24,8 @@ class GuideTour extends StatefulWidget {
   State<GuideTour> createState() => _GuideTourState();
 }
 
-class _GuideTourState extends State<GuideTour> {
+class _GuideTourState extends State<GuideTour>
+    with SingleTickerProviderStateMixin {
   /// 锚点就绪前的重试间隔
   static const Duration _retryEvery = Duration(milliseconds: 100);
 
@@ -73,6 +75,13 @@ class _GuideTourState extends State<GuideTour> {
   @override
   void initState() {
     super.initState();
+    // 控制器必须在 initState 建好：late final 的惰性初始化若被 dispose 触发，
+    // createTicker 会去问已失效的祖先（TickerMode），测试里直接断言失败。
+    _holeCtrl = AnimationController(
+      vsync: this,
+      duration: MaoMotion.slow,
+      value: 1,
+    );
     _lastIndex = _guide.index;
     _lastRouteEpoch = _guide.routeEpoch;
     _prepare();
@@ -105,16 +114,49 @@ class _GuideTourState extends State<GuideTour> {
   void dispose() {
     _retry?.cancel();
     _follow?.cancel();
+    _holeCtrl.dispose();
     super.dispose();
+  }
+
+  // ── 遮罩洞的位置过渡 ──
+  //
+  // 2026-10-10 动效评审：原来用 5 个 `AnimatedPositioned` 动 left/top/width/height，
+  // 等于每帧重新布局（评审记为必修项）。现在改为**一个 CustomPaint 画遮罩与描边**，
+  // 布局完全静止，只有洞的矩形在动——动画期间的每一帧都只是重绘。
+  late final AnimationController _holeCtrl;
+  Rect? _holeFrom;
+  Rect? _holeTo;
+
+  /// 当前正在显示的洞（过渡中为插值结果）
+  Rect? get _animatedHole {
+    final to = _holeTo;
+    if (to == null) return null;
+    final from = _holeFrom;
+    if (from == null) return to;
+    final t = MaoMotion.emphasized.transform(_holeCtrl.value);
+    return Rect.lerp(from, to, t) ?? to;
   }
 
   void _setHole(Rect? r) {
     if (!mounted) return;
     if (!_built) {
       _hole = r;
+      _holeFrom = r;
+      _holeTo = r;
       return;
     }
-    setState(() => _hole = r);
+    setState(() {
+      _hole = r;
+      // 从「当前显示位置」开始，而不是从上一个目标位置——连点下一步时不会跳回
+      _holeFrom = _animatedHole ?? r?.deflate(6);
+      _holeTo = r;
+      _holeCtrl.duration = MaoMotion.effective(context, MaoMotion.slow);
+      if (_holeCtrl.duration == Duration.zero) {
+        _holeCtrl.value = 1;
+      } else {
+        _holeCtrl.forward(from: 0);
+      }
+    });
   }
 
   /// 进入当前步：清状态、必要时切 Tab，然后等一帧再测量
@@ -126,11 +168,7 @@ class _GuideTourState extends State<GuideTour> {
     _lastMeasuredId = null;
     _anchorId = null;
     _revealed = false;
-    if (_built) {
-      setState(() => _hole = null);
-    } else {
-      _hole = null;
-    }
+    // 保留上一处高亮作过渡起点，量到新控件前暂时关闭点透。
 
     final tab = _step.tab;
     if (tab != null && tab != _guide.currentTab) {
@@ -207,6 +245,7 @@ class _GuideTourState extends State<GuideTour> {
 
   void _retryLater() {
     _tries++;
+    if (_tries == _waitingTries && _hole != null) _setHole(null);
     // 路由变化当时没判成功的那次前进：新页面异步加载完（锚点出现）就补上
     _guide.tickPendingFollow();
     if (_tries > _maxTries) {
@@ -273,7 +312,7 @@ class _GuideTourState extends State<GuideTour> {
     if (_step.anchorIds.isEmpty) return '读完点右边继续';
     if (_tries <= _waitingTries) return '点高亮处继续';
     // 导航步没有「下一步」按钮，兜底提示就不能再让人去找它
-    return _step.awaitAction ? '这步的入口还没出现，可点跳过' : '这步的入口还没出现，可点跳过或下一步';
+    return _step.awaitAction ? '入口暂未出现，可结束引导' : '入口暂未出现，可继续下一步';
   }
 
   void _next() => _guide.next();
@@ -285,75 +324,53 @@ class _GuideTourState extends State<GuideTour> {
     _built = true;
     final ac = AppThemeColors.of(context);
     final media = MediaQuery.of(context);
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          _overlay(context, ac, media.copyWith(size: constraints.biggest)),
+    );
+  }
+
+  Widget _overlay(
+      BuildContext context, AppThemeColors ac, MediaQueryData media) {
     _screen = media.size;
     _safe = media.padding;
 
     final hole = _hole;
-    final anim = MaoMotion.effective(context, MaoMotion.slow);
     // 中性黑遮罩（不用画布色：浅色主题下画布色等于白色蒙版，压不暗）
     const scrim = MaoScrim.guide;
 
     return Stack(
       children: [
         if (hole == null)
-          Positioned.fill(child: const _ScrimBlock(color: scrim))
-        else ...[
-          // 四块遮罩夹出洞：洞内不铺遮罩 → 高亮处的真实控件照常可点
-          AnimatedPositioned(
-            duration: anim,
-            curve: MaoMotion.emphasized,
-            left: 0,
-            right: 0,
-            top: 0,
-            height: math.max(0, hole.top),
-            child: const _ScrimBlock(color: scrim),
-          ),
-          AnimatedPositioned(
-            duration: anim,
-            curve: MaoMotion.emphasized,
-            left: 0,
-            right: 0,
-            top: hole.bottom,
-            bottom: 0,
-            child: const _ScrimBlock(color: scrim),
-          ),
-          AnimatedPositioned(
-            duration: anim,
-            curve: MaoMotion.emphasized,
-            left: 0,
-            top: hole.top,
-            width: math.max(0, hole.left),
-            height: hole.height,
-            child: const _ScrimBlock(color: scrim),
-          ),
-          AnimatedPositioned(
-            duration: anim,
-            curve: MaoMotion.emphasized,
-            left: hole.right,
-            top: hole.top,
-            right: 0,
-            height: hole.height,
-            child: const _ScrimBlock(color: scrim),
-          ),
-          // 洞的强调描边（不拦截触摸）
-          AnimatedPositioned(
-            duration: anim,
-            curve: MaoMotion.emphasized,
-            left: hole.left,
-            top: hole.top,
-            width: hole.width,
-            height: hole.height,
-            child: IgnorePointer(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(MaoRadius.large),
-                  border: Border.all(
-                      color: ac.accent, width: MaoLine.width + 0.5),
-                ),
-              ),
+          const Positioned.fill(child: _ScrimBlock(color: scrim))
+        else
+          // 一个自定义绘制层扛下遮罩 + 洞 + 描边：
+          // · 布局静止（Positioned.fill），只有洞的矩形在动 → 动画期间纯重绘；
+          // · _HolePunch 让**洞内不参与命中**，高亮处的真实控件照常可点，
+          //   洞外仍然吃掉点击（与原来 4 块遮罩的行为一致）。
+          Positioned.fill(
+            child: AnimatedBuilder(
+              animation: _holeCtrl,
+              builder: (context, _) {
+                final animated = _animatedHole;
+                if (animated == null) {
+                  return const _ScrimBlock(color: scrim);
+                }
+                return _HolePunch(
+                  hole: _anchorId == null ? Rect.zero : animated.intersect(hole),
+                  child: CustomPaint(
+                    painter: _SpotlightPainter(
+                      hole: animated,
+                      scrim: scrim,
+                      ringColor: ac.accent,
+                      ringWidth: MaoLine.width + 0.5,
+                      radius: MaoRadius.large,
+                    ),
+                  ),
+                );
+              },
             ),
           ),
-        ],
         _bubble(context, ac, media),
       ],
     );
@@ -365,25 +382,13 @@ class _GuideTourState extends State<GuideTour> {
     final total = _guide.steps.length;
     final index = _guide.index;
     final hole = _hole;
-    const gap = MaoSpace.sm;
-
-    // 竖排位：优先洞下方，放不下改洞上方（用 bottom 锚定，气泡高度不确定也精确）
-    double? top;
-    double? bottom;
-    if (hole != null) {
-      final roomBelow = media.size.height - media.padding.bottom - hole.bottom;
-      final roomAbove = hole.top - media.padding.top;
-      if (roomBelow >= _bubbleEstHeight + gap) {
-        top = hole.bottom + gap;
-      } else if (roomAbove >= _bubbleEstHeight + gap) {
-        bottom = media.size.height - (hole.top - gap);
-      } else {
-        // 上下都放不下（目标几乎占满一屏）：气泡压到底部，
-        // 让上方仍然看得出「这一块被高亮」，而不是居中去盖住整个洞
-        bottom = media.padding.bottom + MaoSpace.md;
-      }
-    }
-
+    final available = media.size.height - media.padding.vertical;
+    final roomBelow = media.size.height - media.padding.bottom -
+        (hole?.bottom ?? 0) - MaoSpace.md * 2;
+    final roomAbove = (hole?.top ?? 0) - media.padding.top - MaoSpace.md * 2;
+    final dockAbove = hole != null &&
+        roomBelow < _bubbleEstHeight && roomAbove > roomBelow;
+    final maxHeight = available - MaoSpace.md * 2;
     final card = MJSurface(
       padding: const EdgeInsets.all(MaoSpace.md),
       child: Column(
@@ -396,12 +401,24 @@ class _GuideTourState extends State<GuideTour> {
               const Spacer(),
               // 跳过永远可用：引导不能把人困住
               MJButton(
-                label: '跳过',
+                label: '结束引导',
                 kind: MJButtonKind.ghost,
                 dense: true,
                 onPressed: _skip,
               ),
             ],
+          ),
+          const SizedBox(height: MaoSpace.sm),
+          TweenAnimationBuilder<double>(
+            tween: Tween<double>(begin: 0, end: (index + 1) / total),
+            duration: MaoMotion.effective(context, MaoMotion.overlay),
+            curve: Curves.easeOutCubic,
+            builder: (_, progress, __) => LinearProgressIndicator(
+              value: progress,
+              minHeight: 3,
+              color: ac.accent,
+              backgroundColor: ac.surfaceAlt,
+            ),
           ),
           const SizedBox(height: MaoSpace.sm),
           Text(step.title,
@@ -425,8 +442,7 @@ class _GuideTourState extends State<GuideTour> {
               if (!step.awaitAction) ...[
                 const SizedBox(width: MaoSpace.xs),
                 MJButton(
-                  label: step.nextLabel ??
-                      (index == total - 1 ? '完成' : '下一步'),
+                  label: step.nextLabel ?? (index == total - 1 ? '完成' : '下一步'),
                   icon: index == total - 1
                       ? Icons.check_rounded
                       : Icons.arrow_forward,
@@ -440,42 +456,40 @@ class _GuideTourState extends State<GuideTour> {
       ),
     );
 
-    // 每步入场轻淡入：key 随步号换血重播
-    final animated = TweenAnimationBuilder<double>(
-      key: ValueKey<int>(index),
-      tween: Tween<double>(begin: 0, end: 1),
-      duration: MaoMotion.effective(context, MaoMotion.normal),
-      curve: MaoMotion.standard,
-      builder: (_, t, child) => Opacity(
-        opacity: t,
-        child:
-            Transform.translate(offset: Offset(0, (1 - t) * 10), child: child),
-      ),
-      child: card,
-    );
-
-    final width =
-        math.min(380.0, math.max(240.0, media.size.width - MaoSpace.md * 2));
-
-    if (hole == null) {
-      return Positioned.fill(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: width),
-            child: animated,
+    return Positioned.fill(
+      child: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(MaoSpace.md),
+          child: AnimatedAlign(
+            alignment: dockAbove ? Alignment.topCenter : Alignment.bottomCenter,
+            duration: MaoMotion.effective(context, MaoMotion.overlay),
+            curve: Curves.easeOutCubic,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 380,
+                maxHeight: math.max(1.0, maxHeight),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: SingleChildScrollView(
+                  child: TweenAnimationBuilder<double>(
+                    key: ValueKey(_guide.chapter.id),
+                    tween: Tween(begin: 0, end: 1),
+                    duration: MaoMotion.effective(context, MaoMotion.overlay),
+                    curve: Curves.easeOutCubic,
+                    builder: (_, t, child) => Opacity(
+                      opacity: t,
+                      child: Transform.translate(
+                        offset: Offset(0, (dockAbove ? -16 : 16) * (1 - t)),
+                        child: child,
+                      ),
+                    ),
+                    child: card,
+                  ),
+                ),
+              ),
+            ),
           ),
-        ),
-      );
-    }
-    return Positioned(
-      left: MaoSpace.md,
-      right: MaoSpace.md,
-      top: top,
-      bottom: bottom,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: width),
-          child: animated,
         ),
       ),
     );
@@ -497,4 +511,85 @@ class _ScrimBlock extends StatelessWidget {
       child: ColoredBox(color: color),
     );
   }
+}
+
+/// 命中层：**洞内放行、洞外吃掉点击**。
+///
+/// 这是把「四块遮罩夹出洞」换成「一个绘制层」时必须补回的一环——原来洞内不含任何
+/// 遮罩 widget，点击自然落到下层真实控件；现在遮罩是一整块，就得靠命中测试把洞挖掉。
+class _HolePunch extends SingleChildRenderObjectWidget {
+  const _HolePunch({required this.hole, required super.child});
+
+  final Rect hole;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderHolePunch(hole);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderHolePunch renderObject) {
+    renderObject.hole = hole;
+  }
+}
+
+class _RenderHolePunch extends RenderProxyBox {
+  _RenderHolePunch(this._hole);
+
+  Rect _hole;
+
+  set hole(Rect value) {
+    if (value == _hole) return;
+    _hole = value;
+    markNeedsPaint();
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (_hole.contains(position)) return false; // 洞内放行给下层真实控件
+    return super.hitTest(result, position: position);
+  }
+
+  @override
+  bool hitTestSelf(Offset position) => true; // 洞外由遮罩自己吃掉
+}
+
+/// 遮罩 + 洞 + 描边，一次画完。
+///
+/// 用 even-odd 填充规则挖洞：一个铺满的大矩形 + 一个洞的圆角矩形，
+/// 奇偶规则下重叠区被挖空——比 saveLayer + BlendMode.clear 便宜，也不用裁剪。
+class _SpotlightPainter extends CustomPainter {
+  _SpotlightPainter({
+    required this.hole,
+    required this.scrim,
+    required this.ringColor,
+    required this.ringWidth,
+    required this.radius,
+  });
+
+  final Rect hole;
+  final Color scrim;
+  final Color ringColor;
+  final double ringWidth;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final full = Path()..addRect(Offset.zero & size);
+    final cut = Path()
+      ..addRRect(RRect.fromRectAndRadius(hole, Radius.circular(radius)));
+    final mask = Path.combine(PathOperation.difference, full, cut);
+    canvas.drawPath(mask, Paint()..color = scrim);
+    // 洞的强调描边
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(hole, Radius.circular(radius)),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = ringWidth
+        ..color = ringColor,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SpotlightPainter old) =>
+      old.hole != hole || old.scrim != scrim || old.ringColor != ringColor;
 }

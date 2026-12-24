@@ -1,29 +1,36 @@
-import '../utils/app_constants.dart';
-import '../utils/design_tokens.dart';
-import '../services/theme_service.dart';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
+
 import '../models/question.dart';
 import '../services/app_state.dart';
 import '../services/docx_export_service.dart';
 import '../services/export_storage.dart';
-import 'package:flutter/services.dart';
 import '../services/fsrs_service.dart';
+import '../services/theme_service.dart';
+import '../utils/app_constants.dart';
+import '../utils/cloze_parser.dart';
+import '../utils/design_tokens.dart';
 import '../utils/format_utils.dart';
 import '../utils/question_image_tokens.dart';
 import '../utils/responsive.dart';
+import '../utils/text_direction_helper.dart';
+import '../widgets/ai_response_widget.dart';
 import '../widgets/guide/guide_anchor.dart';
 import '../widgets/guide/guide_steps.dart';
-import '../widgets/ai_response_widget.dart';
 import '../widgets/kit/mj_kit.dart';
+import '../widgets/question_edit_dialog.dart';
 import 'quiz_screen.dart';
 
-/// 错题本（v1.0.2 重写）
-/// 三个筛选：全部（到期∪收藏去重）/ 错题（纯到期）/ 收藏
-/// 知识点分组面板：计数与复习范围同口径；空知识点并入「未打标签」
-/// 切换筛选清空已选题库；无匹配清残留题；寒暑假 + API 未配置统一拦截
-/// v1.0.2 对齐里程碑：生成建议（本地精炼 + AI 深度诊断）/ 导出错题 JSON
+/// 错题本（v2.0 深度重做）
+///
+/// - 仪表盘总览 + FSRS 记忆压力条（逾期 / 今日到期 / 高频顽固 / 收藏）
+/// - 一键战术速刷（今日急救 / 顽固错题爆破 / 背题速览）
+/// - 双视图切换：「题库总览」（薄弱知识点雷达 + 题库网格卡）与「逐题清单」（搜索 + 题型/状态筛选 + 排序 + 行内展开预览 + 斩题/编辑/单题重做）
+/// - 底部固定发射台：支持题量上限、按紧迫度/乱序切换、刷题/背题一键直达
 class ErrorBookScreen extends StatefulWidget {
   /// [initialFilter]：'all' 全部（到期∪收藏）/ 'wrong' 错题 / 'bookmark' 收藏
   const ErrorBookScreen({super.key, this.initialFilter = 'all'});
@@ -34,18 +41,45 @@ class ErrorBookScreen extends StatefulWidget {
   State<ErrorBookScreen> createState() => _ErrorBookScreenState();
 }
 
+enum _ErrorViewMode { overview, recent24h, deck }
+
+enum _DeckSort { urgency, mostWrong, lowestAcc, recent }
+
 class _ErrorBookScreenState extends State<ErrorBookScreen> {
   List<Map<String, dynamic>>? _stats;
-  bool _loading = true;
-  final Set<int> _selectedBanks = {};
-  late String _filter = widget.initialFilter;
   List<Map<String, dynamic>> _kpStats = [];
+  List<ErrorQuestionItem> _items = [];
+  List<ErrorQuestionItem> _recent24hItems = [];
+  bool _loading = true;
+  bool _itemsLoading = false;
+  int _scopedLoadSeq = 0;
   bool _adviceLoading = false;
+  bool _launching = false;
+  bool _showAllKps = false;
+
+  final Set<int> _selectedBanks = {};
+  final Set<int> _expandedIds = {};
+  final Set<int> _collapsedRecentBanks = {};
+  int? _recent24hBankFilter;
+  bool _recent24hOnlyUnresolved = false;
+  late String _filter = widget.initialFilter;
+  _ErrorViewMode _viewMode = _ErrorViewMode.overview;
+
+  // 逐题清单筛选与排序
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _searchQuery = '';
+  String _urgencyFilter = 'all'; // all / overdue / today / stubborn / bookmark
+  String _typeFilter = 'all'; // all / material / questionType
+  _DeckSort _deckSort = _DeckSort.urgency;
+
+  // 发射台复习参数
+  int? _reviewLimit; // null = 全部，或 15 / 30
+  bool _shuffleReview = false;
 
   static const _filters = [
     ('all', '全部'),
-    ('wrong', '错题'),
-    ('bookmark', '收藏'),
+    ('wrong', '只看错题'),
+    ('bookmark', '只看收藏'),
   ];
 
   String get _emptyText => switch (_filter) {
@@ -54,33 +88,70 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         _ => '当前没有错题或收藏',
       };
 
-  @override
-  void initState() {
-    super.initState();
-    _loadStats();
-  }
-
   String get _countKey => switch (_filter) {
         'wrong' => 'due_count',
         'bookmark' => 'bookmark_count',
         _ => 'all_count',
       };
 
-  Future<void> _loadStats() async {
-    // v1.0.2 修复：加载异常不卡在转圈态，提示错误并回到空态
+  @override
+  void initState() {
+    super.initState();
+    _loadAll();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadAll() async {
     try {
       final appState = context.read<AppState>();
       final stats = await appState.getErrorBookStats();
       if (!mounted) return;
+      final recent24h = await appState.getRecent24hWrongItems();
+      if (!mounted) return;
+      final validBankIds = {
+        for (final it in recent24h) it.question.bankId,
+      };
+      if (_recent24hBankFilter != null &&
+          !validBankIds.contains(_recent24hBankFilter)) {
+        _recent24hBankFilter = null;
+      }
+      if (stats.isEmpty && recent24h.isEmpty) {
+        setState(() {
+          _stats = stats;
+          _recent24hItems = const [];
+          _kpStats = [];
+          _items = [];
+          _loading = false;
+        });
+        return;
+      }
+      if (stats.isEmpty && recent24h.isNotEmpty) {
+        setState(() {
+          _stats = stats;
+          _recent24hItems = recent24h;
+          _kpStats = [];
+          _items = [];
+          _viewMode = _ErrorViewMode.recent24h;
+          _loading = false;
+        });
+        return;
+      }
       setState(() {
         _stats = stats;
+        _recent24hItems = recent24h;
         _loading = false;
       });
-      await _loadKpStats(appState);
+      await _loadScopedData(appState);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _stats = [];
+        _recent24hItems = const [];
         _loading = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -89,25 +160,48 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     }
   }
 
-  /// 知识点分组：范围必须与「复习 / 导出」一致（当前筛选 + 已选题库）。
-  /// 面板计数、点击下钻、导出「最薄弱知识点」三处都按同一个 [bankIds] 收窄，
-  /// 否则勾选题库后，面板列出的知识点在导出时会命中 0 行。
-  Future<void> _loadKpStats(AppState appState) async {
+  /// 同步加载当前筛选 + 已选题库下的「知识点分组」与「逐题富数据」。
+  /// 顺序执行 SQL 查询，避免并发抢占 sqflite 锁触发 10s 看门狗定时器；
+  /// 并通过 [_scopedLoadSeq] 在一次 setState 中原子提交，彻底消除筛选切换时的塌缩与闪烁。
+  Future<void> _loadScopedData(AppState appState) async {
     final bankIds =
         _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
+    final filter = _filter;
+    final seq = ++_scopedLoadSeq;
+    if (mounted) setState(() => _itemsLoading = true);
     try {
-      final filter = _filter;
       final kps =
           await appState.getKnowledgePointStats(filter, bankIds: bankIds);
-      // 防竞态：筛选或题库选择已变，这轮结果作废
-      if (!mounted || _filter != filter || !_sameSelection(bankIds)) return;
-      setState(() => _kpStats = kps);
+      if (!mounted ||
+          seq != _scopedLoadSeq ||
+          _filter != filter ||
+          !_sameSelection(bankIds)) {
+        return;
+      }
+      final items =
+          await appState.getRichErrorItems(filter, bankIds: bankIds);
+      if (!mounted ||
+          seq != _scopedLoadSeq ||
+          _filter != filter ||
+          !_sameSelection(bankIds)) {
+        return;
+      }
+      setState(() {
+        _kpStats = kps;
+        _items = items;
+        _itemsLoading = false;
+      });
     } catch (_) {
-      // 知识点分组失败不影响主列表
+      if (!mounted ||
+          seq != _scopedLoadSeq ||
+          _filter != filter ||
+          !_sameSelection(bankIds)) {
+        return;
+      }
+      setState(() => _itemsLoading = false);
     }
   }
 
-  /// 与上一轮查询时的题库选择是否一致（用于丢弃过期结果）
   bool _sameSelection(Set<int>? bankIds) {
     if (bankIds == null) return _selectedBanks.isEmpty;
     return bankIds.length == _selectedBanks.length &&
@@ -118,11 +212,12 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     if (_filter == filter) return;
     setState(() {
       _filter = filter;
-      // 切换筛选时清空已选题库（防泄漏）
       _selectedBanks.clear();
-      _kpStats = [];
+      _expandedIds.clear();
+      _showAllKps = false;
+      // 不清空 _kpStats / _items：保留旧内容直到新结果原子落位，防止版面塌缩与数字闪零
     });
-    await _loadKpStats(context.read<AppState>());
+    await _loadScopedData(context.read<AppState>());
   }
 
   int get _totalCount {
@@ -152,9 +247,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         _selectedBanks.addAll(ids);
       }
     });
-    // 与单题库勾选一致：知识点面板要跟着新范围重算，否则「最薄弱知识点」导出
-    // 用的还是上一轮范围（全选后范围变最大，导出的知识点可能一题都命中不了）。
-    _loadKpStats(context.read<AppState>());
+    _loadScopedData(context.read<AppState>());
   }
 
   bool _guard(AppState appState) {
@@ -164,147 +257,435 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
       );
       return true;
     }
-    // v1.0.2 修复：错题复习不依赖 AI，不再要求 API Key
     return false;
   }
 
-  /// v1.0.2 对齐原版：知识点标签点击 → 底部弹窗列出该知识点题目，可复习
+  List<ErrorQuestionItem> _filteredDeckItems(DateTime now) {
+    final q = _searchQuery.trim().toLowerCase();
+    final out = _items.where((it) {
+      if (_urgencyFilter == 'due' && !it.isDueAt(now)) return false;
+      if (_urgencyFilter == 'overdue' && !it.isOverdueAt(now)) return false;
+      if (_urgencyFilter == 'today' && !it.isDueTodayAt(now)) return false;
+      if (_urgencyFilter == 'stubborn' && !it.isStubborn) return false;
+      if (_urgencyFilter == 'bookmark' && !it.isBookmarked) return false;
+
+      if (_typeFilter == 'material') {
+        if (!it.question.hasMaterial) return false;
+      } else if (_typeFilter != 'all' &&
+          it.question.questionType != _typeFilter) {
+        return false;
+      }
+
+      if (q.isNotEmpty) {
+        final hay = [
+          it.question.title,
+          it.question.knowledgePoint ?? '',
+          it.question.chapter ?? '',
+          it.question.correctAnswer,
+          it.bankName,
+        ].join(' ').toLowerCase();
+        if (!hay.contains(q)) return false;
+      }
+      return true;
+    }).toList();
+
+    out.sort((a, b) {
+      switch (_deckSort) {
+        case _DeckSort.urgency:
+          return b.urgencyScoreAt(now).compareTo(a.urgencyScoreAt(now));
+        case _DeckSort.mostWrong:
+          final w = b.wrong.compareTo(a.wrong);
+          if (w != 0) return w;
+          return b.answered.compareTo(a.answered);
+        case _DeckSort.lowestAcc:
+          final aa = a.accuracy ?? 1.0;
+          final ba = b.accuracy ?? 1.0;
+          final cmp = aa.compareTo(ba);
+          if (cmp != 0) return cmp;
+          return b.wrong.compareTo(a.wrong);
+        case _DeckSort.recent:
+          return (b.lastAnsweredAt ?? '').compareTo(a.lastAnsweredAt ?? '');
+      }
+    });
+    return out;
+  }
+
+  /// 统一启动复习/背题：直接进 QuizScreen，返回后刷新统计与清单。
+  Future<void> _launchQuestions(
+    List<Question> questions, {
+    String sessionMode = 'error_review',
+    bool shuffle = false,
+    QuizMode quizMode = QuizMode.normal,
+    String emptyMessage = '暂无符合条件的题目',
+  }) async {
+    if (_launching) return;
+    final appState = context.read<AppState>();
+    if (_guard(appState)) return;
+    if (questions.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(emptyMessage)));
+      return;
+    }
+    _launching = true;
+    try {
+      await appState.startCustomErrorReview(
+        questions: questions,
+        sessionMode: sessionMode,
+        shuffle: shuffle,
+        persistSession: quizMode != QuizMode.memorize,
+      );
+      if (!mounted) return;
+      if (appState.quizQuestions.isEmpty) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(emptyMessage)));
+        return;
+      }
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => QuizScreen(quizMode: quizMode)),
+      );
+      if (!mounted) return;
+      await _loadAll();
+    } finally {
+      _launching = false;
+    }
+  }
+
+  List<ErrorQuestionItem> _filteredRecent24hItems() {
+    return _recent24hItems.where((it) {
+      if (_recent24hBankFilter != null &&
+          it.question.bankId != _recent24hBankFilter) {
+        return false;
+      }
+      if (_recent24hOnlyUnresolved && it.latestIsCorrect == true) {
+        return false;
+      }
+      return true;
+    }).toList();
+  }
+
+  /// 按题库分组近 24 小时错题（各组按组内最新出错时间倒序排列）。
+  List<({int bankId, String bankName, String? latestWrongAt, List<ErrorQuestionItem> items})>
+      _groupRecent24hByBank(List<ErrorQuestionItem> items) {
+    final map = <int, List<ErrorQuestionItem>>{};
+    final nameMap = <int, String>{};
+    for (final it in items) {
+      final bid = it.question.bankId;
+      map.putIfAbsent(bid, () => []).add(it);
+      nameMap[bid] = it.bankName;
+    }
+    final groups = [
+      for (final entry in map.entries)
+        (
+          bankId: entry.key,
+          bankName: nameMap[entry.key] ?? '题库 #${entry.key}',
+          latestWrongAt: entry.value
+              .map((e) => e.lastWrongAt)
+              .whereType<String>()
+              .fold<String?>(
+                null,
+                (best, cur) =>
+                    best == null || cur.compareTo(best) > 0 ? cur : best,
+              ),
+          items: entry.value,
+        ),
+    ];
+    groups.sort(
+      (a, b) => (b.latestWrongAt ?? '').compareTo(a.latestWrongAt ?? ''),
+    );
+    return groups;
+  }
+
+  Future<void> _startPrimaryReview({QuizMode quizMode = QuizMode.normal}) async {
+    final now = DateTime.now();
+    if (_viewMode == _ErrorViewMode.recent24h) {
+      final filtered = _filteredRecent24hItems();
+      final capped = _reviewLimit != null && filtered.length > _reviewLimit!
+          ? filtered.take(_reviewLimit!).toList()
+          : filtered;
+      await _launchQuestions(
+        [for (final it in capped) it.question],
+        sessionMode: 'recent_24h_review',
+        shuffle: _shuffleReview,
+        quizMode: quizMode,
+        emptyMessage: '当前筛选下没有近 24 小时错题',
+      );
+      return;
+    }
+    if (_viewMode == _ErrorViewMode.deck) {
+      final filtered = _filteredDeckItems(now);
+      final capped = _reviewLimit != null && filtered.length > _reviewLimit!
+          ? filtered.take(_reviewLimit!).toList()
+          : filtered;
+      await _launchQuestions(
+        [for (final it in capped) it.question],
+        shuffle: _shuffleReview,
+        quizMode: quizMode,
+      );
+      return;
+    }
+
+    final appState = context.read<AppState>();
+    if (_guard(appState)) return;
+    final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
+    // 优先使用已拉取并排序好的富列表，避免重复查库，同时按紧迫度排列
+    var source = _items;
+    if (source.isEmpty) {
+      source = await appState.getRichErrorItems(_filter, bankIds: bankIds);
+      if (!mounted) return;
+    }
+    if (source.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('暂无符合条件的题目')));
+      return;
+    }
+    final ordered = List<ErrorQuestionItem>.of(source)
+      ..sort((a, b) => b.urgencyScoreAt(now).compareTo(a.urgencyScoreAt(now)));
+    final picked = _reviewLimit != null && ordered.length > _reviewLimit!
+        ? ordered.take(_reviewLimit!).toList()
+        : ordered;
+    await _launchQuestions(
+      [for (final it in picked) it.question],
+      shuffle: _shuffleReview,
+      quizMode: quizMode,
+    );
+  }
+
+  Future<void> _startBankQuickReview(int bankId) async {
+    final appState = context.read<AppState>();
+    final qs = await appState.getFullErrorQuestions(_filter, bankIds: {bankId});
+    if (!mounted) return;
+    await _launchQuestions(qs, shuffle: _shuffleReview);
+  }
+
+  Future<void> _startStubbornSprint() async {
+    final stubborn = _items.where((it) => it.wrong > 0).toList()
+      ..sort((a, b) {
+        final w = b.wrong.compareTo(a.wrong);
+        if (w != 0) return w;
+        return (a.accuracy ?? 1.0).compareTo(b.accuracy ?? 1.0);
+      });
+    final picked = stubborn.take(20).map((e) => e.question).toList();
+    await _launchQuestions(
+      picked,
+      shuffle: false,
+      emptyMessage: '当前范围还没有多次做错的题目',
+    );
+  }
+
+  Future<void> _masterQuestion(ErrorQuestionItem item) async {
+    final id = item.question.id;
+    if (id == null) return;
+    final appState = context.read<AppState>();
+    await appState.masterErrorQuestion(id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('已标记掌握，FSRS 已推迟 14 天以上'),
+        duration: MaoMotion.toast,
+      ),
+    );
+    await _loadAll();
+  }
+
+  Future<void> _toggleBookmark(ErrorQuestionItem item) async {
+    final id = item.question.id;
+    if (id == null) return;
+    final appState = context.read<AppState>();
+    await appState.toggleErrorBook(id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(item.isBookmarked ? '已取消收藏' : '已加入收藏'),
+        duration: MaoMotion.toast,
+      ),
+    );
+    await _loadAll();
+  }
+
+  Future<void> _editQuestion(Question q) async {
+    final appState = context.read<AppState>();
+    await showDialog<void>(
+      context: context,
+      builder: (_) => QuestionEditDialog(
+        question: q,
+        onSave: (r) async {
+          await appState.saveQuestionEdits(
+            q,
+            title: r.title,
+            answer: r.answer,
+            type: r.type,
+            analysis: r.analysis,
+            images: r.images,
+            resetRecords: r.resetRecords,
+          );
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已保存'), duration: MaoMotion.toast),
+          );
+          await _loadAll();
+        },
+      ),
+    );
+  }
+
+  /// 知识点标签点击 → 底部弹窗列出该知识点题目，可直接刷题或背题
   Future<void> _showKpQuestions(String kp) async {
     final ac = AppThemeColors.of(context);
     final appState = context.read<AppState>();
     final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
     final questions = await appState
         .getFullQuestionsByKnowledgePoint(kp, _filter, bankIds: bankIds);
-    // v1.0.2 FSRS 可见化：逐题复习卡（下次复习时间）
     final ids = questions.map((q) => q.id).whereType<int>().toList();
     final cards = await appState.getFsrsCardsByIds(ids);
-    // 逐题作答统计（做过几次 / 正确率）：一次 GROUP BY 聚合，不逐题查库
     final stats = await appState.getQuestionStatsByIds(ids);
     if (!mounted) return;
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: ac.background,
-      // 平板适配：弹窗限宽居中
-      constraints: const BoxConstraints(maxWidth: kSheetMaxWidth),
-      shape: const RoundedRectangleBorder(
-          borderRadius:
-              BorderRadius.vertical(top: Radius.circular(MaoRadius.card))),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                      color: ac.textSecondary.withOpacity(0.3),
-                      borderRadius: BorderRadius.circular(MaoRadius.chip)),
-                ),
+    MJSheet.show<void>(
+      context,
+      title: '$kp · ${questions.length} 题',
+      maxWidth: kSheetMaxWidth,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (questions.isEmpty)
+            Text('该知识点暂无符合条件的题目',
+                style: MaoType.bodyStyle.copyWith(color: ac.textSecondary))
+          else
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * 0.48,
               ),
-              const SizedBox(height: 16),
-              Text('$kp · ${questions.length} 题',
-                  style: TextStyle(
-                      fontSize: MaoType.h3,
-                      fontWeight: FontWeight.bold,
-                      color: ac.textPrimary)),
-              const SizedBox(height: 10),
-              if (questions.isEmpty)
-                Text('该知识点暂无符合条件的题目',
-                    style: TextStyle(
-                        fontSize: MaoType.body, color: ac.textSecondary))
-              else
-                Flexible(
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: questions.length > 8 ? 8 : questions.length,
-                    itemBuilder: (context, i) {
-                      final q = questions[i];
-                      final card = q.id != null ? cards[q.id] : null;
-                      final st = q.id != null ? stats[q.id] : null;
-                      final due = card != null &&
-                          FSRSService.isDue(card, DateTime.now());
-                      // 摘要行放不下内联图：题干去占位符，用「图 N」提示
-                      // （进题复习时图片随题完整显示）
-                      final imgSlots = <int>{
-                        ...imageSlotsIn(q.title),
-                        for (final o in q.options) ...imageSlotsIn(o),
-                        if (q.analysis != null) ...imageSlotsIn(q.analysis!),
-                      }.length;
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 5),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '${i + 1}. ${stripImageTokens(q.title)}',
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: MaoType.body,
-                                        color: ac.textPrimary),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  // 逐题统计：做过几次 · 正确率 · FSRS 复习轮数 · 下次复习
-                                  Text(
-                                    questionStatLine((
-                                      question: q,
-                                      answered: st?.$1 ?? 0,
-                                      correct: st?.$2 ?? 0,
-                                      card: card,
-                                    )),
-                                    // 允许两行：窄屏单行放不下「下次复习」——而它正是
-                                    // FSRS 可见化要展示的内容，截掉就白做了
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: MaoType.caption,
-                                      color: due ? ac.danger : ac.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (imgSlots > 0) ...[
-                              const SizedBox(width: 6),
-                              Text('图$imgSlots',
-                                  style: TextStyle(
-                                      fontSize: MaoType.micro,
-                                      color: ac.textTertiary)),
-                            ],
-                          ],
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: questions.length > 20 ? 20 : questions.length,
+                separatorBuilder: (_, __) => const MJDivider(),
+                itemBuilder: (context, i) {
+                  final q = questions[i];
+                  final card = q.id != null ? cards[q.id] : null;
+                  final st = q.id != null ? stats[q.id] : null;
+                  final due =
+                      card != null && FSRSService.isDue(card, DateTime.now());
+                  final imgSlots = <int>{
+                    ...imageSlotsIn(q.title),
+                    for (final o in q.options) ...imageSlotsIn(o),
+                    if (q.analysis != null) ...imageSlotsIn(q.analysis!),
+                  }.length;
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: MaoSpace.xs),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2, right: 8),
+                          child: MJTag(q.typeLabel, filled: false),
                         ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${i + 1}. ${ClozeParser.stripSyntax(stripImageTokens(q.title))}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: MaoType.bodyStyle
+                                    .copyWith(color: ac.textPrimary),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                questionStatLine((
+                                  question: q,
+                                  answered: st?.$1 ?? 0,
+                                  correct: st?.$2 ?? 0,
+                                  card: card,
+                                )),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: MaoType.captionStyle.copyWith(
+                                  color: due ? ac.danger : ac.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (imgSlots > 0) ...[
+                          const SizedBox(width: 6),
+                          Text('图$imgSlots',
+                              style: MaoType.microStyle
+                                  .copyWith(color: ac.textTertiary)),
+                        ],
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          if (questions.isNotEmpty) ...[
+            const SizedBox(height: MaoSpace.md),
+            Row(
+              children: [
+                Expanded(
+                  child: MJButton(
+                    label: '背题浏览',
+                    kind: MJButtonKind.secondary,
+                    icon: Icons.menu_book_outlined,
+                    expand: true,
+                    onPressed: () {
+                      Navigator.pop(context);
+                      _launchQuestions(
+                        questions,
+                        sessionMode: 'kp_review',
+                        quizMode: QuizMode.memorize,
                       );
                     },
                   ),
                 ),
-              const SizedBox(height: 14),
-              if (questions.isNotEmpty)
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
+                const SizedBox(width: MaoSpace.sm),
+                Expanded(
+                  flex: 2,
+                  child: MJButton(
+                    label: '复习该知识点',
+                    icon: Icons.play_arrow_rounded,
+                    expand: true,
                     onPressed: () {
-                      Navigator.pop(ctx);
+                      Navigator.pop(context);
                       _startKpReview(kp);
                     },
-                    child: const Text('复习该知识点'),
                   ),
                 ),
-            ],
-          ),
-        ),
+              ],
+            ),
+          ],
+        ],
       ),
     );
   }
 
-  /// v1.0.2 对齐里程碑：AI 生成建议（薄弱知识点精炼 + 复习优先级）
+  Future<void> _startKpReview(String kp) async {
+    if (_launching) return;
+    final appState = context.read<AppState>();
+    if (_guard(appState)) return;
+    _launching = true;
+    try {
+      final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
+      await appState.startErrorReview(mode: _filter, bankIds: bankIds, kp: kp);
+      if (!mounted) return;
+      if (appState.quizQuestions.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('该知识点暂无符合条件的题目')),
+        );
+        return;
+      }
+      await Navigator.push(
+          context, MaterialPageRoute(builder: (_) => const QuizScreen()));
+      if (!mounted) return;
+      await _loadAll();
+    } finally {
+      _launching = false;
+    }
+  }
+
+  /// AI 生成建议（薄弱知识点精炼 + 复习优先级）
   Future<void> _generateAdvice() async {
     final appState = context.read<AppState>();
     if (_guard(appState)) return;
@@ -315,29 +696,31 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
       return;
     }
     final ai = appState.aiService;
-    if (ai == null) return;
+    if (ai == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先在设置页配置 API Key')),
+      );
+      return;
+    }
 
     setState(() => _adviceLoading = true);
-    // v1.0.2 修复：生成建议异常时复位 loading 并提示，不再永久禁用按钮
     try {
-      // 统计文本：知识点 + 错题数 + 正确率（本地精炼已按错题统计排序）
-      // 正确率必须与错题数同范围：收窄到已选题库后，正确率若还是全库口径，
-      // 两个数字互相矛盾，AI 会据此给出错误结论
       final accByKp = await appState.getAccuracyByKnowledgePoint(
           bankIds: _selectedBanks.isEmpty ? null : _selectedBanks);
-      // v1.0.2 对齐里程碑：各知识点数据：
-      final statsText = '各知识点数据：\n' +
-          _kpStats.map((s) {
-            final kp = s['kp'] as String;
-            final row =
-                accByKp.where((a) => (a['kp'] as String?) == kp).firstOrNull;
-            final total = (row?['total'] as int?) ?? 0;
-            final correct = (row?['correct'] as int?) ?? 0;
-            final acc = total > 0
-                ? '${(correct / total * 100).toStringAsFixed(1)}%'
-                : '无记录';
-            return '**$kp**：错题 ${s['cnt']} 道，正确率 $acc';
-          }).join('\n');
+      final accMap = <String, Map<String, dynamic>>{
+        for (final a in accByKp)
+          if (a['name'] is String) a['name'] as String: a,
+      };
+      final statsText = '各知识点数据：\n${_kpStats.map((s) {
+        final kp = s['kp'] as String;
+        final row = accMap[kp];
+        final total = (row?['total'] as int?) ?? 0;
+        final correct = (row?['correct'] as int?) ?? 0;
+        final acc = total > 0
+            ? '${(correct / total * 100).toStringAsFixed(1)}%'
+            : '无记录';
+        return '**$kp**：错题 ${s['cnt']} 道，正确率 $acc';
+      }).join('\n')}';
 
       final result = await ai.generateKpAdvice(statsText);
       if (!mounted) return;
@@ -347,11 +730,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         builder: (ctx) => AlertDialog(
           title: const Text('薄弱知识点建议'),
           content: SingleChildScrollView(
-            // 必须走富文本渲染器：generateKpAdvice 的提示词就是让 AI
-            // 「用 ## 分标题、**粗体** 突出知识点名和关键数据」，
-            // 之前这里用 SelectableText 原样显示，用户看到的是
-            // 「## 最优先复习知识点」「**病理学**」这种源码。
-            // SelectionArea 保留可选中复制的能力。
             child: SelectionArea(
               child: AiResponseWidget(text: result, fontSize: MaoType.body),
             ),
@@ -371,21 +749,13 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     }
   }
 
-  /// 导出错题：先让用户选范围，再导出为 .json（可再导入）。
-  ///
-  /// 选项对应产品要求：最薄弱知识点 / 最近 / 近一周 / 近一个月 / 自定义选题；
-  /// 「错得最多的」是默认排序（`wrong DESC`），在 SQL 里完成，不拉全量到 Dart 排。
+  /// 导出错题：范围选择 → 格式选择 → 分享落盘
   Future<void> _showExportOptions() async {
     final appState = context.read<AppState>();
     final ac = AppThemeColors.of(context);
     final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
-    // 先把知识点分组刷到当前范围：勾选题库触发的重算是异步的，这里直接读
-    // _kpStats 可能仍是上一轮快照，那样「最薄弱知识点」导出的范围跟弹窗上写的
-    // 名字就对不上了。
-    await _loadKpStats(appState);
+    await _loadScopedData(appState);
     if (!mounted) return;
-    // 当前筛选下的题数（用于在选项上标注规模）。取不到就写「题数未知」，
-    // 不让一次统计失败把整个导出入口卡死。
     int? total;
     try {
       total = await appState.getFullErrorCount(_filter, bankIds: bankIds);
@@ -400,9 +770,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     final action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: ac.background,
-      // isScrollControlled：不让 sheet 高度被限制在屏高 9/16。选项按内容定高，
-      // 放得下时不出现滚动视图（Android 没有滚动条，半截选项会像渲染故障），
-      // 同时把「可拖拽关闭」的手势还给 sheet。SingleChildScrollView 只兜底大字号。
       isScrollControlled: true,
       constraints: const BoxConstraints(maxWidth: kSheetMaxWidth),
       shape: const RoundedRectangleBorder(
@@ -419,10 +786,17 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                 Text('导出错题',
                     style: MaoType.h2Style.copyWith(color: ac.textPrimary)),
                 const SizedBox(height: MaoSpace.xxs),
-                Text('导出为 .json，可再导入回猫卷；默认按「错得最多」排序，各选项另有说明',
+                Text('默认按「错得最多」排序，支持 Word 打印稿或 JSON 回导',
                     style:
                         MaoType.captionStyle.copyWith(color: ac.textSecondary)),
                 const SizedBox(height: MaoSpace.md),
+                if (_recent24hItems.isNotEmpty)
+                  _ExportOption(
+                    icon: Icons.bolt_outlined,
+                    title: '近 24 小时错题',
+                    subtitle: '共 ${_recent24hItems.length} 题，不受 FSRS 排期限制',
+                    onTap: () => Navigator.pop(ctx, 'recent24h'),
+                  ),
                 _ExportOption(
                   icon: Icons.filter_alt_outlined,
                   title: '当前筛选',
@@ -468,10 +842,18 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     );
     if (action == null || !mounted) return;
 
-    // 先定「导哪些题」，再问「答案怎么排」：一次只让用户做一个决定，
-    // 也避免把范围参数在两层弹窗之间反复传递出错。
     _ExportScope? scope;
     switch (action) {
+      case 'recent24h':
+        final ids = {
+          for (final it in _recent24hItems)
+            if (it.question.id != null) it.question.id!,
+        };
+        scope = _ExportScope(
+          questionIds: ids,
+          recentFirst: true,
+          label: '近 24 小时错题',
+        );
       case 'current':
         scope = _ExportScope(bankIds: bankIds, label: '当前筛选');
       case 'recent':
@@ -507,10 +889,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     }
   }
 
-  /// 第二步：答案怎么排。
-  ///
-  /// 这一屏带一个示意动画，把「答案跟着题目」和「答案集中在末页」两种排布
-  /// 直接演出来——光看文字说明（尤其「最后一页」）很难立刻想象成稿什么样。
   Future<String?> _showExportStyle(_ExportScope scope) async {
     final ac = AppThemeColors.of(context);
     return showModalBottomSheet<String>(
@@ -565,7 +943,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     );
   }
 
-  /// 自定义选题：列表多选，返回选中的题目 id（取消或空选返回 null）。
   Future<Set<int>?> _pickQuestions({Set<int>? bankIds}) async {
     final appState = context.read<AppState>();
     final ac = AppThemeColors.of(context);
@@ -616,7 +993,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                   ],
                 ),
                 const SizedBox(height: MaoSpace.xs),
-                // 懒加载 + 限高：错题可能上百道，不用 Column 一次全展开
                 ConstrainedBox(
                   constraints: BoxConstraints(
                       maxHeight: MediaQuery.of(ctx).size.height * 0.5),
@@ -644,8 +1020,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                             style: MaoType.bodyStyle
                                 .copyWith(color: ac.textPrimary)),
                         subtitle: Text(questionStatLine(it),
-                            // 单行：窄屏（LG G7 可用宽约 275px）下这行不截断就会
-                            // 折成两行，列表里行高参差
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: MaoType.microStyle
@@ -658,10 +1032,8 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: selected.isEmpty
-                        ? null
-                        : () => Navigator.pop(ctx, true),
-                    // 空选时说明该做什么，而不是显示自相矛盾的「确定（0 题）」
+                    onPressed:
+                        selected.isEmpty ? null : () => Navigator.pop(ctx, true),
                     child: Text(selected.isEmpty
                         ? '请先选择题目（共 ${cards.length} 题）'
                         : '下一步（${selected.length} 题）'),
@@ -677,11 +1049,9 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     return selected;
   }
 
-  /// 导出为 .json（可再导入回猫卷）。
   Future<void> _exportJson(_ExportScope s) async {
     final appState = context.read<AppState>();
     final messenger = ScaffoldMessenger.of(context);
-    // 先声明再在 try 里赋值：catch 分支一定 return，Dart 的定值分析能通过
     (String?, int) result;
     try {
       result = await appState.exportErrorQuestionsJson(
@@ -691,11 +1061,9 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         knowledgePoint: s.knowledgePoint,
         window: s.window,
         recentFirst: s.recentFirst,
-        includeStats: true, // 带上「做过几次/正确率/FSRS」，便于外部查看
+        includeStats: true,
       );
     } catch (e) {
-      // 导出链路里的数据库异常（例如旧机上绑定变量超限）以前会静默抛出，
-      // 用户点了没有任何反应；这里至少让他看到失败原因。
       if (!mounted) return;
       messenger.showSnackBar(SnackBar(content: Text('导出失败：$e')));
       return;
@@ -709,7 +1077,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     await _share(messenger, path, '已导出 $count 题', '猫卷错题导出');
   }
 
-  /// 导出为 .docx 打印稿（纸质题目）。
   Future<void> _exportDocx(
       _ExportScope s, DocxAnswerPlacement placement) async {
     final appState = context.read<AppState>();
@@ -742,18 +1109,12 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     await _share(messenger, path, '已导出 $count 题（$where）', '猫卷错题练习');
   }
 
-  /// 把产物交给系统分享，并告诉用户文件保存到了哪个文件夹。
-  ///
-  /// 提示放在分享**之后**：系统分享面板是全屏的，先弹的 SnackBar 会在用户从
-  /// 面板返回之前就超时消失，等于白提示。有了文件夹，用户即使没分享、也没记住
-  /// 文件名，也能自己按目录翻出来（打印、发同学、存档）。
   Future<void> _share(ScaffoldMessengerState messenger, String path,
       String okText, String subject) async {
     var shared = true;
     try {
       await Share.shareXFiles([XFile(path)], subject: subject);
     } catch (e) {
-      // v1.0.2 设计审查修复：分享失败不再静默
       shared = false;
       if (mounted) {
         messenger.showSnackBar(SnackBar(
@@ -781,7 +1142,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
       action: SnackBarAction(
         label: '复制路径',
         onPressed: () {
-          // 连文件名一起复制：目录里可能有多份导出，只有目录分不出哪份是这次的
           Clipboard.setData(ClipboardData(text: path));
           messenger.hideCurrentSnackBar();
           messenger.showSnackBar(const SnackBar(
@@ -793,82 +1153,747 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     ));
   }
 
-  Future<void> _startReview() async {
-    final appState = context.read<AppState>();
-    if (_guard(appState)) return;
+  /// 顶部简洁概览卡：用一张说人话的卡片替代原 4 张重复 KPI + 进度条 + 3 个重名战术按钮。
+  Widget _buildOverviewCard(AppThemeColors ac, DateTime now) {
+    final total = _selectedBanks.isEmpty ? _totalCount : _totalSelected;
+    final dueCount = _items.where((e) => e.isDueAt(now)).length;
+    final stubborn = _items.where((e) => e.isStubborn).length;
+    final bookmarked = _items.where((e) => e.isBookmarked).length;
+    final wrongCount = _items.where((e) => e.wrong > 0).length;
+    final scopeTitle = _selectedBanks.isEmpty
+        ? '当前待复习错题'
+        : '已选 ${_selectedBanks.length} 个题库';
 
-    final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
-    // v1.0.2 修复：复习前确认数量（对齐首页「定向爆破」的选择行为）
-    final count = await appState.getFullErrorCount(_filter, bankIds: bankIds);
-    if (!mounted) return;
-    if (count <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        // v1.0.2 对齐里程碑：暂无符合条件的题目
-        const SnackBar(content: Text('暂无符合条件的题目')),
-      );
-      return;
-    }
-    final label = _filters.firstWhere((f) => f.$1 == _filter).$2;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('错题复习'),
-        content: Text('本次复习「$label」共 $count 题，确定开始？'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('开始复习')),
+    return MJSurface(
+      padding: const EdgeInsets.all(MaoSpace.md),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  scopeTitle,
+                  style: MaoType.captionStyle.copyWith(color: ac.textSecondary),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    MaoAnimatedNumber(
+                      total,
+                      size: 34,
+                      weight: FontWeight.w700,
+                      color: total > 0 ? ac.accent : ac.textPrimary,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '题',
+                      style: MaoType.captionStyle
+                          .copyWith(color: ac.textSecondary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  children: [
+                    Text(
+                      '需复习 $dueCount',
+                      style: MaoType.microStyle.copyWith(
+                        color: dueCount > 0 ? ac.danger : ac.textSecondary,
+                        fontFeatures: MaoType.tabular,
+                      ),
+                    ),
+                    Text(
+                      '多次做错 $stubborn',
+                      style: MaoType.microStyle.copyWith(
+                        color: stubborn > 0 ? ac.info : ac.textSecondary,
+                        fontFeatures: MaoType.tabular,
+                      ),
+                    ),
+                    if (bookmarked > 0)
+                      Text(
+                        '已收藏 $bookmarked',
+                        style: MaoType.microStyle.copyWith(
+                          color: ac.textSecondary,
+                          fontFeatures: MaoType.tabular,
+                        ),
+                      ),
+                    if (_recent24hItems.isNotEmpty)
+                      InkWell(
+                        onTap: () => setState(
+                          () => _viewMode = _ErrorViewMode.recent24h,
+                        ),
+                        borderRadius: MaoRadius.chipBorder,
+                        child: Text(
+                          '近24h错 ${_recent24hItems.length} 题 →',
+                          style: MaoType.microStyle.copyWith(
+                            color: ac.accent,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: MaoType.tabular,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (wrongCount > 0) ...[
+            const SizedBox(width: MaoSpace.sm),
+            OutlinedButton(
+              onPressed: _startStubbornSprint,
+              style: OutlinedButton.styleFrom(
+                side: BorderSide(color: ac.accent.withOpacity(0.6)),
+                foregroundColor: ac.accent,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.local_fire_department_outlined,
+                          size: 15, color: ac.accent),
+                      const SizedBox(width: 4),
+                      Text(
+                        '高频错题',
+                        style: MaoType.captionStyle.copyWith(
+                          color: ac.accent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '练前 ${math.min(20, wrongCount)} 题',
+                    style: MaoType.microStyle.copyWith(
+                      color: ac.textSecondary,
+                      fontFeatures: MaoType.tabular,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
-    if (ok != true || !mounted) return;
-
-    await appState.startErrorReview(mode: _filter, bankIds: bankIds);
-    if (appState.quizQuestions.isEmpty) {
-      // 无匹配时清空残留旧题（防泄漏）
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        // v1.0.2 对齐里程碑：暂无符合条件的题目
-        const SnackBar(content: Text('暂无符合条件的题目')),
-      );
-      return;
-    }
-    if (!mounted) return;
-    await Navigator.push(
-        context, MaterialPageRoute(builder: (_) => const QuizScreen()));
-    // v1.0.2 修复：复习返回后刷新统计（FSRS 已更新）
-    await _loadStats();
   }
 
-  Future<void> _startKpReview(String kp) async {
-    final appState = context.read<AppState>();
-    if (_guard(appState)) return;
-    final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
-    await appState.startErrorReview(mode: _filter, bankIds: bankIds, kp: kp);
-    if (appState.quizQuestions.isEmpty) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        // v1.0.2 对齐里程碑：该知识点暂无符合条件的题目
-        const SnackBar(content: Text('该知识点暂无符合条件的题目')),
-      );
-      return;
+  Widget _buildControlBar(AppThemeColors ac, bool wide) {
+    final viewSeg = SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: MJSegmentedControl<_ErrorViewMode>(
+        dense: true,
+        value: _viewMode,
+        segments: [
+          (_ErrorViewMode.overview, '按题库浏览'),
+          (_ErrorViewMode.deck, '逐题清单 (${_items.length})'),
+          (_ErrorViewMode.recent24h, '近24h错题 (${_recent24hItems.length})'),
+        ],
+        onChanged: (v) => setState(() => _viewMode = v),
+      ),
+    );
+
+    if (_viewMode == _ErrorViewMode.recent24h) {
+      return Align(alignment: Alignment.centerLeft, child: viewSeg);
     }
-    if (!mounted) return;
-    await Navigator.push(
-        context, MaterialPageRoute(builder: (_) => const QuizScreen()));
-    // v1.0.2 修复：复习返回后刷新统计
-    await _loadStats();
+
+    // 用清晰不挤压的 MJChip 行替代旧版「Flexible(MJSegmentedControl) + Spacer」——
+    // 彻底杜绝窄屏下把文字挤没成空白红黑块的渲染 Bug。
+    final filterChips = GuideAnchor(
+      id: GuideAnchorIds.errorbookFilter,
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          for (final (key, label) in _filters)
+            MJChip(
+              dense: true,
+              label: label,
+              selected: _filter == key,
+              onTap: () => _switchFilter(key),
+            ),
+        ],
+      ),
+    );
+
+    final selectAllBtn = _viewMode == _ErrorViewMode.overview
+        ? TextButton(
+            onPressed: _toggleSelectAll,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            child: Text(
+              _allSelected ? '取消全选' : '全选题库',
+              style: MaoType.captionStyle.copyWith(color: ac.accent),
+            ),
+          )
+        : null;
+
+    if (wide) {
+      return Row(
+        children: [
+          viewSeg,
+          const SizedBox(width: MaoSpace.md),
+          Expanded(child: filterChips),
+          if (selectAllBtn != null) ...[
+            const SizedBox(width: MaoSpace.xs),
+            selectAllBtn,
+          ],
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(alignment: Alignment.centerLeft, child: viewSeg),
+        const SizedBox(height: MaoSpace.xs + 2),
+        Row(
+          children: [
+            Expanded(child: filterChips),
+            if (selectAllBtn != null) selectAllBtn,
+          ],
+        ),
+      ],
+    );
   }
 
-  /// 单张题库卡（窄屏列表与宽屏网格共用）
+  Widget _buildRecent24hBanner(
+    AppThemeColors ac,
+    List<ErrorQuestionItem> filteredItems,
+    int totalBanks,
+  ) {
+    final unresolvedCount =
+        _recent24hItems.where((e) => e.latestIsCorrect != true).length;
+    final bankChoices = <int, String>{};
+    for (final it in _recent24hItems) {
+      bankChoices[it.question.bankId] = it.bankName;
+    }
+
+    return MJSurface(
+      accentEdge: !ac.isTelemetry,
+      padding: const EdgeInsets.all(MaoSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: MaoSpace.sm,
+            runSpacing: MaoSpace.sm,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.bolt_rounded, size: 17, color: ac.accent),
+                      const SizedBox(width: 4),
+                      Text(
+                        '近 24 小时错题速刷',
+                        style: MaoType.h3Style.copyWith(
+                          color: ac.textPrimary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '共 ${filteredItems.length} 题 · 涉及 $totalBanks 个题库 · 不受 FSRS 排期限制，考前可反复重刷',
+                    style: MaoType.microStyle.copyWith(
+                      color: ac.textSecondary,
+                      fontFeatures: MaoType.tabular,
+                    ),
+                  ),
+                ],
+              ),
+              if (filteredItems.isNotEmpty)
+                MJButton(
+                  dense: true,
+                  expand: false,
+                  kind: MJButtonKind.secondary,
+                  label: '一键重刷',
+                  icon: Icons.play_arrow_rounded,
+                  onPressed: _startPrimaryReview,
+                ),
+            ],
+          ),
+          if (_recent24hItems.isNotEmpty) ...[
+            const SizedBox(height: MaoSpace.sm),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                MJChip(
+                  dense: true,
+                  label: '全部 (${_recent24hItems.length})',
+                  selected: !_recent24hOnlyUnresolved,
+                  onTap: () =>
+                      setState(() => _recent24hOnlyUnresolved = false),
+                ),
+                MJChip(
+                  dense: true,
+                  label: '仍未订正 ($unresolvedCount)',
+                  selected: _recent24hOnlyUnresolved,
+                  onTap: () =>
+                      setState(() => _recent24hOnlyUnresolved = true),
+                ),
+              ],
+            ),
+            if (bankChoices.length >= 2) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  MJChip(
+                    dense: true,
+                    label: '全部题库',
+                    selected: _recent24hBankFilter == null,
+                    onTap: () =>
+                        setState(() => _recent24hBankFilter = null),
+                  ),
+                  for (final entry in bankChoices.entries)
+                    MJChip(
+                      dense: true,
+                      label: entry.value,
+                      selected: _recent24hBankFilter == entry.key,
+                      onTap: () => setState(
+                        () => _recent24hBankFilter = entry.key,
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecent24hBankGroup(
+    AppThemeColors ac,
+    DateTime now,
+    ({int bankId, String bankName, String? latestWrongAt, List<ErrorQuestionItem> items}) group,
+  ) {
+    final collapsed = _collapsedRecentBanks.contains(group.bankId);
+    final latestLabel = _relativeWrongTime(group.latestWrongAt, now);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: MaoSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          MJSurface(
+            tone: MJTone.alt,
+            padding: const EdgeInsets.symmetric(
+              horizontal: MaoSpace.sm,
+              vertical: MaoSpace.xs + 2,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    onTap: () => setState(() {
+                      if (!_collapsedRecentBanks.remove(group.bankId)) {
+                        _collapsedRecentBanks.add(group.bankId);
+                      }
+                    }),
+                    child: Row(
+                      children: [
+                        AnimatedRotation(
+                          turns: collapsed ? -0.25 : 0.0,
+                          duration: MaoMotion.effective(context, MaoMotion.tap),
+                          curve: MaoMotion.standard,
+                          child: Icon(
+                            Icons.expand_more,
+                            size: 18,
+                            color: ac.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                group.bankName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: MaoType.h3Style.copyWith(
+                                  color: ac.textPrimary,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 1),
+                              Text(
+                                [
+                                  '错 ${group.items.length} 题',
+                                  if (latestLabel != null) '最近出错：$latestLabel',
+                                ].join(' · '),
+                                style: MaoType.microStyle.copyWith(
+                                  color: ac.textSecondary,
+                                  fontFeatures: MaoType.tabular,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: MaoSpace.xs),
+                MJButton(
+                  dense: true,
+                  expand: false,
+                  kind: MJButtonKind.secondary,
+                  label: '重刷本库',
+                  icon: Icons.play_arrow_rounded,
+                  onPressed: () => _launchQuestions(
+                    [for (final it in group.items) it.question],
+                    sessionMode: 'recent_24h_review',
+                    shuffle: _shuffleReview,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          MJCollapse(
+            expanded: !collapsed,
+            child: Padding(
+              padding: const EdgeInsets.only(top: MaoSpace.xs),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < group.items.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: MaoSpace.xs),
+                      child: _ErrorQuestionTile(
+                        item: group.items[i],
+                        now: now,
+                        expanded: _expandedIds.contains(
+                            group.items[i].question.id ??
+                                -(group.bankId * 10000 + i)),
+                        onToggleExpand: () {
+                          final qid = group.items[i].question.id ??
+                              -(group.bankId * 10000 + i);
+                          setState(() {
+                            if (!_expandedIds.remove(qid)) {
+                              _expandedIds.add(qid);
+                            }
+                          });
+                        },
+                        onPracticeOne: () => _launchQuestions(
+                          [group.items[i].question],
+                          sessionMode: 'recent_24h_review',
+                          shuffle: false,
+                        ),
+                        onMaster: () => _masterQuestion(group.items[i]),
+                        onToggleBookmark: () =>
+                            _toggleBookmark(group.items[i]),
+                        onEdit: () => _editQuestion(group.items[i].question),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWeakKpPanel(AppThemeColors ac, bool wide) {
+    if (_kpStats.isEmpty) return const SizedBox.shrink();
+    final maxCnt = math.max(
+        1,
+        _kpStats
+            .map((e) => (e['cnt'] as int?) ?? 0)
+            .fold<int>(0, (a, b) => a > b ? a : b));
+    final visible = _showAllKps ? _kpStats : _kpStats.take(8).toList();
+
+    return MJSurface(
+      padding: const EdgeInsets.all(MaoSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '薄弱知识点',
+                      style: MaoType.h3Style.copyWith(color: ac.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '点选知识点可查看或单独重刷该类错题',
+                      style:
+                          MaoType.microStyle.copyWith(color: ac.textTertiary),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: MaoSpace.xs),
+              MaoPressScale(
+                enabled: !_adviceLoading,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 32),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: MaoSpace.sm, vertical: 0),
+                    side: BorderSide(color: ac.accent, width: MaoLine.width),
+                    foregroundColor: ac.accent,
+                  ),
+                  icon: _adviceLoading
+                      ? SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 1.8, color: ac.accent),
+                        )
+                      : const Icon(Icons.auto_awesome, size: 14),
+                  label: Text(
+                    _adviceLoading ? '诊断中...' : '生成建议',
+                    style: MaoType.captionStyle.copyWith(
+                        color: ac.accent, fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: _adviceLoading ? null : _generateAdvice,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: MaoSpace.sm),
+          const MJDivider(),
+          const SizedBox(height: MaoSpace.sm),
+          LayoutBuilder(
+            builder: (ctx, box) {
+              final twoCols = wide && box.maxWidth >= 620;
+              if (!twoCols) {
+                return Column(
+                  children: [
+                    for (var i = 0; i < visible.length; i++)
+                      _KpHeatRow(
+                        rank: i + 1,
+                        name: visible[i]['kp'] as String,
+                        count: (visible[i]['cnt'] as int?) ?? 0,
+                        ratio: ((visible[i]['cnt'] as int?) ?? 0) / maxCnt,
+                        onTap: () =>
+                            _showKpQuestions(visible[i]['kp'] as String),
+                      ),
+                  ],
+                );
+              }
+              final half = (visible.length + 1) ~/ 2;
+              final left = visible.take(half).toList();
+              final right = visible.skip(half).toList();
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < left.length; i++)
+                          _KpHeatRow(
+                            rank: i + 1,
+                            name: left[i]['kp'] as String,
+                            count: (left[i]['cnt'] as int?) ?? 0,
+                            ratio: ((left[i]['cnt'] as int?) ?? 0) / maxCnt,
+                            onTap: () =>
+                                _showKpQuestions(left[i]['kp'] as String),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: MaoSpace.lg),
+                  Expanded(
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < right.length; i++)
+                          _KpHeatRow(
+                            rank: half + i + 1,
+                            name: right[i]['kp'] as String,
+                            count: (right[i]['cnt'] as int?) ?? 0,
+                            ratio: ((right[i]['cnt'] as int?) ?? 0) / maxCnt,
+                            onTap: () =>
+                                _showKpQuestions(right[i]['kp'] as String),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+          if (_kpStats.length > 8) ...[
+            const SizedBox(height: MaoSpace.xs),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => setState(() => _showAllKps = !_showAllKps),
+                child: Text(
+                  _showAllKps
+                      ? '收起'
+                      : '展开全部 ${_kpStats.length} 个知识点',
+                  style: MaoType.captionStyle.copyWith(color: ac.textSecondary),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDeckControls(AppThemeColors ac) {
+    final presentTypes = <String>{
+      for (final it in _items) it.question.questionType,
+    };
+    final hasMaterial = _items.any((it) => it.question.hasMaterial);
+
+    const typeOrder = [
+      ('single_choice', '单选'),
+      ('multi_choice', '多选'),
+      ('true_false', '判断'),
+      ('fill_blank', '填空'),
+      ('cloze', '挖空'),
+      ('calc', '计算'),
+      ('image_occlusion', '图遮'),
+      ('ming_jie', '名解'),
+      ('jian_da', '简答'),
+      ('jie_da', '问答'),
+    ];
+
+    return MJSurface(
+      padding: const EdgeInsets.all(MaoSpace.sm),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _searchCtrl,
+            decoration: InputDecoration(
+              hintText: '搜索题干、知识点、章节、题库名或答案…',
+              isDense: true,
+              prefixIcon: const Icon(Icons.search, size: 18),
+              suffixIcon: _searchQuery.isEmpty
+                  ? null
+                  : IconButton(
+                      icon: const Icon(Icons.close, size: 16),
+                      onPressed: () {
+                        _searchCtrl.clear();
+                        setState(() => _searchQuery = '');
+                      },
+                    ),
+            ),
+            onChanged: (v) => setState(() => _searchQuery = v),
+          ),
+          const SizedBox(height: MaoSpace.sm),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final (key, label) in const [
+                ('all', '全部状态'),
+                ('due', '待复习'),
+                ('stubborn', '多次做错'),
+                ('bookmark', '已收藏'),
+              ])
+                MJChip(
+                  dense: true,
+                  label: label,
+                  selected: _urgencyFilter == key,
+                  onTap: () => setState(() => _urgencyFilter = key),
+                ),
+            ],
+          ),
+          if (presentTypes.length > 1 || hasMaterial) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                MJChip(
+                  dense: true,
+                  label: '全部题型',
+                  selected: _typeFilter == 'all',
+                  onTap: () => setState(() => _typeFilter = 'all'),
+                ),
+                for (final (k, lbl) in typeOrder)
+                  if (presentTypes.contains(k))
+                    MJChip(
+                      dense: true,
+                      label: lbl,
+                      selected: _typeFilter == k,
+                      onTap: () => setState(() => _typeFilter = k),
+                    ),
+                if (hasMaterial)
+                  MJChip(
+                    dense: true,
+                    label: '材料题',
+                    selected: _typeFilter == 'material',
+                    onTap: () => setState(() => _typeFilter = 'material'),
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: MaoSpace.xs),
+          Row(
+            children: [
+              Text('排序',
+                  style: MaoType.microStyle.copyWith(color: ac.textTertiary)),
+              const SizedBox(width: MaoSpace.xs),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    for (final (sort, label) in const [
+                      (_DeckSort.urgency, '优先复习'),
+                      (_DeckSort.mostWrong, '错得最多'),
+                      (_DeckSort.lowestAcc, '正确率低'),
+                      (_DeckSort.recent, '最近做过'),
+                    ])
+                      MJChip(
+                        dense: true,
+                        label: label,
+                        selected: _deckSort == sort,
+                        onTap: () => setState(() => _deckSort = sort),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _bankCard(int i, AppThemeColors ac) {
     final s = _stats![i];
     final bankId = s['bank_id'] as int;
     final due = s['due_count'] as int? ?? 0;
     final bookmark = s['bookmark_count'] as int? ?? 0;
+    final allCount = s['all_count'] as int? ?? 0;
     final count = s[_countKey] as int? ?? 0;
     final selected = _selectedBanks.contains(bankId);
     return _BankErrorCard(
@@ -876,9 +1901,10 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
       count: count,
       due: due,
       bookmark: bookmark,
-      // v1.0.2 FSRS 可见化：题库最早到期时间
+      allCount: allCount,
       nextDueAt: s['next_due_at'] as String?,
       selected: selected,
+      index: i,
       ac: ac,
       onTap: () {
         setState(() {
@@ -888,28 +1914,172 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
             _selectedBanks.add(bankId);
           }
         });
-        // 知识点面板与「最薄弱知识点」导出都随已选题库收窄
-        _loadKpStats(context.read<AppState>());
+        _loadScopedData(context.read<AppState>());
       },
+      onQuickPlay: count > 0 ? () => _startBankQuickReview(bankId) : null,
+    );
+  }
+
+  Widget _buildBottomConsole(AppThemeColors ac, DateTime now) {
+    final deckFiltered = _viewMode == _ErrorViewMode.deck
+        ? _filteredDeckItems(now)
+        : const <ErrorQuestionItem>[];
+    final recentFiltered = _viewMode == _ErrorViewMode.recent24h
+        ? _filteredRecent24hItems()
+        : const <ErrorQuestionItem>[];
+
+    final int targetCount = _viewMode == _ErrorViewMode.recent24h
+        ? recentFiltered.length
+        : _viewMode == _ErrorViewMode.deck
+            ? deckFiltered.length
+            : (_selectedBanks.isEmpty ? _totalCount : _totalSelected);
+    final int launchCount = _reviewLimit != null
+        ? math.min(targetCount, _reviewLimit!)
+        : targetCount;
+
+    final String primaryLabel;
+    if (_viewMode == _ErrorViewMode.recent24h) {
+      primaryLabel = _reviewLimit != null && targetCount > _reviewLimit!
+          ? '一键重刷近24h（$launchCount / $targetCount 题）'
+          : '一键重刷近24h（共 $targetCount 题）';
+    } else if (_viewMode == _ErrorViewMode.deck) {
+      primaryLabel = _reviewLimit != null && targetCount > _reviewLimit!
+          ? '按筛选开刷（$launchCount / $targetCount 题）'
+          : '按筛选开刷（共 $targetCount 题）';
+    } else if (_selectedBanks.isEmpty) {
+      primaryLabel = _reviewLimit != null && targetCount > _reviewLimit!
+          ? '全题库重刷（$launchCount / $_totalCount 题）'
+          : '全题库重刷（共 $_totalCount 题）';
+    } else {
+      primaryLabel = _reviewLimit != null && targetCount > _reviewLimit!
+          ? '开始重刷（$launchCount / $_totalSelected 题）'
+          : '开始重刷（已选 $_totalSelected 题）';
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: ac.surface,
+        border: Border(top: BorderSide(color: ac.border, width: MaoLine.width)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+              MaoSpace.md, MaoSpace.sm, MaoSpace.md, MaoSpace.sm),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('每次刷',
+                          style: MaoType.microStyle
+                              .copyWith(color: ac.textSecondary)),
+                      const SizedBox(width: MaoSpace.xs),
+                      for (final (limit, lbl) in const [
+                        (null, '全部'),
+                        (15, '15 题'),
+                        (30, '30 题'),
+                      ]) ...[
+                        MJChip(
+                          dense: true,
+                          label: lbl,
+                          selected: _reviewLimit == limit,
+                          onTap: () => setState(() => _reviewLimit = limit),
+                        ),
+                        if (limit != 30) const SizedBox(width: 6),
+                      ],
+                    ],
+                  ),
+                  MJChip(
+                    dense: true,
+                    label: _shuffleReview
+                        ? '随机打乱'
+                        : (_viewMode == _ErrorViewMode.recent24h
+                            ? '最近出错优先'
+                            : '优先复习'),
+                    selected: _shuffleReview,
+                    onTap: () =>
+                        setState(() => _shuffleReview = !_shuffleReview),
+                  ),
+                ],
+              ),
+              const SizedBox(height: MaoSpace.xs),
+              Row(
+                children: [
+                  MJButton(
+                    label: '背题',
+                    kind: MJButtonKind.secondary,
+                    icon: Icons.menu_book_outlined,
+                    onPressed: targetCount == 0
+                        ? null
+                        : () =>
+                            _startPrimaryReview(quizMode: QuizMode.memorize),
+                  ),
+                  const SizedBox(width: MaoSpace.sm),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: targetCount == 0 ? null : _startPrimaryReview,
+                      child: Text(
+                        primaryLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: MaoType.h3),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final wide = isWideLayout(context);
+    final now = DateTime.now();
+    final deckItems = _viewMode == _ErrorViewMode.deck
+        ? _filteredDeckItems(now)
+        : const <ErrorQuestionItem>[];
+    final recentItems = _viewMode == _ErrorViewMode.recent24h
+        ? _filteredRecent24hItems()
+        : const <ErrorQuestionItem>[];
+    final recentGroups = _viewMode == _ErrorViewMode.recent24h
+        ? _groupRecent24hByBank(recentItems)
+        : const <({int bankId, String bankName, String? latestWrongAt, List<ErrorQuestionItem> items})>[];
+    final allEmpty =
+        (_stats == null || _stats!.isEmpty) && _recent24hItems.isEmpty;
 
     return Scaffold(
       backgroundColor: ac.background,
       appBar: AppBar(
-        // 引导锚点：返回键在加载 / 空态 / 有数据三态都存在，
-        // 二级页引导落在这里最稳（空态那一版锚筛选栏会一直等不到）
+        leadingWidth:
+            (((MediaQuery.sizeOf(context).width - MaoWorkbench.maxWidth)
+                            .clamp(0.0, double.infinity) /
+                        2) +
+                    20)
+                .clamp(56.0, double.infinity)
+                .toDouble(),
         leading: const GuideAnchor(
           id: GuideAnchorIds.errorbookBack,
-          child: BackButton(),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: BackButton(),
+          ),
         ),
         title: const Text('错题本'),
+        titleSpacing: 0,
         actions: [
-          // v1.0.2 对齐里程碑：导出错题为 .json
           IconButton(
             tooltip: '导出错题',
             icon: const Icon(Icons.file_download_outlined),
@@ -917,10 +2087,10 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
           ),
         ],
       ),
-      // 平板适配：内容限宽居中（手机无影响）
       body: ResponsivePage(
+        maxWidth: MaoWorkbench.maxWidth,
+        alignTop: true,
         child: _loading
-            // 加载占位用 kit 骨架条，不再裸转圈（转圈无内容预期，骨架条给形状预期）
             ? const Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -931,9 +2101,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                   ],
                 ),
               )
-            : _stats == null || _stats!.isEmpty
-                // 空态给出口（交互#12）：MJEmptyState +「去刷题」直达开始页，
-                // 不再只留一句文案让人无处可点
+            : allEmpty
                 ? MJEmptyState(
                     icon: Icons.check_circle_outline,
                     title: _emptyText,
@@ -942,21 +2110,6 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                       icon: const Icon(Icons.bolt),
                       label: const Text('去刷题'),
                       onPressed: () {
-                        // 2026-10-09 用户反馈「没有错题时点『去刷题』会出现快速
-                        // 开始页套娃」。原因：这里原本 pushReplacement 一份新的
-                        // QuickStartScreen，而它本身就是主壳的一级「开始」Tab
-                        // 页——主壳还留在栈底、显示的正是同一页，于是栈里出现
-                        // 两份快速开始页，返回时就成了「自己套自己」。
-                        //
-                        // 正确做法：回主壳（错题本是 push 上来的二级页），再把
-                        // Tab 切到「开始」。切 Tab 复用引导已有的那条通道
-                        // （GuideController.requestTab → 主壳注册的 _select），
-                        // 不再新增第二条跨页切 Tab 的通路。
-                        //
-                        // 前提（跨文件隐式契约）：**主壳就是首路由**——splash
-                        // 是用 pushReplacement 进 MainShell 的。若哪天改成往闪屏
-                        // 上 push，这里的 popUntil 会落回闪屏、Tab 也不会切，
-                        // 表现成「点了没反应」。改启动流程时记得一起看这里。
                         final guide = GuideScope.maybeOf(context);
                         Navigator.of(context).popUntil((r) => r.isFirst);
                         guide?.requestTab(kQuickStartTabIndex);
@@ -965,302 +2118,269 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                   )
                 : Column(
                     children: [
-                      // 整页一起滚：筛选栏 / 统计条 / 薄弱知识点面板 / 生成建议 / 题库卡
-                      // 放在同一个滚动视图里。此前只有题库列表能滚，知识点一多（十几个
-                      // 标签）面板就把列表挤到只剩一两张卡的位置——知识点看不全、
-                      // 卡片也翻不动。底部主按钮固定，不随内容滚走。
                       Expanded(
                         child: CustomScrollView(
                           slivers: [
-                            SliverToBoxAdapter(
-                              child: Column(
-                                children: [
-                                  // 筛选栏
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                        14, 10, 14, 4),
-                                    child: Row(
-                                      children: [
-                                        for (final (value, label) in _filters)
-                                          Padding(
-                                            padding:
-                                                const EdgeInsets.only(right: 8),
-                                            child: ChoiceChip(
-                                              label: Text(label,
-                                                  style: const TextStyle(
-                                                      fontSize:
-                                                          MaoType.caption)),
-                                              selected: _filter == value,
-                                              onSelected: (_) =>
-                                                  _switchFilter(value),
-                                            ),
-                                          ),
-                                        const Spacer(),
-                                        TextButton(
-                                          onPressed: _toggleSelectAll,
-                                          child: Text(
-                                            _allSelected ? '取消全选' : '全选',
-                                            style: const TextStyle(
-                                                fontSize: MaoType.caption),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  // 统计条
-                                  Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 14),
-                                    child: Row(
-                                      children: [
-                                        Text(
-                                          '共 ${_totalCount} 题待复习',
-                                          style: TextStyle(
-                                              fontSize: MaoType.body,
-                                              color: ac.textPrimary),
-                                        ),
-                                        const SizedBox(width: 10),
-                                        Text(
-                                          '收藏 ${_stats!.fold<int>(0, (s, x) => s + ((x['bookmark_count'] as int?) ?? 0))} 题',
-                                          style: TextStyle(
-                                              fontSize: MaoType.body,
-                                              color: ac.textSecondary),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  // 知识点分组面板（v1.0.2 对齐原版：薄弱知识点标签云，点击弹题目列表）
-                                  if (_kpStats.isNotEmpty)
-                                    Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                          14, 8, 14, 0),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 12, vertical: 10),
-                                        decoration: BoxDecoration(
-                                          color: ac.surfaceAlt.withOpacity(0.4),
-                                          borderRadius: BorderRadius.circular(
-                                              MaoRadius.small),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Row(
-                                              children: [
-                                                Icon(Icons.insights,
-                                                    size: 15, color: ac.accent),
-                                                const SizedBox(width: 6),
-                                                Text('薄弱知识点',
-                                                    style: TextStyle(
-                                                        fontSize: MaoType.body,
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                        color: ac.textPrimary)),
-                                                const Spacer(),
-                                                // v1.0.2 对齐里程碑：按知识点分组
-                                                Text('按知识点分组',
-                                                    style: TextStyle(
-                                                        fontSize:
-                                                            MaoType.caption,
-                                                        color:
-                                                            ac.textSecondary)),
-                                              ],
-                                            ),
-                                            const SizedBox(height: 2),
-                                            // v1.0.2 对齐里程碑：优先复习知识点
-                                            Align(
-                                              alignment: Alignment.centerLeft,
-                                              child: Text('优先复习知识点',
-                                                  style: TextStyle(
-                                                      fontSize: MaoType.caption,
-                                                      color: ac.textSecondary)),
-                                            ),
-                                            const SizedBox(height: 10),
-                                            // 标签云（圆角 8px 卡片）
-                                            Wrap(
-                                              spacing: 8,
-                                              runSpacing: 8,
-                                              children: [
-                                                for (final kp
-                                                    in _kpStats.take(10))
-                                                  InkWell(
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                            MaoRadius.small),
-                                                    onTap: () =>
-                                                        _showKpQuestions(
-                                                            kp['kp'] as String),
-                                                    child: Container(
-                                                      padding: const EdgeInsets
-                                                          .symmetric(
-                                                          horizontal: 12,
-                                                          vertical: 7),
-                                                      decoration: BoxDecoration(
-                                                        color: ac.accent
-                                                            .withOpacity(0.12),
-                                                        borderRadius:
-                                                            BorderRadius
-                                                                .circular(
-                                                                    MaoRadius
-                                                                        .small),
-                                                        border: Border.all(
-                                                            color: ac.accent
-                                                                .withOpacity(
-                                                                    0.25)),
-                                                      ),
-                                                      child: Row(
-                                                        mainAxisSize:
-                                                            MainAxisSize.min,
-                                                        children: [
-                                                          Text(
-                                                            '${kp['kp']}',
-                                                            style: TextStyle(
-                                                                fontSize:
-                                                                    MaoType
-                                                                        .body,
-                                                                color: ac
-                                                                    .textPrimary),
-                                                          ),
-                                                          const SizedBox(
-                                                              width: 6),
-                                                          Text(
-                                                            '${kp['cnt']} 题',
-                                                            style: TextStyle(
-                                                                fontSize:
-                                                                    MaoType
-                                                                        .micro,
-                                                                color:
-                                                                    ac.accent),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  ),
-                                              ],
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  // 生成建议（v1.0.2 对齐里程碑）
-                                  if (_kpStats.isNotEmpty)
-                                    Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                          14, 8, 14, 0),
-                                      child: Container(
-                                        padding: const EdgeInsets.all(12),
-                                        decoration: BoxDecoration(
-                                          color:
-                                              ac.accentSoft.withOpacity(0.35),
-                                          borderRadius: BorderRadius.circular(
-                                              MaoRadius.small),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              '本地精炼已按错题统计排序；配置 API Key 后可生成 AI 深度诊断。',
-                                              style: TextStyle(
-                                                  fontSize: MaoType.caption,
-                                                  color: ac.textSecondary,
-                                                  height: 1.4),
-                                            ),
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              '点击「生成建议」，AI 将基于上方统计精炼薄弱知识点与复习优先级。',
-                                              style: TextStyle(
-                                                  fontSize: MaoType.caption,
-                                                  color: ac.textSecondary,
-                                                  height: 1.4),
-                                            ),
-                                            const SizedBox(height: 8),
-                                            SizedBox(
-                                              width: double.infinity,
-                                              child: FilledButton.tonalIcon(
-                                                icon: _adviceLoading
-                                                    ? const SizedBox(
-                                                        width: 14,
-                                                        height: 14,
-                                                        child:
-                                                            CircularProgressIndicator(
-                                                                strokeWidth: 2))
-                                                    : const Icon(
-                                                        Icons.auto_awesome,
-                                                        size: 16),
-                                                label: Text(
-                                                    _adviceLoading
-                                                        ? '正在生成建议...'
-                                                        : '生成建议',
-                                                    style: const TextStyle(
-                                                        fontSize:
-                                                            MaoType.body)),
-                                                onPressed: _adviceLoading
-                                                    ? null
-                                                    : _generateAdvice,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                ],
+                            SliverPadding(
+                              padding: const EdgeInsets.fromLTRB(
+                                  MaoSpace.md, MaoSpace.md, MaoSpace.md, 0),
+                              sliver: SliverToBoxAdapter(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    if (_viewMode != _ErrorViewMode.recent24h) ...[
+                                      _buildOverviewCard(ac, now),
+                                      const SizedBox(height: MaoSpace.sm),
+                                    ],
+                                    _buildControlBar(ac, wide),
+                                    const SizedBox(height: MaoSpace.sm),
+                                    if (_viewMode == _ErrorViewMode.overview)
+                                      _buildWeakKpPanel(ac, wide)
+                                    else if (_viewMode ==
+                                        _ErrorViewMode.recent24h)
+                                      _buildRecent24hBanner(
+                                        ac,
+                                        recentItems,
+                                        recentGroups.length,
+                                      )
+                                    else
+                                      _buildDeckControls(ac),
+                                  ],
+                                ),
                               ),
                             ),
-                            // 题库卡：宽屏两列网格，窄屏单列
-                            SliverPadding(
-                              padding: const EdgeInsets.all(14),
-                              sliver: isWideLayout(context)
-                                  ? SliverGrid(
-                                      gridDelegate:
-                                          const SliverGridDelegateWithFixedCrossAxisCount(
-                                        crossAxisCount: 2,
-                                        crossAxisSpacing: 12,
-                                        mainAxisSpacing: 0,
-                                        // 固定行高而非 childAspectRatio：宽屏卡片里元信息
-                                        // 行改为 Wrap 后可折成两行，比例锁高会转为纵向溢出。
-                                        // 114 = 两行元信息 + 选中态描边所需高度（约 112.4）：
-                                        // 100 时折行会溢出 11.6px，卡片底部被下一张压住。
-                                        mainAxisExtent: 114,
+                            if (_viewMode == _ErrorViewMode.overview) ...[
+                              SliverPadding(
+                                padding: const EdgeInsets.fromLTRB(
+                                    MaoSpace.md, MaoSpace.md, MaoSpace.md, 0),
+                                sliver: SliverToBoxAdapter(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      MJSectionHeader(
+                                        title: '按题库筛选',
+                                        trailing: Text(
+                                          _selectedBanks.isEmpty
+                                              ? '全部 ${_stats!.length} 个题库'
+                                              : '已选 ${_selectedBanks.length} / ${_stats!.length}',
+                                          style: MaoType.microStyle.copyWith(
+                                              color: ac.textSecondary),
+                                        ),
                                       ),
-                                      delegate: SliverChildBuilderDelegate(
-                                        (context, i) => _bankCard(i, ac),
-                                        childCount: _stats!.length,
+                                      Padding(
+                                        padding: const EdgeInsets.only(
+                                            bottom: MaoSpace.xs),
+                                        child: Text(
+                                          '勾选可多库合并重刷，点右侧播放按钮直接开刷该题库',
+                                          style: MaoType.microStyle.copyWith(
+                                              color: ac.textTertiary),
+                                        ),
                                       ),
-                                    )
-                                  : SliverList(
-                                      delegate: SliverChildBuilderDelegate(
-                                        (context, i) => _bankCard(i, ac),
-                                        childCount: _stats!.length,
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              SliverPadding(
+                                padding: const EdgeInsets.fromLTRB(
+                                    MaoSpace.md, 0, MaoSpace.md, MaoSpace.md),
+                                sliver: wide
+                                    ? SliverGrid(
+                                        gridDelegate:
+                                            SliverGridDelegateWithFixedCrossAxisCount(
+                                          crossAxisCount:
+                                              MediaQuery.sizeOf(context)
+                                                          .width >=
+                                                      1480
+                                                  ? 3
+                                                  : 2,
+                                          crossAxisSpacing: MaoSpace.sm,
+                                          mainAxisSpacing: MaoSpace.xs,
+                                          mainAxisExtent: 120,
+                                        ),
+                                        delegate: SliverChildBuilderDelegate(
+                                          (context, i) => _bankCard(i, ac),
+                                          childCount: _stats!.length,
+                                        ),
+                                      )
+                                    : SliverList(
+                                        delegate: SliverChildBuilderDelegate(
+                                          (context, i) => _bankCard(i, ac),
+                                          childCount: _stats!.length,
+                                        ),
                                       ),
+                              ),
+                            ] else if (_viewMode ==
+                                _ErrorViewMode.recent24h) ...[
+                              if (recentGroups.isEmpty)
+                                SliverFillRemaining(
+                                  hasScrollBody: false,
+                                  child: MJEmptyState(
+                                    icon: Icons.check_circle_outline,
+                                    title: _recent24hItems.isEmpty
+                                        ? '最近 24 小时没有新错题'
+                                        : '当前筛选下没有匹配的错题',
+                                    description: _recent24hItems.isEmpty
+                                        ? '今天发挥不错！可以切回按题库浏览复习到期题。'
+                                        : '切回「全部」或清空题库筛选试试',
+                                  ),
+                                )
+                              else
+                                SliverPadding(
+                                  padding: const EdgeInsets.all(MaoSpace.md),
+                                  sliver: SliverList(
+                                    delegate: SliverChildBuilderDelegate(
+                                      (ctx, i) => _buildRecent24hBankGroup(
+                                        ac,
+                                        now,
+                                        recentGroups[i],
+                                      ),
+                                      childCount: recentGroups.length,
                                     ),
-                            ),
+                                  ),
+                                ),
+                            ] else ...[
+                              if (_itemsLoading && _items.isEmpty)
+                                const SliverFillRemaining(
+                                  hasScrollBody: false,
+                                  child: Center(
+                                    child: MJSkeleton(width: 220, height: 14),
+                                  ),
+                                )
+                              else if (deckItems.isEmpty)
+                                const SliverFillRemaining(
+                                  hasScrollBody: false,
+                                  child: MJEmptyState(
+                                    icon: Icons.filter_list_off,
+                                    title: '当前筛选没有匹配的题目',
+                                    description: '清空搜索词或放宽状态/题型筛选试试',
+                                  ),
+                                )
+                              else
+                                SliverPadding(
+                                  padding: const EdgeInsets.all(MaoSpace.md),
+                                  sliver: SliverList(
+                                    delegate: SliverChildBuilderDelegate(
+                                      (ctx, i) {
+                                        final item = deckItems[i];
+                                        final qid = item.question.id ?? -i;
+                                        return Padding(
+                                          padding: const EdgeInsets.only(
+                                              bottom: MaoSpace.xs),
+                                          child: _ErrorQuestionTile(
+                                            item: item,
+                                            now: now,
+                                            expanded:
+                                                _expandedIds.contains(qid),
+                                            onToggleExpand: () => setState(() {
+                                              if (!_expandedIds.remove(qid)) {
+                                                _expandedIds.add(qid);
+                                              }
+                                            }),
+                                            onPracticeOne: () =>
+                                                _launchQuestions(
+                                              [item.question],
+                                              shuffle: false,
+                                            ),
+                                            onMaster: () =>
+                                                _masterQuestion(item),
+                                            onToggleBookmark: () =>
+                                                _toggleBookmark(item),
+                                            onEdit: () =>
+                                                _editQuestion(item.question),
+                                          ),
+                                        );
+                                      },
+                                      childCount: deckItems.length,
+                                    ),
+                                  ),
+                                ),
+                            ],
                             const SliverToBoxAdapter(
                                 child: SizedBox(height: MaoSpace.md)),
                           ],
                         ),
                       ),
-                      // 底部按钮
-                      SafeArea(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: SizedBox(
-                            width: double.infinity,
-                            child: FilledButton(
-                              onPressed: _startReview,
-                              child: Text(
-                                _selectedBanks.isEmpty
-                                    ? '全题库重刷（共 $_totalCount 题）'
-                                    : '开始重刷（已选 $_totalSelected 题）',
-                                style: const TextStyle(fontSize: MaoType.h3),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                      _buildBottomConsole(ac, now),
                     ],
                   ),
+      ),
+    );
+  }
+}
+
+class _KpHeatRow extends StatelessWidget {
+  const _KpHeatRow({
+    required this.rank,
+    required this.name,
+    required this.count,
+    required this.ratio,
+    required this.onTap,
+  });
+
+  final int rank;
+  final String name;
+  final int count;
+  final double ratio;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    final rankText = rank.toString().padLeft(2, '0');
+    final isTop = rank <= 3;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Text(
+                  rankText,
+                  style: MaoType.microStyle.copyWith(
+                    color: isTop ? ac.accent : ac.textTertiary,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: MaoType.tabular,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MaoType.bodyStyle.copyWith(
+                      color: ac.textPrimary,
+                      fontWeight: isTop ? FontWeight.w600 : FontWeight.w400,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '$count 题',
+                  style: MaoType.captionStyle.copyWith(
+                    color: isTop ? ac.accent : ac.textSecondary,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: MaoType.tabular,
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(Icons.chevron_right_sharp,
+                    size: 15, color: ac.textTertiary),
+              ],
+            ),
+            const SizedBox(height: 4),
+            MJProgress(
+              value: ratio.clamp(0.06, 1.0),
+              color: isTop ? ac.accent : ac.info.withOpacity(0.65),
+              height: 3,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1271,109 +2391,473 @@ class _BankErrorCard extends StatelessWidget {
   final int count;
   final int due;
   final int bookmark;
-  // v1.0.2 FSRS 可见化：该题库到期卡中最早到期时间（ISO，无到期卡为 null）
+  final int allCount;
   final String? nextDueAt;
   final bool selected;
+  final int index;
   final AppThemeColors ac;
   final VoidCallback onTap;
+  final VoidCallback? onQuickPlay;
 
   const _BankErrorCard({
     required this.bankName,
     required this.count,
     required this.due,
     required this.bookmark,
+    required this.allCount,
     this.nextDueAt,
     required this.selected,
+    this.index = 0,
     required this.ac,
     required this.onTap,
+    this.onQuickPlay,
   });
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: MaoRadius.controlBorder,
-      onTap: onTap,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: MaoSpace.xs),
-        padding: const EdgeInsets.all(MaoSpace.sm + 2),
-        decoration: BoxDecoration(
-          // 选中权重走 accentSoft 底（对齐 MJChip），描边恒 1px——粗细随
-          // 选中变化会在点击瞬间产生 0.4px 尺寸跳动（视觉#5）
-          color: selected ? ac.accentSoft : ac.surface,
-          borderRadius: MaoRadius.controlBorder,
-          border: Border.all(
-            color: selected ? ac.accent : ac.border,
-            width: MaoLine.width,
-          ),
+    final enterMs = 130 + (index.clamp(0, 8)) * 24;
+    final dueRatio = allCount > 0 ? (due / allCount).clamp(0.0, 1.0) : 0.0;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: MaoMotion.effective(context, Duration(milliseconds: enterMs)),
+      curve: MaoMotion.inkCurve,
+      builder: (context, t, child) => Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset(0, (1 - t) * 4),
+          child: child,
         ),
-        child: Row(
-          // 题库名与右侧题数顶部对齐（此前默认 center 让「N 题」浮在两行文字之间）
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(
-              selected ? Icons.check_circle : Icons.radio_button_unchecked,
-              color: selected ? ac.accent : ac.border,
-              size: 22,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(bankName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontSize: MaoType.body,
-                          fontWeight: FontWeight.w600,
-                          color: ac.textPrimary)),
-                  const SizedBox(height: 4),
-                  // 用 Wrap 而非 Row：窄屏下「173 题到期 · 175 收藏 · 下次到期：已到期179天」
-                  // 总宽约 314px 而可用只有约 229px，Row 的子项不可收缩会直接溢出、
-                  // 被屏幕右缘裁断（真机表现为末尾「天」字被切）。
-                  // Wrap 信息零丢失、放不下时自然折到第二行。
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 2,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (due > 0)
-                        Text('$due 题到期',
-                            style: TextStyle(
-                                fontSize: MaoType.body, color: ac.danger)),
-                      if (due > 0 && bookmark > 0)
-                        Text('·',
-                            style: TextStyle(
-                                fontSize: MaoType.body,
-                                color: ac.textSecondary)),
-                      Text('$bookmark 收藏',
-                          style: TextStyle(
-                              fontSize: MaoType.body, color: ac.textSecondary)),
-                      // v1.0.2 FSRS 可见化：最早到期的卡（SQL 只取 <= now 的卡，
-                      // 所以这一定是「已到期/今天」，写「下次到期」自相矛盾）
-                      if (nextDueAt != null) ...[
-                        Text('·',
-                            style: TextStyle(
-                                fontSize: MaoType.body,
-                                color: ac.textSecondary)),
-                        Text(
-                          '最早到期：${relativeDayLabel(DateTime.parse(nextDueAt!))}',
-                          style: TextStyle(
-                              fontSize: MaoType.body, color: ac.danger),
-                        ),
-                      ],
-                    ],
-                  ),
-                ],
+      ),
+      child: MaoPressScale(
+        scale: 0.985,
+        child: InkWell(
+          onTap: onTap,
+          hoverColor: ac.accent.withOpacity(0.04),
+          child: AnimatedContainer(
+            duration: MaoMotion.effective(context, MaoMotion.stateChange),
+            curve: MaoMotion.press,
+            margin: const EdgeInsets.only(bottom: MaoSpace.xs),
+            padding: const EdgeInsets.all(MaoSpace.sm),
+            decoration: BoxDecoration(
+              color: selected ? ac.accentSoft : ac.surface,
+              border: Border.all(
+                color: selected ? ac.accent : ac.border,
+                width: MaoLine.width,
               ),
             ),
-            Text('$count 题',
-                style: TextStyle(
-                    fontSize: MaoType.body,
-                    fontWeight: FontWeight.w600,
-                    color: ac.accent)),
-          ],
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // 瑞士方形勾选块
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: AnimatedContainer(
+                        duration:
+                            MaoMotion.effective(context, MaoMotion.stateChange),
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(
+                          color: selected ? ac.accent : Colors.transparent,
+                          border: Border.all(
+                            color: selected ? ac.accent : ac.border,
+                            width: MaoLine.width,
+                          ),
+                        ),
+                        child: selected
+                            ? Icon(Icons.check, size: 13, color: ac.onAccent)
+                            : null,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            bankName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: MaoType.h3Style.copyWith(
+                              color: ac.textPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 2,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              if (due > 0)
+                                Text('$due 题到期',
+                                    style: MaoType.captionStyle
+                                        .copyWith(color: ac.danger)),
+                              if (due > 0 && bookmark > 0)
+                                Text('·',
+                                    style: MaoType.captionStyle
+                                        .copyWith(color: ac.textTertiary)),
+                              Text('$bookmark 收藏',
+                                  style: MaoType.captionStyle
+                                      .copyWith(color: ac.textSecondary)),
+                              if (nextDueAt != null) ...[
+                                Text('·',
+                                    style: MaoType.captionStyle
+                                        .copyWith(color: ac.textTertiary)),
+                                Text(
+                                  '最早到期：${relativeDayLabel(DateTime.parse(nextDueAt!))}',
+                                  style: MaoType.captionStyle
+                                      .copyWith(color: ac.danger),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        MaoNumber(
+                          '$count',
+                          size: 18,
+                          color: ac.accent,
+                          suffix: ' 题',
+                        ),
+                        if (onQuickPlay != null) ...[
+                          const SizedBox(width: 4),
+                          MJIconButton(
+                            icon: Icons.play_arrow_rounded,
+                            tooltip: '直接重刷该题库',
+                            size: 17,
+                            onPressed: onQuickPlay,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                MJProgress(
+                  value: dueRatio,
+                  color: due > 0 ? ac.danger : ac.info,
+                  height: 2,
+                ),
+              ],
+            ),
+          ),
         ),
+      ),
+    );
+  }
+}
+
+/// 逐题清单条目：支持点击行内展开答案/解析 + 单题重做 / 斩题 / 收藏 / 编辑。
+class _ErrorQuestionTile extends StatelessWidget {
+  const _ErrorQuestionTile({
+    required this.item,
+    required this.now,
+    required this.expanded,
+    required this.onToggleExpand,
+    required this.onPracticeOne,
+    required this.onMaster,
+    required this.onToggleBookmark,
+    required this.onEdit,
+  });
+
+  final ErrorQuestionItem item;
+  final DateTime now;
+  final bool expanded;
+  final VoidCallback onToggleExpand;
+  final VoidCallback onPracticeOne;
+  final VoidCallback onMaster;
+  final VoidCallback onToggleBookmark;
+  final VoidCallback onEdit;
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    final q = item.question;
+    final overdue = item.isOverdueAt(now);
+    final dueToday = item.isDueTodayAt(now);
+    final edgeColor = overdue
+        ? ac.danger
+        : dueToday
+            ? ac.warning
+            : ac.info;
+
+    final cleanTitle = ClozeParser.stripSyntax(stripImageTokens(q.title));
+    final dueText = item.card != null
+        ? relativeDayLabel(item.card!.nextReviewAt, now: now)
+        : null;
+    final accText = item.accuracy == null
+        ? null
+        : '${(item.accuracy! * 100).round()}%';
+
+    final cardRadius =
+        ac.isTelemetry ? BorderRadius.circular(16) : MaoRadius.cardBorder;
+    return ClipRRect(
+      borderRadius: cardRadius,
+      child: Container(
+        decoration: BoxDecoration(
+          color: ac.surface,
+          borderRadius: cardRadius,
+          border: Border.all(color: ac.border, width: MaoLine.width),
+        ),
+        child: Stack(
+        children: [
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 3,
+            child: ColoredBox(color: edgeColor),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(left: 3),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                InkWell(
+                  onTap: onToggleExpand,
+                  child: Padding(
+                    padding: const EdgeInsets.all(MaoSpace.sm),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            MJTag(q.typeLabel, tone: MJTagTone.neutral),
+                            if (q.hasMaterial)
+                              const MJTag('材料题',
+                                  tone: MJTagTone.warning, filled: false),
+                            if (q.knowledgePoint != null &&
+                                q.knowledgePoint!.isNotEmpty)
+                              MJTag(q.knowledgePoint!,
+                                  tone: MJTagTone.accent, filled: false),
+                            if (dueText != null)
+                              MJTag(
+                                overdue ? '逾期 · $dueText' : '复习：$dueText',
+                                tone: overdue
+                                    ? MJTagTone.danger
+                                    : dueToday
+                                        ? MJTagTone.warning
+                                        : MJTagTone.neutral,
+                              ),
+                            if (item.recentWrongCount > 0)
+                              MJTag(
+                                '24h 错 ${item.recentWrongCount} 次',
+                                tone: MJTagTone.danger,
+                              ),
+                            if (item.recentWrongCount > 0 &&
+                                _relativeWrongTime(item.lastWrongAt, now) !=
+                                    null)
+                              Text(
+                                _relativeWrongTime(item.lastWrongAt, now)!,
+                                style: MaoType.microStyle.copyWith(
+                                  color: ac.textTertiary,
+                                  fontFeatures: MaoType.tabular,
+                                ),
+                              ),
+                            if (item.recentWrongCount > 0 &&
+                                item.latestIsCorrect != null)
+                              MJTag(
+                                item.latestIsCorrect! ? '已订正' : '待巩固',
+                                tone: item.latestIsCorrect!
+                                    ? MJTagTone.success
+                                    : MJTagTone.warning,
+                                filled: false,
+                              ),
+                            if (item.isBookmarked)
+                              Icon(Icons.bookmark, size: 14, color: ac.accent),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                cleanTitle,
+                                textDirection: detectTextDirection(cleanTitle),
+                                maxLines: expanded ? null : 2,
+                                overflow: expanded
+                                    ? TextOverflow.visible
+                                    : TextOverflow.ellipsis,
+                                style: MaoType.bodyStyle.copyWith(
+                                  color: ac.textPrimary,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Icon(
+                              expanded
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
+                              size: 18,
+                              color: ac.textTertiary,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 2,
+                          children: [
+                            Text(item.bankName,
+                                style: MaoType.microStyle
+                                    .copyWith(color: ac.textTertiary)),
+                            if (item.answered > 0)
+                              Text(
+                                '错 ${item.wrong}/${item.answered}${accText == null ? '' : ' · 正确率 $accText'}',
+                                style: MaoType.microStyle.copyWith(
+                                  color: item.wrong >= 2
+                                      ? ac.danger
+                                      : ac.textSecondary,
+                                  fontFeatures: MaoType.tabular,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (expanded) ...[
+                  const MJDivider(),
+                  Container(
+                    color: ac.surfaceAlt.withOpacity(0.55),
+                    padding: const EdgeInsets.all(MaoSpace.sm),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (q.hasMaterial) ...[
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(MaoSpace.xs),
+                            margin: const EdgeInsets.only(bottom: MaoSpace.xs),
+                            decoration: BoxDecoration(
+                              color: ac.surface,
+                              border: Border.all(color: ac.border),
+                            ),
+                            child: Text(
+                              '材料：${stripImageTokens(q.material!)}',
+                              style: MaoType.captionStyle
+                                  .copyWith(color: ac.textSecondary),
+                            ),
+                          ),
+                        ],
+                        if (q.options.isNotEmpty) ...[
+                          for (var i = 0; i < q.options.length; i++)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 3),
+                              child: Text(
+                                '${String.fromCharCode(65 + i)}. ${stripImageTokens(q.options[i])}',
+                                style: MaoType.captionStyle.copyWith(
+                                  color: q.correctAnswer
+                                          .toUpperCase()
+                                          .contains(String.fromCharCode(65 + i))
+                                      ? ac.success
+                                      : ac.textSecondary,
+                                  fontWeight: q.correctAnswer
+                                          .toUpperCase()
+                                          .contains(String.fromCharCode(65 + i))
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                ),
+                              ),
+                            ),
+                          const SizedBox(height: 4),
+                        ],
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const MJTag('答案', tone: MJTagTone.success),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                q.correctAnswer.isEmpty
+                                    ? '（未填写）'
+                                    : q.correctAnswer,
+                                style: MaoType.captionStyle.copyWith(
+                                  color: ac.success,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (q.analysis != null &&
+                            q.analysis!.trim().isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            stripImageTokens(q.analysis!),
+                            style: MaoType.captionStyle
+                                .copyWith(color: ac.textSecondary),
+                          ),
+                        ],
+                        const SizedBox(height: MaoSpace.sm),
+                        Wrap(
+                          spacing: MaoSpace.xs,
+                          runSpacing: MaoSpace.xs,
+                          children: [
+                            IntrinsicWidth(
+                              child: MJButton(
+                                dense: true,
+                                label: '单题重做',
+                                icon: Icons.play_arrow_rounded,
+                                onPressed: onPracticeOne,
+                              ),
+                            ),
+                            if (item.isDueAt(now))
+                              IntrinsicWidth(
+                                child: MJButton(
+                                  dense: true,
+                                  label: '已掌握',
+                                  kind: MJButtonKind.secondary,
+                                  icon: Icons.check_rounded,
+                                  onPressed: onMaster,
+                                ),
+                              ),
+                            IntrinsicWidth(
+                              child: MJButton(
+                                dense: true,
+                                label: item.isBookmarked ? '取消收藏' : '收藏',
+                                kind: MJButtonKind.secondary,
+                                icon: item.isBookmarked
+                                    ? Icons.bookmark_remove_outlined
+                                    : Icons.bookmark_add_outlined,
+                                onPressed: onToggleBookmark,
+                              ),
+                            ),
+                            IntrinsicWidth(
+                              child: MJButton(
+                                dense: true,
+                                label: '编辑',
+                                kind: MJButtonKind.ghost,
+                                icon: Icons.edit_outlined,
+                                onPressed: onEdit,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
       ),
     );
   }
@@ -1400,8 +2884,6 @@ class _ExportOption extends StatelessWidget {
       onTap: onTap,
       borderRadius: MaoRadius.controlBorder,
       child: Padding(
-        // 垂直留白收在 xs：6 个选项 ≤ 640dp 短屏时不滚动，也就不会出现
-        // Android 上「没有滚动条、最后一项被切一半」的观感问题。
         padding: const EdgeInsets.symmetric(vertical: MaoSpace.xs),
         child: Row(
           children: [
@@ -1431,10 +2913,26 @@ class _ExportOption extends StatelessWidget {
   }
 }
 
+/// 相对出错时间标签（如「刚刚 / 15 分钟前 / 3 小时前 / 昨天 21:30」）。
+String? _relativeWrongTime(String? iso, DateTime now) {
+  if (iso == null || iso.isEmpty) return null;
+  final dt = DateTime.tryParse(iso);
+  if (dt == null) return null;
+  final diff = now.difference(dt);
+  if (diff.inSeconds < 60) return '刚刚';
+  if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
+  if (diff.inHours < 24 && dt.day == now.day && dt.month == now.month) {
+    return '${diff.inHours} 小时前';
+  }
+  final hh = dt.hour.toString().padLeft(2, '0');
+  final mm = dt.minute.toString().padLeft(2, '0');
+  final todayStart = DateTime(now.year, now.month, now.day);
+  final thatDay = DateTime(dt.year, dt.month, dt.day);
+  if (todayStart.difference(thatDay).inDays == 1) return '昨天 $hh:$mm';
+  return '${dt.month}/${dt.day} $hh:$mm';
+}
+
 /// 逐题统计一行：`做过 N 次 · 正确率 P% · FSRS 复习 M 轮 · 下次复习：X`
-///
-/// 数据全部来自批量查询（`getErrorQuestionCards`：题目 + 作答统计 + FSRS 卡，
-/// 共两条 SQL），不要在列表里逐题查库。
 String questionStatLine(
     ({Question question, int answered, int correct, FSRSCardState? card}) it) {
   final parts = <String>['做过 ${it.answered} 次'];
@@ -1443,16 +2941,12 @@ String questionStatLine(
   }
   final card = it.card;
   if (card != null) {
-    // 「复习 0 轮」（卡刚建立、还没复习过）不写：省下的宽度留给真正要看的
-    // 下次复习时间，窄屏上也就不会被省略号截掉
     if (card.reviewCount > 0) parts.add('FSRS 复习 ${card.reviewCount} 轮');
     parts.add('下次复习：${relativeDayLabel(card.nextReviewAt)}');
   }
   return parts.join(' · ');
 }
 
-/// 一次导出要覆盖的范围：范围弹窗选完就固定下来，后面的「答案放哪」和
-/// 真正的导出都读它，避免同一个参数在两层弹窗之间来回传。
 class _ExportScope {
   const _ExportScope({
     this.bankIds,
@@ -1468,16 +2962,9 @@ class _ExportScope {
   final String? knowledgePoint;
   final String? window;
   final bool recentFirst;
-
-  /// 写进卷头与提示文案的范围名，如「近 7 天做过的」
   final String label;
 }
 
-/// 「答案在题目下方 ⇄ 答案在最后一页」的示意动画。
-///
-/// 纸上 3 道题：答案块在「跟着题目走」和「集中到页底」之间来回移动，
-/// 页底那条虚线代表答案区，只在末页模式显现——两种选择的差别直接演出来，
-/// 比一行文字说明直观。
 class _AnswerStylePreview extends StatefulWidget {
   const _AnswerStylePreview();
 
@@ -1495,7 +2982,6 @@ class _AnswerStylePreviewState extends State<_AnswerStylePreview>
     super.initState();
     _ctrl = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 5200));
-    // 停 → 移到末页 → 停 → 移回题目下方 → 停：两端各留出看清的时间
     _morph = _ctrl.drive(TweenSequence<double>([
       TweenSequenceItem(tween: ConstantTween(0.0), weight: 16),
       TweenSequenceItem(
@@ -1514,13 +3000,12 @@ class _AnswerStylePreviewState extends State<_AnswerStylePreview>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // 系统开了「减弱动态效果」就停在第一种排布，不做循环动画
     final reduce = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (reduce) {
       _ctrl.stop();
       _ctrl.value = 0;
-    } else if (!_ctrl.isAnimating) {
-      _ctrl.repeat();
+    } else if (!_ctrl.isAnimating && _ctrl.value == 0) {
+      _ctrl.forward(from: 0);
     }
   }
 
@@ -1554,23 +3039,20 @@ class _AnswerStylePreviewState extends State<_AnswerStylePreview>
                   painter: _AnswerStylePainter(
                     t: _morph.value,
                     paper: ac.surface,
-                    line: ac.border,
-                    accent: ac.accent,
-                    faint: ac.textTertiary,
+                    border: ac.border,
+                    questionInk: ac.textSecondary.withOpacity(0.55),
+                    answerInk: ac.accent,
                   ),
                 ),
               ),
               const SizedBox(height: 6),
-              AnimatedSwitcher(
-                // 文案切换归动效令牌（原 260ms 散落字面量）
-                duration: MaoMotion.effective(context, MaoMotion.slow),
-                child: Text(
-                  atEnd ? '答案在最后一页' : '答案在题目下方',
-                  key: ValueKey(atEnd),
-                  style: MaoType.microStyle.copyWith(
-                      color: atEnd ? ac.accent : ac.textSecondary,
-                      fontWeight: FontWeight.w600),
-                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _modeDot(ac, '答案在题目下方', active: !atEnd),
+                  const SizedBox(width: 14),
+                  _modeDot(ac, '答案在最后一页', active: atEnd),
+                ],
               ),
             ],
           );
@@ -1578,90 +3060,99 @@ class _AnswerStylePreviewState extends State<_AnswerStylePreview>
       ),
     );
   }
+
+  Widget _modeDot(AppThemeColors ac, String label, {required bool active}) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: active ? ac.accent : ac.border,
+          ),
+        ),
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: MaoType.microStyle.copyWith(
+            color: active ? ac.accent : ac.textSecondary,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _AnswerStylePainter extends CustomPainter {
-  _AnswerStylePainter({
+  const _AnswerStylePainter({
     required this.t,
     required this.paper,
-    required this.line,
-    required this.accent,
-    required this.faint,
+    required this.border,
+    required this.questionInk,
+    required this.answerInk,
   });
 
-  /// 0 = 答案跟着题目，1 = 答案集中到页底
   final double t;
   final Color paper;
-  final Color line;
-  final Color accent;
-  final Color faint;
+  final Color border;
+  final Color questionInk;
+  final Color answerInk;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final sheet = RRect.fromRectAndRadius(
-        Rect.fromLTWH(0, 0, w, h), const Radius.circular(8));
-    canvas.drawRRect(sheet, Paint()..color = paper);
-    canvas.drawRRect(
-        sheet,
-        Paint()
-          ..color = line
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1);
+    final paperW = (size.width * 0.62).clamp(110.0, 210.0);
+    final paperLeft = (size.width - paperW) / 2;
+    final paperRect = Rect.fromLTWH(paperLeft, 0, paperW, size.height);
 
-    // 卷头小条
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-          const Rect.fromLTWH(14, 12, 52, 6), const Radius.circular(3)),
-      Paint()..color = faint.withOpacity(0.45),
+    canvas.drawRect(paperRect, Paint()..color = paper);
+    canvas.drawRect(
+      paperRect,
+      Paint()
+        ..color = border
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
     );
 
-    const qX = 14.0;
-    const qW = 96.0;
-    const qH = 7.0;
-    const gap = 22.0;
-    const qTop = 30.0;
+    final innerL = paperLeft + 14;
+    final innerW = paperW - 28;
+    final qPaint = Paint()..color = questionInk;
+    final aPaint = Paint()..color = answerInk;
 
-    // 页底的答案区虚线：末页模式才显现
-    if (t > 0.01) {
-      final dashY = h - 34;
-      final dash = Paint()
-        ..color = accent.withOpacity(0.35 * t)
+    const qCount = 3;
+    const lineH = 5.0;
+    const ansH = 4.5;
+    final topPad = size.height * 0.08;
+    final spreadStep = size.height * 0.28;
+    final compactStep = size.height * 0.175;
+    final footerTop = size.height * 0.68;
+
+    if (t > 0.05) {
+      final dashPaint = Paint()
+        ..color = border.withOpacity((t * 1.4).clamp(0.0, 1.0))
         ..strokeWidth = 1;
-      for (var x = 14.0; x < w - 16; x += 8) {
-        canvas.drawLine(Offset(x, dashY), Offset(x + 4, dashY), dash);
+      for (double x = innerL; x < innerL + innerW; x += 8) {
+        canvas.drawLine(
+          Offset(x, footerTop - 6),
+          Offset((x + 4).clamp(innerL, innerL + innerW), footerTop - 6),
+          dashPaint,
+        );
       }
     }
 
-    final questionPaint = Paint()..color = faint.withOpacity(0.42);
-    final answerPaint = Paint()..color = accent.withOpacity(0.9);
-    for (var i = 0; i < 3; i++) {
-      final qy = qTop + i * gap;
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-            Rect.fromLTWH(qX, qy, qW * (i == 2 ? 0.68 : 1.0), qH),
-            const Radius.circular(3)),
-        questionPaint,
-      );
-      // 答案块：从「题目下方」插值到「页底堆叠」
-      final startX = qX + 10;
-      final endX = qX;
-      final startY = qy + 12;
-      final endY = h - 30 + i * 9.0;
-      final startW = qW * 0.5;
-      final endW = qW * 0.34;
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-            Rect.fromLTWH(
-              startX + (endX - startX) * t,
-              startY + (endY - startY) * t,
-              startW + (endW - startW) * t,
-              6,
-            ),
-            const Radius.circular(3)),
-        answerPaint,
-      );
+    for (var i = 0; i < qCount; i++) {
+      final qY = topPad + (spreadStep + (compactStep - spreadStep) * t) * i;
+      canvas.drawRect(Rect.fromLTWH(innerL, qY, innerW * 0.88, lineH), qPaint);
+      canvas.drawRect(
+          Rect.fromLTWH(innerL, qY + lineH + 4, innerW * 0.62, lineH), qPaint);
+
+      final inlineY = qY + lineH * 2 + 9;
+      final endY = footerTop + i * 10.0;
+      final ansY = inlineY + (endY - inlineY) * t;
+      final ansW = innerW * (0.48 - 0.10 * t);
+      canvas.drawRect(Rect.fromLTWH(innerL, ansY, ansW, ansH), aPaint);
     }
   }
 
@@ -1669,7 +3160,7 @@ class _AnswerStylePainter extends CustomPainter {
   bool shouldRepaint(covariant _AnswerStylePainter old) =>
       old.t != t ||
       old.paper != paper ||
-      old.line != line ||
-      old.accent != accent ||
-      old.faint != faint;
+      old.border != border ||
+      old.questionInk != questionInk ||
+      old.answerInk != answerInk;
 }

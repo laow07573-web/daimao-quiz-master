@@ -24,48 +24,51 @@ class MaoType {
   const MaoType._();
 
   /// 超大数字（仪表盘数值、正确率）
-  static const double display = 32;
+  static const double display = 56;
+
+  /// 首屏巨字（瑞士版式的"标题极大"）——只用于首页问候与页面头的视觉主角
+  static const double hero = 72;
 
   /// 页面级标题
-  static const double h1 = 20;
+  static const double h1 = 30;
 
   /// 区块标题
-  static const double h2 = 16;
+  static const double h2 = 20;
 
-  /// 卡片标题 / 列表主文字
-  static const double h3 = 14;
+  /// 卡片标题 / 列表主文字（比正文高一级：与 body 同为 14 时层级只剩字重）
+  static const double h3 = 15;
 
   /// 正文（主力字号）
-  static const double body = 14;
+  static const double body = 13.5;
 
   /// 次要说明
-  static const double caption = 12;
+  static const double caption = 11;
 
   /// 标签 / 极小文字
-  static const double micro = 11;
+  static const double micro = 10;
 
-  /// 正文行高（1.6 倍，长时间阅读舒适）
-  static const double bodyHeight = 1.6;
+  /// 正文行高（1.7 倍，长读舒适；瑞士版式正文小、行距松）
+  static const double bodyHeight = 1.7;
 
   /// 标题行高
-  static const double titleHeight = 1.35;
+  static const double titleHeight = 1.25;
 
   /// 大数字行高（紧凑）
-  static const double displayHeight = 1.1;
+  static const double displayHeight = 1.0;
 
   // ---- 字距（负值收紧）----
 
   /// 超大数字字距
-  static const double displaySpacing = -0.9;
+  static const double displaySpacing = -2.4;
 
   /// 页面标题字距
-  static const double h1Spacing = -0.4;
+  static const double h1Spacing = -1.2;
 
   /// 区块标题字距
-  static const double h2Spacing = -0.2;
+  static const double h2Spacing = -0.4;
 
   /// 标签类文字的疏字距（全大写英文/小标题用）
-  static const double labelSpacing = 0.6;
+  static const double labelSpacing = 1.4;
 
   // ---- 等宽数字：所有统计数值必须用它，保证数位对齐 ----
 
@@ -74,10 +77,10 @@ class MaoType {
 
   // ---- 常用组合（省去页面反复拼 TextStyle）----
 
-  /// 大数字（等宽）
+  /// 超大数字（等宽）
   static const TextStyle displayStyle = TextStyle(
       fontSize: display,
-      fontWeight: FontWeight.w700,
+      fontWeight: FontWeight.w600,
       height: displayHeight,
       letterSpacing: displaySpacing,
       fontFeatures: tabular);
@@ -86,8 +89,15 @@ class MaoType {
   static const TextStyle h1Style = TextStyle(
       fontSize: h1,
       fontWeight: FontWeight.w600,
-      height: titleHeight,
+      height: 1.06,
       letterSpacing: h1Spacing);
+
+  /// 首页巨字（瑞士版式的视觉主角，左对齐、负字距）
+  static const TextStyle heroStyle = TextStyle(
+      fontSize: hero,
+      fontWeight: FontWeight.w600,
+      height: 0.98,
+      letterSpacing: -3.2);
 
   /// 区块标题
   static const TextStyle h2Style = TextStyle(
@@ -167,31 +177,112 @@ class MaoSpace {
       EdgeInsets.symmetric(horizontal: md, vertical: lg);
 }
 
+/// 桌面（宽屏）版式常量：只在窗口宽度 ≥ 840dp 的形态里使用。
+///
+/// 桌面与手机的差别不是"把手机拉宽"，而是**可用空间的分层方式变了**：
+/// 手机靠滚动逐屏呈现，桌面可以一屏内并置导航与内容。所以这里单独定义
+/// 一组常量，而不是在页面里散写 `1200`、`16` 这类字面量。
+class MaoDesktop {
+  const MaoDesktop._();
+
+  /// 左侧导航宽度：232 = 2 个网格栏 + 1 个槽（88×2+24≈200，留 32 内边）。
+  static const double railWidth = 232;
+
+  /// 内容区最大宽度：12 栏 × 88 + 11 槽 × 24 = 1320。
+  static const double contentMaxWidth = 1320;
+
+  /// 页面左右内边距
+  static const double pageGutter = 48;
+
+  /// 卡片/网格间距（= 网格槽宽，保证所有间距都落在网格线上）
+  static const double gap = 24;
+
+  /// 题库网格单格最大宽度：决定宽屏列数（1320 下 4 列）。
+  static const double gridTileMaxWidth = 396;
+
+  /// 题库网格单格高度
+  static const double gridTileHeight = 104;
+}
+
+/// 书架工作台（v1.31 首页）：顶部导航 + 左侧书架 + 流式主区。
+/// 与 [MaoDesktop] 的 232/1320 旧桌面版式并存，只在首页工作台使用。
+class MaoWorkbench {
+  const MaoWorkbench._();
+
+  /// 顶部导航高度
+  static const double topBarHeight = 64;
+
+  /// 左侧书架宽度（窄桌面收窄）
+  static const double shelfWidth = 288;
+  static const double shelfWidthCompact = 236;
+
+  /// 主区最大宽度：1920 下仍留出纸面呼吸，不无限拉宽
+  static const double maxWidth = 1760;
+
+  /// 页面左右边距
+  static const double gutter = 32;
+  static const double compactGutter = 24;
+
+  /// 书架与主区之间的槽宽
+  static const double gap = 32;
+
+  /// 宽屏主区断点（低于此值书架/主区上下堆叠）
+  static const double stackBreakpoint = 1180;
+}
+
+/// 12 栏模块化网格：瑞士国际主义的地基。
+///
+/// 内容区宽 [contentMaxWidth]（1320）→ 每栏
+/// `(1320 − 11×24) / 12 = 88`。页面里任何"两栏并置""三栏并置"
+/// 都应取 [span] 而不是随手 `Expanded(flex:)`——flex 会让
+/// 栏宽随窗口漂移，而网格要求栏宽恒定、只改变留白。
+class MaoGrid {
+  const MaoGrid._();
+
+  /// 栏数
+  static const int columns = 12;
+
+  /// 槽宽（栏与栏之间）
+  static const double gutter = MaoDesktop.gap;
+
+  /// 单栏宽度（内容宽 1320 时 = 88）
+  static double columnWidth(double contentWidth) =>
+      (contentWidth - gutter * (columns - 1)) / columns;
+
+  /// 跨 [n] 栏的宽度（含中间槽）
+  static double span(double contentWidth, int n) =>
+      columnWidth(contentWidth) * n + gutter * (n - 1);
+
+  /// 内容区左右外边距（窄屏退化为常规页边距）
+  static EdgeInsets pagePadding(bool wide) => EdgeInsets.symmetric(
+        horizontal: wide ? MaoDesktop.pageGutter : MaoSpace.md,
+      );
+}
+
 // ============================================================
 // 3. 圆角（收紧，精密感）
 // ============================================================
 
-/// 圆角体系：标签 4 / 小控件 6 / 按钮与输入框 8 / 卡片 10 / 大容器 12。
-///
-/// 相比上一版（6/10/14/18/24）整体收紧——圆角越小越"工程感"，
-/// 与 Linear/Vercel 的方正界面一致。
+/// 圆角体系：瑞士国际主义 = 无圆角。所有面板、按钮、标签都是直角；
+/// 需要"圆"的地方只有状态点与头像，直接写 `BorderRadius.circular(999)`。
+/// 保留这组常量是为了让调用点不必改动——取值统一为 0。
 class MaoRadius {
   const MaoRadius._();
 
   /// 标签、小徽标
-  static const double chip = 4;
+  static const double chip = 0;
 
   /// 小控件（缩略图、进度条槽、色板）
-  static const double small = 6;
+  static const double small = 0;
 
   /// 按钮、输入框
-  static const double control = 8;
+  static const double control = 0;
 
   /// 卡片
-  static const double card = 10;
+  static const double card = 0;
 
   /// 大容器、弹窗、底部弹层
-  static const double large = 12;
+  static const double large = 0;
 
   /// 胶囊（999 视为全圆）
   static const double pill = 999;
@@ -224,29 +315,24 @@ class MaoScrim {
   static const Color guide = Color(0xB3000000);
 }
 
-/// 层次模型：精密暗色的签名特征是**几乎没有阴影**——层级靠
-/// 面板明度差（background < surface < surfaceAlt）+ 1px 描边表达。
-/// 这里的三级阴影仅供浮层（弹窗/悬浮栏）使用，且压到极轻。
+/// 层次模型：瑞士版式**只用平涂与细线**——没有阴影、没有渐变。
+/// 层级靠 1px 细线 + 墨色块（ink block）表达。浮层用粗边框，
+/// 这里的阴影全部置空，调用点保留不变（画上去也是透明的）。
 class MaoShadow {
   const MaoShadow._();
 
-  /// L1 卡片：几乎不可见（多数卡片直接用描边，不用阴影）
-  static const List<BoxShadow> level1 = [
-    BoxShadow(color: Color(0x05000000), offset: Offset(0, 1), blurRadius: 2),
-  ];
+  /// L1 卡片：瑞士版式无阴影
+  static const List<BoxShadow> level1 = [];
 
   /// L2 悬浮元素 / 底部栏
-  static const List<BoxShadow> level2 = [
-    BoxShadow(color: Color(0x14000000), offset: Offset(0, 2), blurRadius: 8),
-  ];
+  static const List<BoxShadow> level2 = [];
 
-  /// L3 弹窗 / 浮层（最重的一级，仍远轻于上一版）
-  static const List<BoxShadow> level3 = [
-    BoxShadow(color: Color(0x2E000000), offset: Offset(0, 10), blurRadius: 28),
-  ];
+  /// L3 弹窗 / 浮层（用边框代替投影）
+  static const List<BoxShadow> level3 = [];
 
-  /// 描边宽度（hairline）
-  static const double hairline = 1;
+  /// 描边宽度（hairline）。线宽只有一个出处：[MaoLine.width]。
+  /// @deprecated 直接用 MaoLine.width；调用点迁移完后删掉这个别名。
+  static const double hairline = MaoLine.width;
 }
 
 // ============================================================
@@ -298,20 +384,38 @@ class MaoMotion {
   //   P2 二级及以下    → nestedPage   （从一级页面 push 进去）
   //   OUT 任何层退出    → exit         （必须快于它的进场）
 
-  /// L0 直接反馈：按压、悬停、涟漪。手指下的回应必须几乎无延迟。
-  static const Duration tap = Duration(milliseconds: 90);
+  /// L0 直接反馈：按压、悬停、印章压实。手指下的回应必须几乎无延迟。
+  static const Duration tap = Duration(milliseconds: 80);
 
-  /// L1 状态变化：颜色、描边、开关、选中态。
-  static const Duration stateChange = Duration(milliseconds: 120);
+  /// L1 状态变化：颜色、描边、开关、选中态、勾叉印记。
+  static const Duration stateChange = Duration(milliseconds: 130);
 
-  /// L2 内容替换：同一页内换内容（列表换数据、排行换维度、标签页内容）。
+  /// L1.5 游标滑移：分段控件滑块、顶栏/底栏游标跨项滑动（Mao Motion 3.0）。
+  static const Duration vernier = Duration(milliseconds: 200);
+
+  /// L2 内容替换：同一页内换内容（列表换数据、排行换维度、切题）。
   static const Duration contentSwap = Duration(milliseconds: 180);
+
+  /// L2.5 落墨裁切：发丝线展开、4px 红边生长、批注栏揭露（Mao Motion 3.0）。
+  static const Duration inkWipe = Duration(milliseconds: 240);
 
   /// L3 容器进出：底部弹层、对话框、整块淡入。
   static const Duration overlay = Duration(milliseconds: 260);
 
   /// 出场：任何层的退出都快于自己的进场（层是「落定」不是「飘走」）。
-  static const Duration exit = Duration(milliseconds: 140);
+  static const Duration exit = Duration(milliseconds: 130);
+
+  /// 读数滚动（首页/概览/结算数字）：快启长刹，让数字有清晰的制动感。
+  static const Duration readout = Duration(milliseconds: 580);
+
+  /// 灵动档：启动编排 / 结算仪式 / 柱状生长。
+  static const Duration flourish = Duration(milliseconds: 540);
+
+  /// 一级 Tab 切换：与游标同步落位，短于二级页。
+  static const Duration tabSwitch = Duration(milliseconds: 190);
+
+  /// 骨架扫光周期：单向斜掠扫光，比整体呼吸更静谧精密。
+  static const Duration skeleton = Duration(milliseconds: 1200);
 
   /// 页面层级过渡时长（2026-10-09 用户定义 + 要求）。
   ///
@@ -323,11 +427,11 @@ class MaoMotion {
   ///   二级及以下的过渡「不需要在太短的时间内完成」，时长取一级的
   ///   **1.5~2.5 倍**。
   ///
-  /// 取值：[primaryPage] = 150ms（短、干脆）；[nestedPage] = 300ms
+  /// 取值：[primaryPage] = 160ms（短、干脆）；[nestedPage] = 320ms
   /// （= primaryPage × 2.0，落在 1.5~2.5 倍区间内）。改这两个值前先确认
   /// 倍数关系仍成立，否则就违反了用户定的层级节奏。
-  static const Duration primaryPage = Duration(milliseconds: 150);
-  static const Duration nestedPage = Duration(milliseconds: 300);
+  static const Duration primaryPage = Duration(milliseconds: 160);
+  static const Duration nestedPage = Duration(milliseconds: 320);
 
   /// 轻提示（SnackBar）的停留时长。
   ///
@@ -353,7 +457,7 @@ class MaoMotion {
       depth <= 1 ? primaryPage : nestedPage;
 
   /// 列表/卡片进场的错落节拍（配 [staggerMax] 限量使用）
-  static const Duration stagger = Duration(milliseconds: 30);
+  static const Duration stagger = Duration(milliseconds: 36);
 
   /// 错落进场的条目上限：超过直接显示，防长列表变开幕典礼
   static const int staggerMax = 8;
@@ -362,19 +466,32 @@ class MaoMotion {
   // 曲线：只有三条 + 一条出场，选曲线仍然先问「这是哪一层」
   // ════════════════════════════════════════════════════════════
 
+  /// 机械微动：起速干脆、瞬间落定，用于按压/印章/勾叉（Mao Motion 3.0）
+  static const Curve mechanical = Cubic(0.20, 0.00, 0.00, 1.00);
+
+  /// 游标制动：快启长刹、零过冲，用于游标滑块/Tab/数字滚停（Mao Motion 3.0）
+  static const Curve vernierCurve = Cubic(0.16, 1.00, 0.30, 1.00);
+
+  /// 落墨揭露：稳健推进、利落收尾，用于发丝线/红边/页面叠层（Mao Motion 3.0）
+  static const Curve inkCurve = Cubic(0.22, 1.00, 0.36, 1.00);
+
   /// 标准曲线：进入/落定（L0~L2 默认）
-  static const Curve standard = Curves.easeOutCubic;
+  static const Curve standard = inkCurve;
+
+  /// 灵动曲线：起步更快、尾段更长，用于 Tab/大块内容/数字；
+  /// 零过冲，避免瑞士版式出现弹簧感。
+  static const Curve lively = vernierCurve;
 
   /// 强调曲线：M3 同款三拐点、零过冲（L3 浮层与页面转场）
   static const Curve emphasized = Curves.easeInOutCubicEmphasized;
 
   /// 按压缩放反馈曲线（仅配 ≤3% 的缩放微反馈）
-  static const Curve press = Curves.easeOutCubic;
+  static const Curve press = mechanical;
 
   /// 出场曲线：加速离场。
   /// 与 [standard] 的「快速起步、缓慢落定」相反——退出应该越走越快，
   /// 否则观感上像是"舍不得走"。
-  static const Curve exitCurve = Curves.easeInCubic;
+  static const Curve exitCurve = Cubic(0.40, 0.00, 1.00, 1.00);
 
   /// 系统是否开启了「减弱动态效果」
   static bool reduced(BuildContext context) =>

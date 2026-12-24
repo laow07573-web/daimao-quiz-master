@@ -190,7 +190,12 @@ class DocxExportService {
           continue;
         }
         final index = media.length + 1;
-        final ext = img.mime == 'image/png' ? 'png' : 'jpeg';
+        final ext = switch (img.mime.toLowerCase()) {
+          'image/png' => 'png',
+          'image/gif' => 'gif',
+          'image/webp' => 'webp',
+          _ => 'jpeg',
+        };
         final ref = _MediaRef(img, 'rIdImg$index', 'image$index.$ext');
         media.add(ref);
         out.add(_imagePara(ref));
@@ -206,10 +211,14 @@ class DocxExportService {
     final img = ref.image;
     final wPx = img.width > 0 ? img.width : 400;
     final hPx = img.height > 0 ? img.height : 300;
-    final dispW = wPx > 480 ? 480.0 : wPx.toDouble();
-    final dispH = dispW * hPx / wPx;
-    final cx = (dispW * 9525).round();
-    final cy = (dispH * 9525).round();
+    var dispW = wPx > 480 ? 480.0 : wPx.toDouble();
+    var dispH = dispW * hPx / wPx;
+    if (dispH > 640.0) {
+      dispH = 640.0;
+      dispW = dispH * wPx / hPx;
+    }
+    final cx = (dispW * 9525).round().clamp(9525, 480 * 9525);
+    final cy = (dispH * 9525).round().clamp(9525, 640 * 9525);
     final id = ref.relId.substring('rIdImg'.length);
     const ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
@@ -281,6 +290,8 @@ class DocxExportService {
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Default Extension="jpeg" ContentType="image/jpeg"/>'
         '<Default Extension="png" ContentType="image/png"/>'
+        '<Default Extension="gif" ContentType="image/gif"/>'
+        '<Default Extension="webp" ContentType="image/webp"/>'
         '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
         '</Types>';
     const rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -315,7 +326,14 @@ class DocxExportService {
     return ZipEncoder().encode(archive)!;
   }
 
-  /// 一个段落。[text] 为空时产出真正的空行（答题空间）。
+  /// 清洗 XML 1.0 非法控制字符（保留 \t \n \r），防止 Word/WPS 报“文件已损坏”。
+  static final RegExp _illegalXmlChars =
+      RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]');
+
+  static String _sanitizeXmlText(String raw) =>
+      raw.replaceAll(_illegalXmlChars, '');
+
+  /// 一个段落。[text] 为空时产出真正的空行（答题空间）；多行文本自动拆成 `<w:br/>`。
   static XmlElement _para(
     String text, {
     bool bold = false,
@@ -328,8 +346,9 @@ class DocxExportService {
     final children = <XmlElement>[
       _paraProps(align: align, indentLeft: indentLeft, spaceAfter: spaceAfter),
     ];
-    if (text.isNotEmpty) {
-      children.add(XmlElement(XmlName('w:r'), [], [
+    final clean = _sanitizeXmlText(text).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    if (clean.isNotEmpty) {
+      final runChildren = <XmlNode>[
         XmlElement(XmlName('w:rPr'), [], [
           if (bold) XmlElement(XmlName('w:b')),
           XmlElement(XmlName('w:sz'), [XmlAttribute(XmlName('w:val'), size)]),
@@ -337,11 +356,17 @@ class DocxExportService {
             XmlElement(XmlName('w:color'),
                 [XmlAttribute(XmlName('w:val'), color)]),
         ]),
-        XmlElement(
-            XmlName('w:t'),
-            [XmlAttribute(XmlName('xml:space'), 'preserve')],
-            [XmlText(text)]),
-      ]));
+      ];
+      final lines = clean.split('\n');
+      for (var i = 0; i < lines.length; i++) {
+        if (i > 0) runChildren.add(XmlElement(XmlName('w:br')));
+        runChildren.add(XmlElement(
+          XmlName('w:t'),
+          [XmlAttribute(XmlName('xml:space'), 'preserve')],
+          [XmlText(lines[i])],
+        ));
+      }
+      children.add(XmlElement(XmlName('w:r'), [], runChildren));
     }
     return XmlElement(XmlName('w:p'), [], children);
   }

@@ -163,6 +163,32 @@ void main() {
     } catch (_) {}
   });
 
+  test('JSON 填空答案保留原文大小写与分隔符（P2-2）', () async {
+    final dir = Directory.systemTemp.createTempSync('bank_import_fill');
+    final file = File('${dir.path}/fill.json');
+    await file.writeAsString('''{
+  "format": "maojuan-quiz-questions",
+  "name": "填空",
+  "questions": [
+    {"title": "q1", "correct_answer": "YELLOW,TCBS", "question_type": "fill_blank"},
+    {"title": "q2", "correct_answer": "A、C", "question_type": "single_choice",
+     "options": ["甲", "乙", "丙"]},
+    {"title": "q3", "correct_answer": "血红蛋白、红细胞", "question_type": "fill_blank"}
+  ]
+}''');
+    final (groups, err) = await BankFileService.parseJsonFile(file.path);
+    expect(err, isNull);
+    final qs = groups.values.first;
+    // 旧实现：所有题型答案都 toUpperCase 并把「；」替换成 ','（再按 ',' 判多选），
+    // 填空答案的原文大小写/分隔符被破坏，与判分侧口径不一致 → 恒判错。
+    expect(qs[0].correctAnswer, 'YELLOW,TCBS');
+    expect(qs[2].correctAnswer, '血红蛋白、红细胞');
+    // 选择题仍做归一（A、C → A,C），题型判定不变
+    expect(qs[1].correctAnswer, 'A,C');
+    // 用户按提示写「yellow；TCBS」应判对
+    expect(QuizService.judgeAnswer(qs[0], 'yellow；TCBS'), isTrue);
+  });
+
   test('改名兼容：旧 format 标记（daimao-flashcard-questions）文件仍可导入', () async {
     final dir = Directory.systemTemp.createTempSync('legacy_format');
     final file = File('${dir.path}/legacy.json');
@@ -514,6 +540,189 @@ void main() {
     expect(s.wrongCount, 1);
     final sessions = await db.getAllSessions(limit: 5);
     expect(sessions.single.correctCount, 1);
+  });
+
+  // ══════════════════════════════════════════════════════════════
+  // P1-3 半迁移防护：user_version 被外部改小后不能再「假装已是最新」
+  // ══════════════════════════════════════════════════════════════
+
+  Future<int> userVersion(Database db) async =>
+      (await db.rawQuery('PRAGMA user_version')).first.values.first as int;
+
+  Future<bool> hasIndex(Database db, String name) async =>
+      (await db.rawQuery(
+              "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+              [name]))
+          .isNotEmpty;
+
+  Future<Set<String>> tableNames(Database db) async =>
+      (await db.rawQuery("SELECT name FROM sqlite_master WHERE type = 'table'"))
+          .map((r) => r['name'] as String)
+          .toSet();
+
+  /// 打开库文件原始句柄（不带版本，不会触发 onCreate/onUpgrade），
+  /// 用来人为制造半迁移状态
+  Future<Database> rawDb() async =>
+      databaseFactory.openDatabase(DatabaseService.overrideDbPath!);
+
+  test('P1-3 版本号被改回 1 且缺表/缺列/缺索引 → 走正常迁移补齐，不再半迁移', () async {
+    final db = DatabaseService.instance;
+    final bankId = await seedBank('半迁移', 3);
+    await db.close();
+
+    // 人为制造半迁移：缺 v12 表、缺 v9 表、批注表退回 v10 形态（缺 device_id 列）、
+    // 缺一个 v11 索引，并把版本号改回 1（外部工具/装回旧版本都会这么干）
+    final raw = await rawDb();
+    await raw.execute('DROP TABLE question_images');
+    await raw.execute('DROP TABLE follow_up_messages');
+    await raw.execute('DROP TABLE question_annotations');
+    await raw.execute('''
+      CREATE TABLE question_annotations (
+        question_id INTEGER PRIMARY KEY,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await raw.execute('DROP INDEX idx_question_banks_uid');
+    await raw.execute('PRAGMA user_version = 1');
+    await raw.close();
+
+    final reopened = await DatabaseService.instance.database;
+    expect(await userVersion(reopened), 13);
+    final tables = await tableNames(reopened);
+    for (final t in ['question_images', 'follow_up_messages', 'question_annotations']) {
+      expect(tables.contains(t), isTrue, reason: '缺表 $t 必须被迁移补齐');
+    }
+    // 缺列补齐：v10 形态的批注表要升到 (question_id, device_id)
+    final anCols = (await reopened
+            .rawQuery('PRAGMA table_info(question_annotations)'))
+        .map((r) => r['name'] as String)
+        .toSet();
+    expect(anCols.contains('device_id'), isTrue,
+        reason: '缺列也必须补（否则批注查询直接 no such column）');
+    // 缺索引补齐
+    expect(await hasIndex(reopened, 'idx_question_banks_uid'), isTrue);
+    // 修复半迁移不是重建库：题目数据仍在
+    expect((await DatabaseService.instance.getQuestionsByBank(bankId)).length, 3);
+  });
+
+  test('P1-3 版本号被重置为 0（sqflite 走 onCreate）→ 老库仍能打开、数据保留', () async {
+    final db = DatabaseService.instance;
+    final bankId = await seedBank('版本归零', 2);
+    final before =
+        (await db.getQuestionsByBank(bankId)).map((q) => q.title).toList();
+    await db.close();
+
+    final raw = await rawDb();
+    await raw.execute('PRAGMA user_version = 0');
+    await raw.close();
+
+    // 修复前：sqflite 对 user_version == 0 一律回调 onCreate，按「空库」重建时
+    // 第一条 CREATE TABLE 就抛 table question_banks already exists，库直接打不开
+    final reopened = await DatabaseService.instance.database;
+    expect(await userVersion(reopened), 13);
+    expect(
+        (await DatabaseService.instance.getQuestionsByBank(bankId))
+            .map((q) => q.title)
+            .toList(),
+        before);
+    expect(await hasIndex(reopened, 'idx_question_images_slot'), isTrue);
+  });
+
+  test('P1-3 版本号为 0 且结构也不全 → onCreate 走幂等补齐而不是建表报错', () async {
+    final db = DatabaseService.instance;
+    final bankId = await seedBank('归零+缺表', 2);
+    await db.close();
+
+    final raw = await rawDb();
+    await raw.execute('DROP TABLE question_images');
+    await raw.execute('DROP TABLE fsrs_cards');
+    await raw.execute('PRAGMA user_version = 0');
+    await raw.close();
+
+    final reopened = await DatabaseService.instance.database;
+    expect(await userVersion(reopened), 13);
+    final tables = await tableNames(reopened);
+    expect(tables.contains('question_images'), isTrue);
+    expect(tables.contains('fsrs_cards'), isTrue);
+    expect((await DatabaseService.instance.getQuestionsByBank(bankId)).length, 2);
+  });
+
+  test('P1-3 迁移可重复执行安全：只缺一个索引也会补，且 v11 重建不重跑', () async {
+    final db = DatabaseService.instance;
+    final bankId = await seedBank('幂等', 2);
+    final qs = await db.getQuestionsByBank(bankId);
+    await db.addToErrorBook(qs.first.id!);
+    final raw0 = await db.database;
+    final before =
+        (await raw0.rawQuery('SELECT id, uid, origin_device FROM error_book'))
+            .single;
+    expect(before['uid'], isNotNull);
+    await db.close();
+
+    final raw = await rawDb();
+    await raw.execute('DROP INDEX idx_follow_up_question'); // 结构只差一个索引
+    await raw.execute('PRAGMA user_version = 1');
+    await raw.close();
+
+    final reopened = await DatabaseService.instance.database;
+    expect(await userVersion(reopened), 13);
+    expect(await hasIndex(reopened, 'idx_follow_up_question'), isTrue);
+    // 关键：v11 的 error_book 重建若被重跑，既有行的 uid 会被换成新 uuid
+    // （同步身份丢失），origin_device 也会被改写成本机
+    final after =
+        (await reopened.rawQuery('SELECT id, uid, origin_device FROM error_book'))
+            .single;
+    expect(after['uid'], before['uid'],
+        reason: '已经在 v11 形态的表不能被重复重建');
+    expect(after['origin_device'], before['origin_device']);
+    expect((await DatabaseService.instance.getQuestionsByBank(bankId)).length, 2);
+  });
+
+  test('P1-3 连基础表都缺（question_banks/quiz_sessions/settings）也能补齐到 v12', () async {
+    final db = DatabaseService.instance;
+    await seedBank('基础表', 1);
+    await db.close();
+
+    final raw = await rawDb();
+    await raw.execute('DROP TABLE question_banks');
+    await raw.execute('DROP TABLE quiz_sessions');
+    await raw.execute('DROP TABLE settings');
+    await raw.execute('PRAGMA user_version = 1');
+    await raw.close();
+
+    // 修复前：v7 迁移里的 _createIndexes 会先撞 `no such table: quiz_sessions`，
+    // 整个 onUpgrade 失败，库直接打不开
+    final reopened = await DatabaseService.instance.database;
+    expect(await userVersion(reopened), 13);
+    final tables = await tableNames(reopened);
+    for (final t in ['question_banks', 'quiz_sessions', 'settings']) {
+      expect(tables.contains(t), isTrue, reason: '缺表 $t 必须被迁移补齐');
+    }
+  });
+
+  test('结构体检清单与新建库实际结构一致（新增 schema 必须同步清单）', () async {
+    final raw = await DatabaseService.instance.database; // 全新库 = v12 结构
+    final tables = (await raw.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%'"))
+        .map((r) => r['name'] as String)
+        .toSet();
+    final listed = DatabaseService.requiredSchemaColumns.keys.toSet();
+    expect(tables.difference(listed), isEmpty,
+        reason: '新建库出现了清单没收录的表：新增 schema 时必须同步 '
+            'DatabaseService.requiredSchemaColumns，否则结构体检会把半迁移的老库'
+            '误判成「已是最新」（P1-3 就是这么复发的）');
+    expect(listed.difference(tables), isEmpty, reason: '清单里的表新建库必须都有');
+
+    final indexes = (await raw.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'index' "
+            "AND name NOT LIKE 'sqlite_%'"))
+        .map((r) => r['name'] as String)
+        .toSet();
+    final missing =
+        DatabaseService.requiredSchemaIndexes.where((i) => !indexes.contains(i));
+    expect(missing, isEmpty, reason: '清单索引新建库必须都有');
   });
 }
 

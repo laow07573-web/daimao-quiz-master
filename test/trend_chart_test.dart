@@ -175,16 +175,6 @@ void main() {
       expect(candleWidthFor(1.0), greaterThanOrEqualTo(1.0));
     });
 
-    test('涨跌与正确率三色互不相同（避免视觉疲劳）', () {
-      expect(TrendPalette.up, isNot(TrendPalette.down));
-      expect(TrendPalette.accuracy, isNot(TrendPalette.up));
-      expect(TrendPalette.accuracy, isNot(TrendPalette.down));
-      expect(TrendPalette.flat, isNot(TrendPalette.up));
-      // 参考加密货币 K 线配色
-      expect(TrendPalette.up, const Color(0xFF0ECB81));
-      expect(TrendPalette.down, const Color(0xFFF6465D));
-    });
-
     test('最小可视窗口为一个已知常量（再放大没有信息量）', () {
       expect(minTrendSpan, 7);
     });

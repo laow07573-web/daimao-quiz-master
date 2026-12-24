@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'package:path/path.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -9,9 +11,15 @@ import '../models/question_image.dart';
 import '../models/question_bank.dart';
 import '../models/quiz_session.dart';
 import '../models/answer_record.dart';
+import '../models/bank_group.dart';
+import '../models/question_note.dart';
+import 'api_endpoint.dart';
 import 'backup_crypto.dart';
+import 'debug_log_service.dart';
 import 'device_service.dart';
 import 'fsrs_service.dart';
+import 'key_crypto.dart';
+import 'secure_key_storage.dart';
 
 class DatabaseService {
   // ======================== 数据来源过滤开关 ========================
@@ -39,6 +47,8 @@ class DatabaseService {
 
   static DatabaseService? _instance;
   static Database? _database;
+  static Future<Database>? _initFuture;
+  static Completer<void>? _exclusiveOp;
 
   /// 测试用：覆盖数据库文件路径（多测试文件并行时按文件隔离，防互相清库）
   static String? overrideDbPath;
@@ -50,27 +60,49 @@ class DatabaseService {
     return _instance!;
   }
 
-  Future<Database> get database async {
-    if (_database != null) return _database!;
-    _database = await _initDatabase();
-    return _database!;
+  /// 串行化数据库破坏性生命周期变更（reset / importBackup），防止恢复窗口被并发查询重开库。
+  Future<T> _runLifecycleExclusive<T>(Future<T> Function() action) async {
+    while (_exclusiveOp != null) {
+      await _exclusiveOp!.future;
+    }
+    final gate = Completer<void>();
+    _exclusiveOp = gate;
+    try {
+      return await action();
+    } finally {
+      if (identical(_exclusiveOp, gate)) {
+        _exclusiveOp = null;
+      }
+      if (!gate.isCompleted) gate.complete();
+    }
   }
 
-  Future<Database> _initDatabase() async {
-    // 桌面分支仅保留给测试宿主（flutter test 在 Windows 上运行需要 FFI）。
-    // 正式产品只做 Android，无需此分支的发布形态
+  Future<Database> get database async {
+    final op = _exclusiveOp;
+    if (op != null) await op.future;
+    final existing = _database;
+    if (existing != null) return existing;
+    _initFuture ??= _initDatabase().then((db) {
+      _database = db;
+      return db;
+    }).whenComplete(() {
+      _initFuture = null;
+    });
+    return await _initFuture!;
+  }
+
+  Future<String> _resolveDbPath() async {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       sqfliteFfiInit();
       databaseFactory = databaseFactoryFfi;
     }
 
-    String dbPath;
     if (overrideDbPath != null) {
-      dbPath = overrideDbPath!;
+      return overrideDbPath!;
     } else if (Platform.isAndroid) {
-      dbPath = join(await getDatabasesPath(), 'flashcard.db');
+      return join(await getDatabasesPath(), 'flashcard.db');
     } else {
-      dbPath = join(
+      final dbPath = join(
         Platform.environment['LOCALAPPDATA'] ??
             Platform.environment['HOME'] ??
             '.',
@@ -78,25 +110,470 @@ class DatabaseService {
         'flashcard.db',
       );
       await Directory(dirname(dbPath)).create(recursive: true);
+      return dbPath;
     }
+  }
+
+  Future<Database> _initDatabase() async {
+    final dbPath = await _resolveDbPath();
 
     return await openDatabase(
       dbPath,
-      version: 12,
+      version: schemaVersion,
       onConfigure: _onConfigure,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
+      onOpen: _onOpen,
     );
   }
 
-  /// 外键级联删除生效（v1.0.2：PRAGMA foreign_keys = ON）
+  /// 同版本覆盖安装自愈：若已有库的 user_version 已经等于 [schemaVersion]
+  /// （例如 v13 老包升级到新增了 chapter/subject 列的 v13 新包），sqflite 不会触发
+  /// onUpgrade；这里做一次轻量列检查，发现缺列立即幂等补齐，避免 `no such column`。
+  Future<void> _onOpen(Database db) async {
+    await _ensureColumns(db);
+  }
+
+  static String _questionNoteKey(int questionId) => 'q_note_$questionId';
+  static String _questionNoteMetaKey(int questionId) =>
+      'q_note_meta_$questionId';
+  static const String _noteSubjectMergesKey = 'note_subject_merges';
+
+  /// 读取单题文字笔记（存入既有 settings 表，兼容全部存量库与加密备份）
+  Future<String> getQuestionNote(int questionId) async {
+    final db = await database;
+    final rows = await db.query(
+      'settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_questionNoteKey(questionId)],
+      limit: 1,
+    );
+    if (rows.isEmpty) return '';
+    return (rows.first['value'] as String?) ?? '';
+  }
+
+  /// 读取单题笔记元数据（星级重要度、更新时间、自定义学科）
+  Future<QuestionNoteMeta> getQuestionNoteMeta(int questionId) async {
+    final db = await database;
+    final rows = await db.query(
+      'settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_questionNoteMetaKey(questionId)],
+      limit: 1,
+    );
+    if (rows.isEmpty) return const QuestionNoteMeta();
+    return QuestionNoteMeta.fromJson(rows.first['value'] as String?);
+  }
+
+  /// 读取某题在库中的完整题目快照（含题库名、学科、配图数）。
+  Future<QuestionNoteSnapshot?> _captureQuestionSnapshot(
+    DatabaseExecutor db,
+    int questionId,
+  ) async {
+    final qRows = await db.query(
+      'questions',
+      where: 'id = ?',
+      whereArgs: [questionId],
+      limit: 1,
+    );
+    if (qRows.isEmpty) return null;
+    final q = Question.fromMap(qRows.first);
+    final bRows = await db.query(
+      'question_banks',
+      columns: ['name', 'subject'],
+      where: 'id = ?',
+      whereArgs: [q.bankId],
+      limit: 1,
+    );
+    final bankName = bRows.isEmpty
+        ? '题库 #${q.bankId}'
+        : ((bRows.first['name'] as String?) ?? '题库 #${q.bankId}');
+    final bankSubject =
+        bRows.isEmpty ? null : bRows.first['subject'] as String?;
+    final imgRows = await db.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM question_images WHERE question_id = ?',
+      [questionId],
+    );
+    final imageCount = (imgRows.first['cnt'] as int?) ?? 0;
+    return QuestionNoteSnapshot.fromQuestion(
+      q,
+      bankName: bankName,
+      bankSubject: bankSubject,
+      imageCount: imageCount,
+      capturedAt: DateTime.now(),
+    );
+  }
+
+  /// 在删题/删库前，为仍存有非空笔记但尚未写入快照的老记录补齐完整原题快照，
+  /// 确保用户的本地笔记及原题信息在删题/删库后不会丢失。
+  Future<void> _archiveNoteSnapshotsBeforeDelete(
+    DatabaseExecutor txn,
+    List<int> questionIds,
+  ) async {
+    for (final qid in questionIds) {
+      final noteRows = await txn.query(
+        'settings',
+        columns: ['value'],
+        where: 'key = ?',
+        whereArgs: [_questionNoteKey(qid)],
+        limit: 1,
+      );
+      if (noteRows.isEmpty) continue;
+      final noteText = (noteRows.first['value'] as String?)?.trim() ?? '';
+      if (noteText.isEmpty) continue;
+
+      final metaRows = await txn.query(
+        'settings',
+        columns: ['value'],
+        where: 'key = ?',
+        whereArgs: [_questionNoteMetaKey(qid)],
+        limit: 1,
+      );
+      final existing = metaRows.isEmpty
+          ? const QuestionNoteMeta()
+          : QuestionNoteMeta.fromJson(metaRows.first['value'] as String?);
+      if (existing.snapshot != null) continue;
+
+      final snap = await _captureQuestionSnapshot(txn, qid);
+      if (snap == null) continue;
+      final nextMeta = existing.copyWith(
+        updatedAt: existing.updatedAt ?? DateTime.now(),
+        snapshot: snap,
+      );
+      await txn.insert(
+        'settings',
+        {'key': _questionNoteMetaKey(qid), 'value': nextMeta.toJson()},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+  }
+
+  /// 保存单题文字笔记（自动记录完整题目快照；空内容删除内容与元数据记录）
+  Future<void> saveQuestionNote(int questionId, String content) async {
+    await saveQuestionNoteWithMeta(questionId, content);
+  }
+
+  /// 保存单题文字笔记及元数据（星级、自定义学科、更新时间、完整题目快照）
+  Future<void> saveQuestionNoteWithMeta(
+    int questionId,
+    String content, {
+    int? stars,
+    String? customSubject,
+    bool clearCustomSubject = false,
+    QuestionNoteSnapshot? snapshot,
+  }) async {
+    final db = await database;
+    final noteKey = _questionNoteKey(questionId);
+    final metaKey = _questionNoteMetaKey(questionId);
+    final trimmed = content.trim();
+    if (trimmed.isEmpty) {
+      await db.transaction((txn) async {
+        await txn.delete('settings', where: 'key = ?', whereArgs: [noteKey]);
+        await txn.delete('settings', where: 'key = ?', whereArgs: [metaKey]);
+      });
+      return;
+    }
+    final existing = await getQuestionNoteMeta(questionId);
+    final capturedSnap = snapshot ??
+        await _captureQuestionSnapshot(db, questionId) ??
+        existing.snapshot;
+    final nextMeta = existing.copyWith(
+      stars: stars,
+      updatedAt: DateTime.now(),
+      customSubject: customSubject,
+      clearCustomSubject: clearCustomSubject,
+      snapshot: capturedSnap,
+    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        'settings',
+        {'key': noteKey, 'value': trimmed},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await txn.insert(
+        'settings',
+        {'key': metaKey, 'value': nextMeta.toJson()},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+  }
+
+  /// 仅更新已存在笔记的元数据（例如在「我的笔记」列表里直点五星评分）
+  Future<void> updateQuestionNoteMeta(
+    int questionId, {
+    int? stars,
+    String? customSubject,
+    bool clearCustomSubject = false,
+  }) async {
+    final existing = await getQuestionNoteMeta(questionId);
+    final nextMeta = existing.copyWith(
+      stars: stars,
+      updatedAt: DateTime.now(),
+      customSubject: customSubject,
+      clearCustomSubject: clearCustomSubject,
+    );
+    final db = await database;
+    await db.insert(
+      'settings',
+      {'key': _questionNoteMetaKey(questionId), 'value': nextMeta.toJson()},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// 删除单题笔记及其元数据
+  Future<void> deleteQuestionNote(int questionId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('settings',
+          where: 'key = ?', whereArgs: [_questionNoteKey(questionId)]);
+      await txn.delete('settings',
+          where: 'key = ?', whereArgs: [_questionNoteMetaKey(questionId)]);
+    });
+  }
+
+  /// 读取学科合并映射（源学科 -> 目标学科）
+  Future<Map<String, String>> getNoteSubjectMerges() async {
+    final raw = await getSetting(_noteSubjectMergesKey);
+    if (raw == null || raw.trim().isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const {};
+      return {
+        for (final entry in decoded.entries)
+          if (entry.key is String &&
+              entry.value is String &&
+              (entry.value as String).trim().isNotEmpty)
+            entry.key as String: (entry.value as String).trim(),
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// 保存学科合并映射
+  Future<void> saveNoteSubjectMerges(Map<String, String> merges) async {
+    if (merges.isEmpty) {
+      await deleteSetting(_noteSubjectMergesKey);
+      return;
+    }
+    await setSetting(_noteSubjectMergesKey, jsonEncode(merges));
+  }
+
+  /// 统计有效本地笔记条数（包含原题仍在库中，或原题已删但携带完整快照的归档笔记）
+  Future<int> getQuestionNoteCount() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT key
+      FROM settings
+      WHERE key LIKE 'q_note_%'
+        AND key NOT LIKE 'q_note_meta_%'
+        AND TRIM(value) != ''
+    ''');
+    if (rows.isEmpty) return 0;
+    final ids = <int>[];
+    for (final r in rows) {
+      final k = r['key'] as String? ?? '';
+      final id = int.tryParse(k.substring('q_note_'.length));
+      if (id != null) ids.add(id);
+    }
+    if (ids.isEmpty) return 0;
+
+    final aliveIds = <int>{};
+    for (var i = 0; i < ids.length; i += maxBindingVars) {
+      final chunk = ids.sublist(i, min(i + maxBindingVars, ids.length));
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final res = await db.rawQuery(
+        'SELECT id FROM questions WHERE id IN ($placeholders)',
+        chunk,
+      );
+      for (final row in res) {
+        final id = row['id'] as int?;
+        if (id != null) aliveIds.add(id);
+      }
+    }
+
+    final missingIds = ids.where((id) => !aliveIds.contains(id)).toList();
+    if (missingIds.isEmpty) return aliveIds.length;
+
+    var archivedCount = 0;
+    for (final id in missingIds) {
+      final meta = await getQuestionNoteMeta(id);
+      if (meta.snapshot != null) archivedCount++;
+    }
+    return aliveIds.length + archivedCount;
+  }
+
+  /// 读取全部有效单题笔记（关联活题信息；原题已删时自动用快照完整还原）。
+  Future<List<QuestionNoteRecord>> getAllQuestionNotes() async {
+    final db = await database;
+    final noteRows = await db.rawQuery('''
+      SELECT key, value
+      FROM settings
+      WHERE key LIKE 'q_note_%'
+        AND key NOT LIKE 'q_note_meta_%'
+        AND TRIM(value) != ''
+    ''');
+    if (noteRows.isEmpty) return const [];
+
+    final contentByQid = <int, String>{};
+    for (final r in noteRows) {
+      final key = r['key'] as String? ?? '';
+      final qid = int.tryParse(key.substring('q_note_'.length));
+      final value = (r['value'] as String?)?.trim() ?? '';
+      if (qid != null && value.isNotEmpty) {
+        contentByQid[qid] = value;
+      }
+    }
+    if (contentByQid.isEmpty) return const [];
+
+    final qids = contentByQid.keys.toList();
+    final questionsById = <int, Question>{};
+    for (var i = 0; i < qids.length; i += maxBindingVars) {
+      final chunk = qids.sublist(i, min(i + maxBindingVars, qids.length));
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final qMaps = await db.query(
+        'questions',
+        where: 'id IN ($placeholders)',
+        whereArgs: chunk,
+      );
+      for (final m in qMaps) {
+        final q = Question.fromMap(m);
+        if (q.id != null) questionsById[q.id!] = q;
+      }
+    }
+
+    final metaRows = await db.rawQuery('''
+      SELECT key, value
+      FROM settings
+      WHERE key LIKE 'q_note_meta_%'
+    ''');
+    final metaByQid = <int, QuestionNoteMeta>{};
+    for (final r in metaRows) {
+      final key = r['key'] as String? ?? '';
+      final qid = int.tryParse(key.substring('q_note_meta_'.length));
+      if (qid != null) {
+        metaByQid[qid] = QuestionNoteMeta.fromJson(r['value'] as String?);
+      }
+    }
+
+    final bankIds = questionsById.values.map((q) => q.bankId).toSet().toList();
+    final bankById = <int, ({String name, String? subject})>{};
+    for (var i = 0; i < bankIds.length; i += maxBindingVars) {
+      final chunk = bankIds.sublist(i, min(i + maxBindingVars, bankIds.length));
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final bMaps = await db.query(
+        'question_banks',
+        columns: ['id', 'name', 'subject'],
+        where: 'id IN ($placeholders)',
+        whereArgs: chunk,
+      );
+      for (final m in bMaps) {
+        final id = m['id'] as int?;
+        if (id != null) {
+          bankById[id] = (
+            name: (m['name'] as String?) ?? '题库 #$id',
+            subject: m['subject'] as String?,
+          );
+        }
+      }
+    }
+
+    final aliveImageCounts = questionsById.isEmpty
+        ? const <int, int>{}
+        : await getImageCountsByQuestions(questionsById.keys.toList());
+
+    final merges = await getNoteSubjectMerges();
+    final out = <QuestionNoteRecord>[];
+    for (final entry in contentByQid.entries) {
+      final qid = entry.key;
+      final content = entry.value;
+      final meta = metaByQid[qid] ?? const QuestionNoteMeta();
+      final liveQ = questionsById[qid];
+
+      if (liveQ != null) {
+        final bank = bankById[liveQ.bankId];
+        final bankName = bank?.name ?? meta.snapshot?.bankName ?? '题库 #${liveQ.bankId}';
+        final bankSubject = bank?.subject ?? meta.snapshot?.bankSubject;
+        final liveSnap = QuestionNoteSnapshot.fromQuestion(
+          liveQ,
+          bankName: bankName,
+          bankSubject: bankSubject,
+          imageCount: aliveImageCounts[qid] ?? 0,
+          capturedAt: meta.snapshot?.capturedAt ?? meta.updatedAt,
+        );
+        final effectiveSubject = resolveEffectiveSubject(
+          customSubject: meta.customSubject,
+          bankSubject: bankSubject,
+          bankName: bankName,
+          merges: merges,
+        );
+        out.add(
+          QuestionNoteRecord(
+            question: liveQ,
+            bankName: bankName,
+            bankSubject: bankSubject,
+            content: content,
+            stars: meta.clampedStars,
+            updatedAt: meta.updatedAt,
+            customSubject: meta.customSubject,
+            effectiveSubject: effectiveSubject,
+            snapshot: liveSnap,
+            isArchivedQuestion: false,
+          ),
+        );
+      } else if (meta.snapshot != null) {
+        final snap = meta.snapshot!;
+        final effectiveSubject = resolveEffectiveSubject(
+          customSubject: meta.customSubject,
+          bankSubject: snap.bankSubject,
+          bankName: snap.bankName,
+          merges: merges,
+        );
+        out.add(
+          QuestionNoteRecord(
+            question: snap.toQuestion(),
+            bankName: snap.bankName,
+            bankSubject: snap.bankSubject,
+            content: content,
+            stars: meta.clampedStars,
+            updatedAt: meta.updatedAt,
+            customSubject: meta.customSubject,
+            effectiveSubject: effectiveSubject,
+            snapshot: snap,
+            isArchivedQuestion: true,
+          ),
+        );
+      }
+    }
+
+    out.sort((a, b) {
+      final s = b.stars.compareTo(a.stars);
+      if (s != 0) return s;
+      final bt = b.updatedAt?.millisecondsSinceEpoch ?? 0;
+      final at = a.updatedAt?.millisecondsSinceEpoch ?? 0;
+      if (bt != at) return bt.compareTo(at);
+      return (b.question.id ?? 0).compareTo(a.question.id ?? 0);
+    });
+    return out;
+  }
+
+  /// 外键级联删除生效（v1.0.2：PRAGMA foreign_keys = ON）与 schema 防护
   Future<void> _onConfigure(Database db) async {
+    await db.execute('PRAGMA trusted_schema = OFF');
     await db.execute('PRAGMA foreign_keys = ON');
   }
 
   /// 索引统一创建（onCreate / onUpgrade 共用，幂等）。
   /// v1.0.2 设计审查修复：补 answered_at / start_time 高频过滤索引，
   /// 并让升级库与全新安装库的索引集保持一致。
+  ///
+  /// ⚠️ 这里只能放「v2–v6 阶段表就已存在」的索引：本方法在 **v7 迁移**里被调用，
+  /// 而 `question_images` 要到 v12 才建表——它的索引必须留在
+  /// [_createQuestionImagesTable]（onCreate 与 v12 迁移都会走到）。
+  /// 否则 v7 之前的旧库升级时会撞 `no such table: main.question_images`
+  /// 而整个 onUpgrade 失败（P1-3 相关：迁移必须能在任意起点跑通）。
   Future<void> _createIndexes(Database db) async {
     const indexes = [
       'CREATE INDEX IF NOT EXISTS idx_questions_bank_id ON questions(bank_id)',
@@ -105,7 +582,6 @@ class DatabaseService {
       'CREATE INDEX IF NOT EXISTS idx_answer_records_answered_at ON answer_records(answered_at)',
       'CREATE INDEX IF NOT EXISTS idx_quiz_sessions_start_time ON quiz_sessions(start_time)',
       'CREATE INDEX IF NOT EXISTS idx_ai_cache_question_id ON ai_cache(question_id)',
-      'CREATE INDEX IF NOT EXISTS idx_question_images_question ON question_images(question_id)',
     ];
     for (final s in indexes) {
       await db.execute(s);
@@ -128,172 +604,448 @@ class DatabaseService {
     }
   }
 
+  // ══════════════════════════════════════════════════════════════
+  // 结构体检（P1-3 半迁移防护）
+  // ══════════════════════════════════════════════════════════════
+  //
+  // user_version 不可信：备份导入、外部 DB 工具、装回旧版本都会把它改小。
+  // 「结构是否完整」是此时唯一可靠的判据，于是把当前 schema（v12）的结构
+  // 显式列成清单，逐表逐列核对。
+  //
+  // ⚠️ 维护约定：**新增 schema 版本时，必须同步扩充下面两份清单**（新表/新列/
+  // 新索引），否则老库会被误判成「结构已完整」而跳过后面的迁移。
+  // 漏判的后果：查询直接 `no such table` / `no such column`。
+
+  /// v12 完整结构：表 → 必需列（列名取自 [_onCreate] 与 v3–v11 各迁移之和）
+  static const Map<String, List<String>> requiredSchemaColumns = {
+    'question_banks': ['id', 'name', 'created_at', 'uid', 'updated_at', 'subject'],
+    'bank_groups': [
+      'id',
+      'name',
+      'sort_order',
+      'created_at',
+      'uid',
+      'updated_at',
+    ],
+    'bank_group_refs': ['group_id', 'bank_id', 'created_at'],
+    'questions': [
+      'id',
+      'bank_id',
+      'title',
+      'options',
+      'correct_answer',
+      'analysis',
+      'question_type',
+      'source',
+      'knowledge_point',
+      'chapter',
+      'material',
+      'group_key',
+      'group_order',
+      'occlusion_json',
+      'created_at',
+      'uid',
+      'updated_at',
+    ],
+    'question_images': [
+      'id',
+      'question_id',
+      'position',
+      'mime',
+      'width',
+      'height',
+      'anchor',
+      'content',
+    ],
+    'quiz_sessions': [
+      'id',
+      'bank_ids',
+      'mode',
+      'total_questions',
+      'start_time',
+      'source',
+      'uid',
+    ],
+    'answer_records': [
+      'id',
+      'question_id',
+      'is_correct',
+      'answered_at',
+      'hidden',
+      'source',
+      'uid',
+      'origin_device',
+    ],
+    'ai_cache': ['id', 'question_id', 'analysis', 'created_at'],
+    'settings': ['key', 'value'],
+    'error_book': ['id', 'question_id', 'uid', 'origin_device', 'added_at'],
+    'fsrs_cards': [
+      'question_id',
+      'stability',
+      'difficulty',
+      'review_count',
+      'last_review_at',
+      'next_review_at',
+    ],
+    'session_questions': [
+      'session_id',
+      'position',
+      'question_id',
+      'question_uid',
+    ],
+    'session_banks': ['session_id', 'bank_id'],
+    'follow_up_messages': [
+      'id',
+      'question_id',
+      'role',
+      'content',
+      'created_at',
+    ],
+    'question_annotations': [
+      'question_id',
+      'device_id',
+      'data',
+      'updated_at',
+    ],
+  };
+
+  /// v12 必需索引（[_createIndexes] + [_createSyncIndexes] + 两张表的专属索引）
+  static const List<String> requiredSchemaIndexes = [
+    'idx_questions_bank_id',
+    'idx_answer_records_question_id',
+    'idx_answer_records_session_id',
+    'idx_answer_records_answered_at',
+    'idx_quiz_sessions_start_time',
+    'idx_ai_cache_question_id',
+    'idx_question_images_question',
+    'idx_question_images_slot',
+    'idx_question_banks_uid',
+    'idx_questions_uid',
+    'idx_quiz_sessions_uid',
+    'idx_answer_records_uid',
+    'idx_error_book_uid',
+    'idx_question_annotations_device',
+    'idx_session_questions_session',
+    'idx_follow_up_question',
+    'idx_bank_groups_uid',
+    'idx_bank_group_refs_bank',
+  ];
+
+  /// 库里已有的表名（含 sqlite_ 内部表，调用方自行忽略）
+  Future<Set<String>> _tableNames(DatabaseExecutor db) async {
+    final rows = await db
+        .rawQuery("SELECT name FROM sqlite_master WHERE type = 'table'");
+    return {for (final r in rows) r['name'] as String};
+  }
+
+  /// 某张表的列名集合（表不存在时为空集）
+  Future<Set<String>> _tableColumns(DatabaseExecutor db, String table) async {
+    final rows = await db.rawQuery('PRAGMA table_info($table)');
+    return {for (final r in rows) r['name'] as String};
+  }
+
+  /// 补列：列已存在就跳过（迁移可重复执行；半迁移的库可能已物理含该列）
+  Future<void> _addColumnIfMissing(
+      DatabaseExecutor db, String table, String column, String type) async {
+    final cols = await _tableColumns(db, table);
+    if (cols.contains(column)) return;
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $type');
+  }
+
+  /// 结构体检：表、列、索引是否全部到位。
+  ///
+  /// 宁可判成「不完整」（多跑一遍幂等迁移，毫秒级），也绝不把缺表/缺列的库
+  /// 误判成最新——那正是 P1-3 的半迁移事故。
+  Future<bool> _hasCompleteSchema(DatabaseExecutor db) async {
+    final tables = await _tableNames(db);
+    for (final entry in requiredSchemaColumns.entries) {
+      if (!tables.contains(entry.key)) return false;
+      final cols = await _tableColumns(db, entry.key);
+      for (final c in entry.value) {
+        if (!cols.contains(c)) return false;
+      }
+    }
+    final indexes = (await db
+            .rawQuery("SELECT name FROM sqlite_master WHERE type = 'index'"))
+        .map((r) => r['name'] as String)
+        .toSet();
+    for (final i in requiredSchemaIndexes) {
+      if (!indexes.contains(i)) return false;
+    }
+    return true;
+  }
+
+  /// 幂等建表（**不依赖版本号**）：把 v12 的全部表按 `CREATE TABLE IF NOT EXISTS`
+  /// 建一遍，每张表取各版本里的**最新形态**（v11 的 uid / 设备列、v12 的配图表都已并入）。
+  ///
+  /// 为什么必须与 oldVersion 解耦（t12 抓到的真事故）：这些建表语句原本分散在
+  /// `oldVersion < 2/3/4/8/9/10/12` 各分支里，只有**从更早版本一路升上来**才会执行。
+  /// 一旦 user_version 被外部改小成中间值（如 6）而库又缺后面版本的表，
+  /// 这些分支全都不进 → 缺表永远不补，紧接着 `_createIndexes` 直接
+  /// `no such table`，库彻底打不开（实测：user_version=6 + 缺 ai_cache/error_book →
+  /// `no such table: main.ai_cache`）。现在只要结构体检不通过就先无条件跑这一遍，
+  /// 任意残缺状态都能补齐。
+  Future<void> _ensureSchema(Database db) async {
+    // 基础表（v1 起就有）
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS question_banks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        file_source TEXT,
+        question_count INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL,
+        uid TEXT,
+        updated_at TEXT,
+        subject TEXT
+      )
+    ''');
+    // v13 题库分组：分组是标签，题库与分组多对多；
+    // 「未分组」= 没有关联行的题库（删分组只删标签，不动题库）
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS bank_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        uid TEXT,
+        updated_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS bank_group_refs (
+        group_id INTEGER NOT NULL,
+        bank_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, bank_id),
+        FOREIGN KEY (group_id) REFERENCES bank_groups(id) ON DELETE CASCADE,
+        FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS quiz_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bank_ids TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        total_questions INTEGER NOT NULL,
+        correct_count INTEGER DEFAULT 0,
+        wrong_count INTEGER DEFAULT 0,
+        start_time TEXT NOT NULL,
+        end_time TEXT,
+        duration_seconds INTEGER DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'real',
+        uid TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+    // v2 起（options 由固定列改成 JSON 文本列）
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS questions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bank_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        options TEXT NOT NULL DEFAULT '[]',
+        correct_answer TEXT NOT NULL,
+        analysis TEXT,
+        question_type TEXT DEFAULT 'single_choice',
+        source TEXT,
+        knowledge_point TEXT,
+        chapter TEXT,
+        material TEXT,
+        group_key TEXT,
+        group_order INTEGER,
+        occlusion_json TEXT,
+        created_at TEXT NOT NULL,
+        uid TEXT,
+        updated_at TEXT,
+        FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS answer_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        question_id INTEGER NOT NULL,
+        session_id INTEGER,
+        user_answer TEXT,
+        is_correct INTEGER NOT NULL,
+        ai_analysis TEXT,
+        answered_at TEXT NOT NULL,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'real',
+        uid TEXT,
+        origin_device TEXT,
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS ai_cache (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        question_id INTEGER NOT NULL UNIQUE,
+        analysis TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    // v3 / v4（error_book 取 v11 形态：真正需要老形态的库由 [_ensureV11Tables] 负责重建）
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS error_book (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        question_id INTEGER NOT NULL,
+        uid TEXT,
+        origin_device TEXT NOT NULL DEFAULT '',
+        added_at TEXT NOT NULL,
+        UNIQUE (question_id, origin_device),
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS fsrs_cards (
+        question_id INTEGER PRIMARY KEY,
+        stability REAL DEFAULT 0.5,
+        difficulty REAL DEFAULT 5.0,
+        review_count INTEGER DEFAULT 0,
+        last_review_at TEXT,
+        next_review_at TEXT,
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    // v8 / v9 / v10（同样取 v11 形态）
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS session_questions (
+        session_id INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        question_id INTEGER NOT NULL,
+        question_uid TEXT,
+        PRIMARY KEY (session_id, position),
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS session_banks (
+        session_id INTEGER NOT NULL,
+        bank_id INTEGER NOT NULL,
+        PRIMARY KEY (session_id, bank_id),
+        FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS follow_up_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        question_id INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS question_annotations (
+        question_id INTEGER NOT NULL,
+        device_id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (question_id, device_id),
+        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+      )
+    ''');
+    // v12 配图表（连带它的两个索引）
+    await _createQuestionImagesTable(db);
+  }
+
+  /// 列补齐（幂等、不依赖版本号）：v5–v11 引入的列。表由 [_ensureSchema] 保证存在。
+  ///
+  /// 复合主键那两张表（error_book / question_annotations）的**形态**不在这里补，
+  /// 交给 [_ensureV11Tables] 按列存在性决定是否重建。
+  Future<void> _ensureColumns(Database db) async {
+    await _addColumnIfMissing(db, 'questions', 'knowledge_point', 'TEXT');
+    await _addColumnIfMissing(db, 'questions', 'chapter', 'TEXT'); // F5 章节
+    await _addColumnIfMissing(db, 'questions', 'material', 'TEXT'); // P2 共用材料
+    await _addColumnIfMissing(db, 'questions', 'group_key', 'TEXT'); // P2 材料分组键
+    await _addColumnIfMissing(db, 'questions', 'group_order', 'INTEGER'); // P2 组内序号
+    await _addColumnIfMissing(db, 'questions', 'occlusion_json', 'TEXT'); // P3 图片遮挡框
+    await _addColumnIfMissing(db, 'question_banks', 'subject', 'TEXT'); // F3b 学科
+    await _addColumnIfMissing(
+        db, 'answer_records', 'hidden', 'INTEGER NOT NULL DEFAULT 0');
+    await _addColumnIfMissing(
+        db, 'answer_records', 'source', "TEXT NOT NULL DEFAULT 'real'");
+    await _addColumnIfMissing(
+        db, 'quiz_sessions', 'source', "TEXT NOT NULL DEFAULT 'real'");
+    // v11 同步列
+    await _addColumnIfMissing(db, 'question_banks', 'uid', 'TEXT');
+    await _addColumnIfMissing(db, 'question_banks', 'updated_at', 'TEXT');
+    await _addColumnIfMissing(db, 'questions', 'uid', 'TEXT');
+    await _addColumnIfMissing(db, 'questions', 'updated_at', 'TEXT');
+    await _addColumnIfMissing(db, 'quiz_sessions', 'uid', 'TEXT');
+    await _addColumnIfMissing(db, 'session_questions', 'question_uid', 'TEXT');
+    await _addColumnIfMissing(db, 'answer_records', 'uid', 'TEXT');
+    await _addColumnIfMissing(db, 'answer_records', 'origin_device', 'TEXT');
+    await _addColumnIfMissing(db, 'error_book', 'uid', 'TEXT');
+  }
+
+  /// 索引收尾（幂等、不依赖版本号）：两套索引 + 两张表的专属索引。
+  /// 必须在建表与补列之后跑（`_createSyncIndexes` 依赖 uid / device_id 列）。
+  Future<void> _ensureIndexes(Database db) async {
+    await _createIndexes(db);
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_session_questions_session '
+        'ON session_questions(session_id)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_follow_up_question '
+        'ON follow_up_messages(question_id)');
+    await _createSyncIndexes(db);
+    // v13 题库分组索引（分组唯一标识 + 按题库反查关联）
+    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_bank_groups_uid '
+        'ON bank_groups(uid)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_bank_group_refs_bank '
+        'ON bank_group_refs(bank_id)');
+  }
+
+  /// 结构缺失时的补齐入口（onUpgrade 与「版本号被重置」的 onCreate 共用）。
+  ///
+  /// 顺序有讲究，且**与 oldVersion 解耦**——原因见 [_ensureSchema]：
+  ///   ① v1→v2 的破坏性重建（仅当 questions 还是 v1 固定列形态；必须在建表之前，
+  ///      否则刚建出来的新表又被 DROP）；
+  ///   ② [_ensureSchema] 幂等建全部表；
+  ///   ③ [_ensureColumns] 幂等补列；
+  ///   ④ v11 的**数据**迁移（uid 回填等）只在 oldVersion<11 时做——给已经迁好的库
+  ///      换 uid 会破坏同步身份；表形态修复 [_ensureV11Tables] 则无条件做（幂等）；
+  ///   ⑤ [_ensureIndexes] 幂等建索引。
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    // ── P1-3 半迁移防护 ──────────────────────────────────────────────
+    // oldVersion 不可信（备份/外部工具/装回旧版都会把它改小），所以先做结构体检：
+    // **结构已完整**才允许直接抬版本号跳过迁移；否则一律往下走正常迁移补齐。
+    // 旧实现只看「questions 表在不在」就整体早退，结果把缺表/缺列的半迁移库
+    // 当成「已是最新」，之后一路 no such table / no such column。
+    if (await _hasCompleteSchema(db)) {
+      await db.execute('PRAGMA user_version = $newVersion');
+      return;
+    }
+
+    // ① v1 → v2：options 从「固定列」改成 JSON 文本列，旧形态必须重建（会丢题，
+    //    所以只在确认还不是 v2 形态时做）。
     if (oldVersion < 2) {
-      // 纵深防御：若库文件已含完整表结构（如外部备份 user_version 被重置为 0），
-      // 不做破坏性重建，直接标记版本号跳过（validateBackupFile 已拒绝此类备份导入）
-      final existing = await db.rawQuery(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name = 'questions'");
-      if (existing.isNotEmpty) {
-        await db.execute('PRAGMA user_version = $newVersion');
-        return;
+      final qCols = await _tableColumns(db, 'questions');
+      if (qCols.isNotEmpty && !qCols.contains('options')) {
+        await db.execute('DROP TABLE IF EXISTS questions');
+        await db.execute('DROP TABLE IF EXISTS answer_records');
+        await db.execute('DROP TABLE IF EXISTS ai_cache');
       }
-      // 删除旧的 questions 表，重建（options 字段从固定列改为 JSON）
-      await db.execute('DROP TABLE IF EXISTS questions');
-      await db.execute('DROP TABLE IF EXISTS answer_records');
-      await db.execute('DROP TABLE IF EXISTS ai_cache');
-      await db.execute('''
-        CREATE TABLE questions (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          bank_id INTEGER NOT NULL,
-          title TEXT NOT NULL,
-          options TEXT NOT NULL DEFAULT '[]',
-          correct_answer TEXT NOT NULL,
-          analysis TEXT,
-          question_type TEXT DEFAULT 'single_choice',
-          source TEXT,
-          knowledge_point TEXT,
-          created_at TEXT NOT NULL,
-          FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
-        )
-      ''');
-      await db.execute('''
-        CREATE TABLE answer_records (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          question_id INTEGER NOT NULL,
-          session_id INTEGER,
-          user_answer TEXT,
-          is_correct INTEGER NOT NULL,
-          ai_analysis TEXT,
-          answered_at TEXT NOT NULL,
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-      await db.execute('''
-        CREATE TABLE ai_cache (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          question_id INTEGER NOT NULL UNIQUE,
-          analysis TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-      await db
-          .execute('CREATE INDEX idx_questions_bank_id ON questions(bank_id)');
-      await db.execute(
-          'CREATE INDEX idx_answer_records_question_id ON answer_records(question_id)');
-      await db.execute(
-          'CREATE INDEX idx_ai_cache_question_id ON ai_cache(question_id)');
     }
-    if (oldVersion < 3) {
-      await db.execute('''
-        CREATE TABLE error_book (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          question_id INTEGER NOT NULL UNIQUE,
-          added_at TEXT NOT NULL,
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-    }
-    if (oldVersion < 4) {
-      await db.execute('''
-        CREATE TABLE fsrs_cards (
-          question_id INTEGER PRIMARY KEY,
-          stability REAL DEFAULT 0.5,
-          difficulty REAL DEFAULT 5.0,
-          review_count INTEGER DEFAULT 0,
-          last_review_at TEXT,
-          next_review_at TEXT,
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-    }
-    if (oldVersion < 5) {
-      await db.execute('ALTER TABLE questions ADD COLUMN knowledge_point TEXT');
-    }
-    if (oldVersion < 6) {
-      // v1.0.2 对齐里程碑：隐藏今日答题记录（统计查询统一排除 hidden=1）
-      await db.execute(
-          'ALTER TABLE answer_records ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
-    }
-    if (oldVersion < 7) {
-      // v1.0.2 设计审查修复：数据来源标记（模拟数据与真实数据隔离）+ 索引补齐。
-      // 加列前先查列存在性：user_version 被外部重置（如备份文件把版本改回 6）
-      // 时库文件可能已物理含 source 列，直接 ALTER 会报 duplicate column
-      final arCols = (await db.rawQuery('PRAGMA table_info(answer_records)'))
-          .map((r) => r['name'] as String)
-          .toList();
-      final qsCols = (await db.rawQuery('PRAGMA table_info(quiz_sessions)'))
-          .map((r) => r['name'] as String)
-          .toList();
-      if (!arCols.contains('source')) {
-        await db.execute(
-            "ALTER TABLE answer_records ADD COLUMN source TEXT NOT NULL DEFAULT 'real'");
-      }
-      if (!qsCols.contains('source')) {
-        await db.execute(
-            "ALTER TABLE quiz_sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'real'");
-      }
-      await _createIndexes(db);
-    }
-    if (oldVersion < 8) {
-      // v1.0.2 七项改进：断点续刷（会话题目顺序）+ 会话-题库关联表。
-      // IF NOT EXISTS：兼容 user_version 被外部重置但表已物理存在的库
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS session_questions (
-          session_id INTEGER NOT NULL,
-          position INTEGER NOT NULL,
-          question_id INTEGER NOT NULL,
-          PRIMARY KEY (session_id, position),
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS session_banks (
-          session_id INTEGER NOT NULL,
-          bank_id INTEGER NOT NULL,
-          PRIMARY KEY (session_id, bank_id),
-          FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
-        )
-      ''');
-      await db
-          .execute('CREATE INDEX IF NOT EXISTS idx_session_questions_session '
-              'ON session_questions(session_id)');
-    }
-    if (oldVersion < 9) {
-      // v1.0.2 聊天气泡式追问：每道题的追问历史（用户/AI 消息持久化）
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS follow_up_messages (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          question_id INTEGER NOT NULL,
-          role TEXT NOT NULL,
-          content TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_follow_up_question '
-          'ON follow_up_messages(question_id)');
-    }
-    if (oldVersion < 10) {
-      // v1.0.3 手写批注：答题后批注按题持久化（即时批注不落库）
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS question_annotations (
-          question_id INTEGER PRIMARY KEY,
-          data TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-        )
-      ''');
-    }
+
+    // ②③ 幂等建表 + 补列（不依赖版本号）
+    await _ensureSchema(db);
+    await _ensureColumns(db);
+
+    // ④ v11 数据迁移（版本门控）+ v11 表形态修复（幂等）
     if (oldVersion < 11) {
-      // 局域网同步：全局 UID + 设备维度隔离（批注复合主键、错题按题+设备唯一）
-      await _upgradeToV11(db);
+      await _migrateDataToV11(db);
     }
-    if (oldVersion < 12) {
-      // v12 题目配图：图片是题目内容的一部分（文本流 `{{img:N}}` 标位置）
-      await _createQuestionImagesTable(db);
-    }
+    await _ensureV11Tables(db);
+
+    // ⑤ 索引
+    await _ensureIndexes(db);
   }
 
   /// 题目配图表（v12）。图片随题存取、随题级联删除；
@@ -321,10 +1073,11 @@ class DatabaseService {
             'ON question_images(question_id, position)');
   }
 
-  /// v10→v11 迁移：同步实体补 uid，批注改复合主键，错题改 (题,设备) 唯一。
-  /// 既有行的 uid 用 uuid v4 回填；既有批注/错题/作答记录的归属设备记为本机。
-  /// SQLite 不支持改主键/唯一约束，error_book 与 question_annotations 重建表。
-  Future<void> _upgradeToV11(Database db) async {
+  /// v10→v11 的**数据**迁移（只在 oldVersion<11 时跑）：
+  /// 同步实体补 uid（含既有行 uuid v4 回填）、既有批注/错题/作答记录的归属设备
+  /// 记为本机、session_questions.question_uid 按题目关联回填。
+  /// 表形态（复合主键 / 唯一约束）不在这里改，见 [_ensureV11Tables]。
+  Future<void> _migrateDataToV11(Database db) async {
     final deviceId = await DeviceService.instance.deviceId;
     const uuid = Uuid();
 
@@ -376,234 +1129,98 @@ class DatabaseService {
         SELECT q.uid FROM questions q WHERE q.id = session_questions.question_id
       ) WHERE question_uid IS NULL
     ''');
-
-    // 重建 error_book：question_id UNIQUE → (question_id, origin_device) 唯一，
-    // 两端可各有同一题的错题记录，互不覆盖。既有错题归属本机
-    final ebRows =
-        await db.rawQuery('SELECT id, question_id, added_at FROM error_book');
-    await db.execute('DROP TABLE error_book');
-    await db.execute('''
-      CREATE TABLE error_book (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        question_id INTEGER NOT NULL,
-        uid TEXT,
-        origin_device TEXT NOT NULL DEFAULT '',
-        added_at TEXT NOT NULL,
-        UNIQUE (question_id, origin_device),
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-    if (ebRows.isNotEmpty) {
-      final batch = db.batch();
-      for (final r in ebRows) {
-        batch.insert('error_book', {
-          'id': r['id'],
-          'question_id': r['question_id'],
-          'uid': uuid.v4(),
-          'origin_device': deviceId,
-          'added_at': r['added_at'],
-        });
-      }
-      await batch.commit(noResult: true);
-    }
-
-    // 重建 question_annotations：单列主键 → (question_id, device_id) 复合，
-    // 批注按设备隔离。既有批注归属本机。
-    final anRows = await db.rawQuery(
-        'SELECT question_id, data, updated_at FROM question_annotations');
-    await db.execute('DROP TABLE question_annotations');
-    await db.execute('''
-      CREATE TABLE question_annotations (
-        question_id INTEGER NOT NULL,
-        device_id TEXT NOT NULL,
-        data TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (question_id, device_id),
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-    if (anRows.isNotEmpty) {
-      final batch = db.batch();
-      for (final r in anRows) {
-        batch.insert('question_annotations', {
-          'question_id': r['question_id'],
-          'device_id': deviceId,
-          'data': r['data'],
-          'updated_at': r['updated_at'],
-        });
-      }
-      await batch.commit(noResult: true);
-    }
-
-    await _createSyncIndexes(db);
   }
 
+  /// v11 的**表形态**修复（幂等、与版本号无关，内部按列存在性判断）：
+  /// - error_book：`question_id UNIQUE` → `(question_id, origin_device)` 唯一；
+  /// - question_annotations：单列主键 → `(question_id, device_id)` 复合主键。
+  /// SQLite 改不了主键/唯一约束，只能重建；这也是唯一能修「表在但形态不对」的地方
+  /// （ALTER 补不出复合主键），所以它不能只在 oldVersion<11 时跑。
+  ///
+  /// 已经是 v11 形态（含 origin_device / device_id 列）就原样保留：重建会给既有行
+  /// 换新 uid、把归属一律写成本机——重复执行会破坏同步身份、把他端数据误判为本机。
+  Future<void> _ensureV11Tables(Database db) async {
+    final deviceId = await DeviceService.instance.deviceId;
+    const uuid = Uuid();
+
+    // 兜底：万一 error_book 已是 v11 形态却缺 uid 列（半迁移），在这里补上——
+    // [_createSyncIndexes] 会给 error_book.uid 建唯一索引，缺列会直接报错。
+    await _addColumnIfMissing(db, 'error_book', 'uid', 'TEXT');
+    if (!(await _tableColumns(db, 'error_book')).contains('origin_device')) {
+      final ebRows =
+          await db.rawQuery('SELECT id, question_id, added_at FROM error_book');
+      await db.execute('DROP TABLE error_book');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS error_book (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          question_id INTEGER NOT NULL,
+          uid TEXT,
+          origin_device TEXT NOT NULL DEFAULT '',
+          added_at TEXT NOT NULL,
+          UNIQUE (question_id, origin_device),
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        )
+      ''');
+      if (ebRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final r in ebRows) {
+          batch.insert('error_book', {
+            'id': r['id'],
+            'question_id': r['question_id'],
+            'uid': uuid.v4(),
+            'origin_device': deviceId,
+            'added_at': r['added_at'],
+          });
+        }
+        await batch.commit(noResult: true);
+      }
+    }
+
+    if (!(await _tableColumns(db, 'question_annotations'))
+        .contains('device_id')) {
+      final anRows = await db.rawQuery(
+          'SELECT question_id, data, updated_at FROM question_annotations');
+      await db.execute('DROP TABLE question_annotations');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS question_annotations (
+          question_id INTEGER NOT NULL,
+          device_id TEXT NOT NULL,
+          data TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (question_id, device_id),
+          FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+        )
+      ''');
+      if (anRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final r in anRows) {
+          batch.insert('question_annotations', {
+            'question_id': r['question_id'],
+            'device_id': deviceId,
+            'data': r['data'],
+            'updated_at': r['updated_at'],
+          });
+        }
+        await batch.commit(noResult: true);
+      }
+    }
+  }
+
+  /// 建库。注意：sqflite 对 `user_version == 0` **一律回调 onCreate**——库文件
+  /// 已存在、只是版本号被外部工具/备份/回滚重置为 0 的老库也会走到这里
+  /// （见 sqflite_common 的 `oldVersion == 0 → onCreate` 分支）。
+  /// 若按「空库」重建，第一条 CREATE TABLE 就会撞上
+  /// `table question_banks already exists`，整个库再也打不开（P1-3）。
+  /// 因此库里已经有表时改走与 [_onUpgrade] 同一套幂等补齐，而不是重建。
   Future<void> _onCreate(Database db, int version) async {
-    await db.execute('''
-      CREATE TABLE question_banks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        file_source TEXT,
-        question_count INTEGER DEFAULT 0,
-        created_at TEXT NOT NULL,
-        uid TEXT,
-        updated_at TEXT
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE questions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        bank_id INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        options TEXT NOT NULL DEFAULT '[]',
-        correct_answer TEXT NOT NULL,
-        analysis TEXT,
-        question_type TEXT DEFAULT 'single_choice',
-        source TEXT,
-        knowledge_point TEXT,
-        created_at TEXT NOT NULL,
-        uid TEXT,
-        updated_at TEXT,
-        FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
-      )
-    ''');
-
-    await _createQuestionImagesTable(db);
-
-    await db.execute('''
-      CREATE TABLE quiz_sessions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        bank_ids TEXT NOT NULL,
-        mode TEXT NOT NULL,
-        total_questions INTEGER NOT NULL,
-        correct_count INTEGER DEFAULT 0,
-        wrong_count INTEGER DEFAULT 0,
-        start_time TEXT NOT NULL,
-        end_time TEXT,
-        duration_seconds INTEGER DEFAULT 0,
-        source TEXT NOT NULL DEFAULT 'real',
-        uid TEXT
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE answer_records (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        question_id INTEGER NOT NULL,
-        session_id INTEGER,
-        user_answer TEXT,
-        is_correct INTEGER NOT NULL,
-        ai_analysis TEXT,
-        answered_at TEXT NOT NULL,
-        hidden INTEGER NOT NULL DEFAULT 0,
-        source TEXT NOT NULL DEFAULT 'real',
-        uid TEXT,
-        origin_device TEXT,
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE ai_cache (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        question_id INTEGER NOT NULL UNIQUE,
-        analysis TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      )
-    ''');
-
-    // 统一创建索引（幂等，onUpgrade 复用同一份）
-    await _createIndexes(db);
-
-    // 局域网同步（v11）：错题按 (题, 来源设备) 唯一，两端同一题错题共存
-    await db.execute('''
-      CREATE TABLE error_book (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        question_id INTEGER NOT NULL,
-        uid TEXT,
-        origin_device TEXT NOT NULL DEFAULT '',
-        added_at TEXT NOT NULL,
-        UNIQUE (question_id, origin_device),
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE fsrs_cards (
-        question_id INTEGER PRIMARY KEY,
-        stability REAL DEFAULT 0.5,
-        difficulty REAL DEFAULT 5.0,
-        review_count INTEGER DEFAULT 0,
-        last_review_at TEXT,
-        next_review_at TEXT,
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-
-    // v1.0.2 七项改进：断点续刷（会话题目顺序）+ 会话-题库关联表。
-    // v11 同步：question_uid 跨设备关联（断点续刷仍按本地 question_id）
-    await db.execute('''
-      CREATE TABLE session_questions (
-        session_id INTEGER NOT NULL,
-        position INTEGER NOT NULL,
-        question_id INTEGER NOT NULL,
-        question_uid TEXT,
-        PRIMARY KEY (session_id, position),
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE session_banks (
-        session_id INTEGER NOT NULL,
-        bank_id INTEGER NOT NULL,
-        PRIMARY KEY (session_id, bank_id),
-        FOREIGN KEY (bank_id) REFERENCES question_banks(id) ON DELETE CASCADE
-      )
-    ''');
-
-    await db.execute('CREATE INDEX idx_session_questions_session '
-        'ON session_questions(session_id)');
-
-    // v1.0.2 聊天气泡式追问：每道题的追问历史（用户/AI 消息持久化）
-    await db.execute('''
-      CREATE TABLE follow_up_messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        question_id INTEGER NOT NULL,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-    await db.execute('CREATE INDEX idx_follow_up_question '
-        'ON follow_up_messages(question_id)');
-
-    // v1.0.3 手写批注：答题后批注按题持久化（即时批注不落库）。
-    // v11 同步：主键改 (question_id, device_id)，批注按设备隔离互不覆盖；
-    // 刷题页只显示本机批注（AnnotationService 按 device_id 过滤）
-    await db.execute('''
-      CREATE TABLE question_annotations (
-        question_id INTEGER NOT NULL,
-        device_id TEXT NOT NULL,
-        data TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (question_id, device_id),
-        FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-      )
-    ''');
-
-    // 同步索引（uid 唯一 + 批注设备过滤）
-    await _createSyncIndexes(db);
+    if ((await _tableNames(db)).isNotEmpty) {
+      await _onUpgrade(db, 0, version);
+      return;
+    }
+    // 幂等建表 + 两套索引：与 onUpgrade 共用同一份实现（[_ensureSchema] /
+    // [_ensureIndexes]），今后加表只改一处，onCreate 与迁移不会再分叉。
+    await _ensureSchema(db);
+    await _ensureIndexes(db);
   }
 
   // ======================== 局域网同步 DAO（v11） ========================
@@ -654,6 +1271,7 @@ class DatabaseService {
             'name': row['name'],
             'file_source': row['file_source'],
             'question_count': row['question_count'],
+            if (row.containsKey('subject')) 'subject': row['subject'],
             'updated_at': newAt.isEmpty ? null : newAt,
           },
           where: 'id = ?',
@@ -687,6 +1305,12 @@ class DatabaseService {
             'question_type': row['question_type'],
             'source': row['source'],
             'knowledge_point': row['knowledge_point'],
+            if (row.containsKey('chapter')) 'chapter': row['chapter'],
+            if (row.containsKey('material')) 'material': row['material'],
+            if (row.containsKey('group_key')) 'group_key': row['group_key'],
+            if (row.containsKey('group_order')) 'group_order': row['group_order'],
+            if (row.containsKey('occlusion_json'))
+              'occlusion_json': row['occlusion_json'],
             'updated_at': newAt.isEmpty ? null : newAt,
           },
           where: 'id = ?',
@@ -854,10 +1478,35 @@ class DatabaseService {
         whereArgs: [bankId]);
   }
 
+  /// F3b：更新题库学科标签。
+  Future<void> updateBankSubject(int bankId, String? subject) async {
+    final db = await database;
+    await db.update(
+      'question_banks',
+      {'subject': subject, 'updated_at': DateTime.now().toIso8601String()},
+      where: 'id = ?',
+      whereArgs: [bankId],
+    );
+  }
+
   Future<void> deleteBank(int bankId) async {
     final db = await database;
     // v1.0.2 设计审查修复：单条 IN 删除 + 事务，替代逐题循环（N+1 且无事务）
     await db.transaction((txn) async {
+      // 删除题库前先把关联笔记补齐完整原题快照，防止笔记随题库丢失
+      final qIdRows = await txn.query(
+        'questions',
+        columns: ['id'],
+        where: 'bank_id = ?',
+        whereArgs: [bankId],
+      );
+      final qIds = [
+        for (final r in qIdRows)
+          if (r['id'] is int) r['id'] as int,
+      ];
+      if (qIds.isNotEmpty) {
+        await _archiveNoteSnapshotsBeforeDelete(txn, qIds);
+      }
       // 显式清理 answer_records（外键级联兜底）
       await txn.delete('answer_records',
           where: 'question_id IN (SELECT id FROM questions WHERE bank_id = ?)',
@@ -867,8 +1516,129 @@ class DatabaseService {
           where: 'question_id IN (SELECT id FROM questions WHERE bank_id = ?)',
           whereArgs: [bankId]);
       await txn.delete('questions', where: 'bank_id = ?', whereArgs: [bankId]);
+      // v13 分组关联随题库删除（外键级联兜底）
+      await txn
+          .delete('bank_group_refs', where: 'bank_id = ?', whereArgs: [bankId]);
       await txn.delete('question_banks', where: 'id = ?', whereArgs: [bankId]);
     });
+  }
+
+  // ======================== BankGroup CRUD（v13 题库分组）========================
+
+  Future<List<BankGroup>> getAllGroups() async {
+    final db = await database;
+    final maps =
+        await db.query('bank_groups', orderBy: 'sort_order ASC, id ASC');
+    return maps.map((m) => BankGroup.fromMap(m)).toList();
+  }
+
+  Future<int> insertGroup(BankGroup group) async {
+    final db = await database;
+    var order = group.sortOrder;
+    if (order == 0) {
+      // sortOrder 未指定 → 追加到末尾
+      final rows = await db.rawQuery(
+          'SELECT COALESCE(MAX(sort_order), 0) AS m FROM bank_groups');
+      order = ((rows.first['m'] as int?) ?? 0) + 1;
+    }
+    final map = group.copyWith(sortOrder: order).toMap();
+    map['uid'] ??= const Uuid().v4();
+    map['updated_at'] ??= group.createdAt;
+    return await db.insert('bank_groups', map);
+  }
+
+  Future<void> renameGroup(int groupId, String name) async {
+    final db = await database;
+    await db.update(
+        'bank_groups',
+        {
+          'name': name,
+          'updated_at': DateTime.now().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [groupId]);
+  }
+
+  /// 按传入顺序重写 sort_order（1 起）
+  Future<void> reorderGroups(List<int> orderedIds) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (var i = 0; i < orderedIds.length; i++) {
+        await txn.update('bank_groups', {'sort_order': i + 1},
+            where: 'id = ?', whereArgs: [orderedIds[i]]);
+      }
+    });
+  }
+
+  /// 删分组 = 只删标签；组内题库自然回到「未分组」（关联行一并清理）
+  Future<void> deleteGroup(int groupId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('bank_group_refs',
+          where: 'group_id = ?', whereArgs: [groupId]);
+      await txn.delete('bank_groups', where: 'id = ?', whereArgs: [groupId]);
+    });
+  }
+
+  /// 题库 → 分组 id 列表（题库页一次取全量映射）
+  Future<Map<int, List<int>>> getBankGroupMap() async {
+    final db = await database;
+    final rows = await db.query('bank_group_refs',
+        columns: ['bank_id', 'group_id'], orderBy: 'group_id ASC');
+    final map = <int, List<int>>{};
+    for (final r in rows) {
+      (map[r['bank_id'] as int] ??= []).add(r['group_id'] as int);
+    }
+    return map;
+  }
+
+  /// 把若干题库放进指定分组（幂等：已在组内的忽略）
+  Future<void> addBanksToGroup(int groupId, List<int> bankIds) async {
+    if (bankIds.isEmpty) return;
+    final db = await database;
+    final now = DateTime.now().toIso8601String();
+    final batch = db.batch();
+    for (final bankId in bankIds) {
+      batch.insert('bank_group_refs',
+          {'group_id': groupId, 'bank_id': bankId, 'created_at': now},
+          conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// 把题库移出分组（拖到「未分组」或取消勾选时用）
+  Future<void> removeBanksFromGroup(int groupId, List<int> bankIds) async {
+    if (bankIds.isEmpty) return;
+    final db = await database;
+    final placeholders = List.filled(bankIds.length, '?').join(',');
+    await db.delete('bank_group_refs',
+        where: 'group_id = ? AND bank_id IN ($placeholders)',
+        whereArgs: [groupId, ...bankIds]);
+  }
+
+  /// 整体替换某题库的分组归属（编辑分组弹窗保存时用）
+  Future<void> setBankGroups(int bankId, List<int> groupIds) async {
+    final db = await database;
+    final now = DateTime.now().toIso8601String();
+    await db.transaction((txn) async {
+      await txn
+          .delete('bank_group_refs', where: 'bank_id = ?', whereArgs: [bankId]);
+      final batch = txn.batch();
+      for (final gid in groupIds) {
+        batch.insert('bank_group_refs',
+            {'group_id': gid, 'bank_id': bankId, 'created_at': now},
+            conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  /// 某分组下的题库 id 列表
+  Future<List<int>> getBankIdsInGroup(int groupId) async {
+    final db = await database;
+    final rows = await db.query('bank_group_refs',
+        columns: ['bank_id'], where: 'group_id = ?', whereArgs: [groupId]);
+    return rows.map((r) => r['bank_id'] as int).toList();
   }
 
   // ======================== Question CRUD ========================
@@ -909,33 +1679,60 @@ class DatabaseService {
   }
 
   /// 批量装载题目配图（题内按 position 升序），返回 questionId → images
+  ///
+  /// 按 [maxBindingVars] 分块：整库/整错题集上千个 id 塞进一条 `IN (...)`，在
+  /// SQLite < 3.32（Android ≤ 11 出厂版本，绑定变量上限 999）上会抛
+  /// `too many SQL variables`（与 [getFsrsCardsByIds] 同口径）。
+  /// 分块会打乱跨块顺序，因此结果显式按 question_id 升序重建，
+  /// 与原先「单条查询 + ORDER BY question_id, position」的语义保持一致。
   Future<Map<int, List<QuestionImage>>> getImagesForQuestions(
       List<int> questionIds) async {
-    final db = await database;
     if (questionIds.isEmpty) return {};
-    final placeholders = questionIds.map((_) => '?').join(',');
-    final maps = await db.query('question_images',
-        where: 'question_id IN ($placeholders)',
-        whereArgs: questionIds,
-        orderBy: 'question_id, position');
+    final db = await database;
+    // 先去重：同一个 id 落在两个块里会让同一张图被追加两次
+    // （原先单条 IN 天然不会重复）
+    final ids = questionIds.toSet().toList();
+    final collected = <int, List<QuestionImage>>{};
+    for (var i = 0; i < ids.length; i += maxBindingVars) {
+      final chunk = ids.sublist(i, min(i + maxBindingVars, ids.length));
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final maps = await db.query('question_images',
+          where: 'question_id IN ($placeholders)',
+          whereArgs: chunk,
+          orderBy: 'question_id, position');
+      for (final m in maps) {
+        final img = QuestionImage.fromMap(m);
+        collected.putIfAbsent(img.questionId ?? -1, () => []).add(img);
+      }
+    }
     final out = <int, List<QuestionImage>>{};
-    for (final m in maps) {
-      final img = QuestionImage.fromMap(m);
-      out.putIfAbsent(img.questionId ?? -1, () => []).add(img);
+    for (final key in collected.keys.toList()..sort()) {
+      out[key] = collected[key]!;
     }
     return out;
   }
 
-  /// 轻量查询：这些题各自有几张图（列表页「图 N」徽标用，不载 BLOB）
+  /// 轻量查询：这些题各自有几张图（列表页「图 N」徽标用，不载 BLOB）。
+  /// 按 [maxBindingVars] 分块，防止 Android ≤ 11 超过 999 SQL 变量上限崩溃。
   Future<Map<int, int>> getImageCountsByQuestions(List<int> questionIds) async {
     final db = await database;
     if (questionIds.isEmpty) return {};
-    final placeholders = questionIds.map((_) => '?').join(',');
-    final rows = await db.rawQuery(
-        'SELECT question_id, COUNT(*) AS cnt FROM question_images '
-        'WHERE question_id IN ($placeholders) GROUP BY question_id',
-        questionIds);
-    return {for (final r in rows) r['question_id'] as int: r['cnt'] as int};
+    final out = <int, int>{};
+    for (var start = 0; start < questionIds.length; start += maxBindingVars) {
+      final chunk = questionIds.sublist(
+        start,
+        min(start + maxBindingVars, questionIds.length),
+      );
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final rows = await db.rawQuery(
+          'SELECT question_id, COUNT(*) AS cnt FROM question_images '
+          'WHERE question_id IN ($placeholders) GROUP BY question_id',
+          chunk);
+      for (final r in rows) {
+        out[r['question_id'] as int] = r['cnt'] as int;
+      }
+    }
+    return out;
   }
 
   /// 整题替换配图（编辑后删图/改槽位）
@@ -961,11 +1758,16 @@ class DatabaseService {
   /// 合并配图（同步用）：本地缺的槽位补插，已有槽位不覆盖
   /// （本地题目文本的占位符与本地槽位对齐，覆盖会错位）。
   /// 幂等：靠 (题, 槽位) 唯一索引 INSERT OR IGNORE
-  Future<void> mergeQuestionImages(
-      int questionId, List<QuestionImage> images) async {
+  ///
+  /// [txn]：调用方已在事务里时必须传入（同步导入是单事务）。传 null 才去取全局
+  /// [database]——事务内改用全局连接，写入会排在**自己所在事务之后**：轻则图落在
+  /// 事务外（异常回滚不彻底），重则自等自死锁。`DatabaseExecutor` 同时覆盖
+  /// `Database` 与 `Transaction`，`batch()` 接口一致。
+  Future<void> mergeQuestionImages(int questionId, List<QuestionImage> images,
+      {DatabaseExecutor? txn}) async {
     if (images.isEmpty) return;
-    final db = await database;
-    final batch = db.batch();
+    final executor = txn ?? await database;
+    final batch = executor.batch();
     for (final img in images) {
       batch.insert(
           'question_images',
@@ -1005,19 +1807,343 @@ class DatabaseService {
     return maps.map((m) => Question.fromMap(m)).toList();
   }
 
-  /// 按题库取题。[limit] 下推 SQL LIMIT（随机抽取时避免全量加载进内存），
-  /// 调用方不再需要二次 shuffle/take
-  Future<List<Question>> getQuestionsByBanks(List<int> bankIds,
-      {bool random = true, int? limit}) async {
+  /// 按「题库原有顺序」取题（v1.30 循序渐进模式用）。
+  ///
+  /// 顺序口径：入库顺序 = `id ASC`（导入时按题目顺序插入，所以题号即原序）。
+  /// [offset]/[limit] 下推 SQL，区间刷题不必把整库读进内存。
+  Future<List<Question>> getQuestionsByBankOrdered(int bankId,
+      {int? offset, int? limit}) async {
     final db = await database;
-    if (bankIds.isEmpty) return <Question>[]; // 防御：空集合不生成 IN () 语法错误
-    final placeholders = bankIds.map((_) => '?').join(',');
     final maps = await db.query('questions',
-        where: 'bank_id IN ($placeholders)',
-        whereArgs: bankIds,
-        orderBy: random ? 'RANDOM()' : null,
+        where: 'bank_id = ?',
+        whereArgs: [bankId],
+        orderBy: 'id ASC',
+        offset: offset,
         limit: limit);
     return maps.map((m) => Question.fromMap(m)).toList();
+  }
+
+  /// 更新单题的图片遮挡框 JSON（P3：在刷题页直接画框/删除框后持久保存）。
+  Future<void> updateQuestionOcclusion(
+      int questionId, String? occlusionJson) async {
+    final db = await database;
+    await db.update(
+      'questions',
+      {
+        'occlusion_json': occlusionJson,
+        'updated_at': DateTime.now().toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [questionId],
+    );
+  }
+
+  /// 获取题库内所有非空章节名（按首次出现顺序）。F5 章节功能。
+  Future<List<String>> getBankChapters(int bankId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      "SELECT DISTINCT chapter FROM questions WHERE bank_id = ? AND chapter IS NOT NULL AND chapter != '' ORDER BY id ASC",
+      [bankId],
+    );
+    return rows.map((r) => r['chapter'] as String).toList();
+  }
+
+  /// 单题在题库内的序号（1 起，按 id ASC 计），用于「上次刷到第几题」
+  Future<int> getQuestionOrdinal(int bankId, int questionId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT COUNT(*) AS cnt FROM questions WHERE bank_id = ? AND id <= ?',
+        [bankId, questionId]);
+    return (rows.first['cnt'] as int?) ?? 0;
+  }
+
+  /// 删除单题：题目 + 配图 + 批注 + 作答记录 + FSRS 卡 + AI 缓存 + 追问 + 错题本行，
+  /// 并把所属题库的题数减一（全在事务内查 bank_id 并按 deletedCount 守卫，防双击重复扣减）。
+  /// 用户保存的本地笔记与完整题目快照予以保留（归档状态），直到用户在笔记中心/抽屉主动删除。
+  Future<void> deleteQuestion(int questionId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('questions',
+          columns: ['bank_id'], where: 'id = ?', whereArgs: [questionId]);
+      final bankId = rows.isEmpty ? null : rows.first['bank_id'] as int?;
+      await _archiveNoteSnapshotsBeforeDelete(txn, [questionId]);
+      for (final table in const [
+        'question_images',
+        'question_annotations',
+        'answer_records',
+        'fsrs_cards',
+        'ai_cache',
+        'follow_up_messages',
+        'error_book',
+        'session_questions',
+      ]) {
+        await txn
+            .delete(table, where: 'question_id = ?', whereArgs: [questionId]);
+      }
+      final deleted = await txn
+          .delete('questions', where: 'id = ?', whereArgs: [questionId]);
+      if (deleted > 0 && bankId != null) {
+        await txn.rawUpdate(
+            'UPDATE question_banks '
+            'SET question_count = MAX(0, question_count - 1), updated_at = ? '
+            'WHERE id = ?',
+            [DateTime.now().toIso8601String(), bankId]);
+      }
+    });
+  }
+
+  /// 重置单题的作答记录与复习卡（编辑对话框「同时重置该题记录」用）。
+  /// 不动 ai_cache（AI 解析是题目内容的一部分，与作答历史无关）。
+  Future<void> resetQuestionRecords(int questionId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (final table in const [
+        'answer_records',
+        'fsrs_cards',
+        'error_book'
+      ]) {
+        await txn
+            .delete(table, where: 'question_id = ?', whereArgs: [questionId]);
+      }
+    });
+  }
+
+  /// 按题库取题。[limit] 下推 SQL LIMIT（随机抽取时避免全量加载进内存），
+  /// 调用方不再需要二次 shuffle/take
+  /// 按题库统计各题型的题目数量（用于发起刷题弹窗的题型多选筛选）。
+  Future<Map<String, int>> getQuestionTypeCountsByBanks(
+      List<int> bankIds) async {
+    if (bankIds.isEmpty) return const {};
+    final db = await database;
+    final counts = <String, int>{};
+    for (var start = 0; start < bankIds.length; start += maxBindingVars) {
+      final chunk = bankIds.sublist(
+        start,
+        min(start + maxBindingVars, bankIds.length),
+      );
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final rows = await db.rawQuery('''
+        SELECT question_type, COUNT(*) AS cnt
+        FROM questions
+        WHERE bank_id IN ($placeholders)
+        GROUP BY question_type
+      ''', chunk);
+      for (final r in rows) {
+        final t = (r['question_type'] as String?) ?? 'single_choice';
+        final c = (r['cnt'] as int?) ?? 0;
+        if (c > 0) counts[t] = (counts[t] ?? 0) + c;
+      }
+    }
+    return counts;
+  }
+
+  Future<List<Question>> getQuestionsByBanks(
+    List<int> bankIds, {
+    bool random = true,
+    int? limit,
+    Set<String>? questionTypes,
+  }) async {
+    final db = await database;
+    if (bankIds.isEmpty) return <Question>[]; // 防御：空集合不生成 IN () 语法错误
+    if (limit != null && limit <= 0) return <Question>[];
+    final typesList = (questionTypes != null && questionTypes.isNotEmpty)
+        ? questionTypes.toList()
+        : null;
+    final typeSql = typesList == null
+        ? ''
+        : ' AND question_type IN (${List.filled(typesList.length, '?').join(',')})';
+    if (!random) {
+      // 严格按传入题库顺序 + 各题库导入原序（id ASC）逐库取题，不受绑定变量上限影响。
+      final out = <Question>[];
+      for (final bankId in bankIds) {
+        final remaining = limit == null ? null : (limit - out.length);
+        if (remaining != null && remaining <= 0) break;
+        final maps = await db.query(
+          'questions',
+          where: 'bank_id = ?$typeSql',
+          whereArgs: [bankId, if (typesList != null) ...typesList],
+          orderBy: 'id ASC',
+          limit: remaining,
+        );
+        out.addAll(maps.map((m) => Question.fromMap(m)));
+      }
+      return out;
+    }
+    final typeArgsCount = typesList?.length ?? 0;
+    final chunkBudget = max(1, maxBindingVars - typeArgsCount);
+    if (bankIds.length <= chunkBudget) {
+      final placeholders = List.filled(bankIds.length, '?').join(',');
+      final maps = await db.query('questions',
+          where: 'bank_id IN ($placeholders)$typeSql',
+          whereArgs: [...bankIds, if (typesList != null) ...typesList],
+          orderBy: 'RANDOM()',
+          limit: limit);
+      return maps.map((m) => Question.fromMap(m)).toList();
+    }
+    final all = <Question>[];
+    for (var start = 0; start < bankIds.length; start += chunkBudget) {
+      final chunk = bankIds.sublist(
+        start,
+        min(start + chunkBudget, bankIds.length),
+      );
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final maps = await db.query('questions',
+          where: 'bank_id IN ($placeholders)$typeSql',
+          whereArgs: [...chunk, if (typesList != null) ...typesList]);
+      all.addAll(maps.map((m) => Question.fromMap(m)));
+    }
+    all.shuffle();
+    if (limit != null && all.length > limit) {
+      return all.sublist(0, limit);
+    }
+    return all;
+  }
+
+  /// 智能排序出题：按 4 档优先级（FSRS 已到期 > 薄弱/错题 > 未做新题 > 已掌握熟题）排布，
+  /// 同档内结合紧急度与轻量随机扰动，避免每次机械重复。
+  Future<List<Question>> getQuestionsByBanksSmart(
+    List<int> bankIds, {
+    int? limit,
+    DateTime? now,
+    Set<String>? questionTypes,
+  }) async {
+    final db = await database;
+    if (bankIds.isEmpty) return <Question>[];
+    if (limit != null && limit <= 0) return <Question>[];
+    final typesList = (questionTypes != null && questionTypes.isNotEmpty)
+        ? questionTypes.toList()
+        : null;
+    final typeSql = typesList == null
+        ? ''
+        : ' AND q.question_type IN (${List.filled(typesList.length, '?').join(',')})';
+    final chunkBudget = max(1, maxBindingVars - (typesList?.length ?? 0));
+
+    final rows = <Map<String, dynamic>>[];
+    for (var start = 0; start < bankIds.length; start += chunkBudget) {
+      final chunk = bankIds.sublist(
+        start,
+        min(start + chunkBudget, bankIds.length),
+      );
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final chunkRows = await db.rawQuery('''
+        SELECT q.*,
+               fc.next_review_at,
+               COALESCE(s.total, 0) AS answered_count,
+               COALESCE(s.correct, 0) AS correct_count,
+               COALESCE(s.total, 0) - COALESCE(s.correct, 0) AS wrong_count,
+               s.last_answered_at,
+               (
+                 SELECT ar2.is_correct
+                 FROM answer_records ar2
+                 WHERE ar2.question_id = q.id
+                   AND ar2.hidden = 0
+                   AND ar2.source IN ${DatabaseService.sourceFilter}
+                 ORDER BY ar2.answered_at DESC, ar2.id DESC
+                 LIMIT 1
+               ) AS latest_is_correct
+        FROM questions q
+        LEFT JOIN fsrs_cards fc ON fc.question_id = q.id
+        LEFT JOIN (
+          SELECT question_id,
+                 COUNT(*) AS total,
+                 SUM(CASE WHEN is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+                 MAX(answered_at) AS last_answered_at
+          FROM answer_records
+          WHERE hidden = 0 AND source IN ${DatabaseService.sourceFilter}
+          GROUP BY question_id
+        ) s ON s.question_id = q.id
+        WHERE q.bank_id IN ($placeholders)$typeSql
+      ''', [...chunk, if (typesList != null) ...typesList]);
+      rows.addAll(chunkRows);
+    }
+
+    if (rows.isEmpty) return <Question>[];
+
+    final refNow = now ?? DateTime.now();
+    final todayEnd = DateTime(refNow.year, refNow.month, refNow.day, 23, 59, 59, 999);
+    final rng = Random();
+
+    final scored = rows.map((m) {
+      final nextReviewRaw = m['next_review_at'] as String?;
+      final nextReviewAt =
+          nextReviewRaw != null ? DateTime.tryParse(nextReviewRaw) : null;
+      final answered = (m['answered_count'] as int?) ?? 0;
+      final correct = (m['correct_count'] as int?) ?? 0;
+      final wrong = (m['wrong_count'] as int?) ?? 0;
+      final latestCorrect = m['latest_is_correct'] as int?;
+      final lastAnsweredRaw = m['last_answered_at'] as String?;
+      final lastAnsweredAt =
+          lastAnsweredRaw != null ? DateTime.tryParse(lastAnsweredRaw) : null;
+      final acc = answered > 0 ? correct / answered : 0.0;
+
+      final isDue = nextReviewAt != null && !nextReviewAt.isAfter(todayEnd);
+      final isWeak = wrong > 0 && (latestCorrect == 0 || acc < 0.6);
+
+      final int tier;
+      final double subScore;
+      final jitter = rng.nextDouble();
+
+      if (isDue) {
+        // 第 0 档：FSRS 已到期，到期越早越靠前
+        tier = 0;
+        subScore = nextReviewAt.millisecondsSinceEpoch.toDouble() / 86400000.0 +
+            jitter * 0.25;
+      } else if (isWeak) {
+        // 第 1 档：薄弱/刚错题，错得越多、正确率越低越靠前
+        tier = 1;
+        subScore = -(wrong * 10.0) + acc * 5.0 + jitter * 0.5;
+      } else if (answered == 0) {
+        // 第 2 档：未刷过新题，同档随机打散
+        tier = 2;
+        subScore = jitter;
+      } else {
+        // 第 3 档：已掌握/未到期熟题，下次复习越近或最久未做优先
+        tier = 3;
+        final nextEpoch = nextReviewAt?.millisecondsSinceEpoch.toDouble() ??
+            (lastAnsweredAt?.millisecondsSinceEpoch.toDouble() ?? 0.0);
+        subScore = nextEpoch / 86400000.0 + jitter * 0.25;
+      }
+
+      return (
+        question: Question.fromMap(m),
+        tier: tier,
+        subScore: subScore,
+      );
+    }).toList();
+
+    scored.sort((a, b) {
+      final t = a.tier.compareTo(b.tier);
+      if (t != 0) return t;
+      return a.subScore.compareTo(b.subScore);
+    });
+
+    final picked =
+        limit != null && scored.length > limit ? scored.take(limit) : scored;
+    return picked.map((e) => e.question).toList();
+  }
+
+  /// 按题库和 group_key 批量补全复合材料题的同组小题（用于随机抽题后保序成簇）。
+  Future<List<Question>> getQuestionsByGroupKeys(
+      Map<int, Set<String>> groupKeysByBank) async {
+    if (groupKeysByBank.isEmpty) return const [];
+    final db = await database;
+    final out = <Question>[];
+    for (final entry in groupKeysByBank.entries) {
+      final keys = entry.value.where((k) => k.trim().isNotEmpty).toList();
+      if (keys.isEmpty) continue;
+      final limit = max(1, maxBindingVars - 1);
+      for (var i = 0; i < keys.length; i += limit) {
+        final chunk = keys.sublist(i, min(i + limit, keys.length));
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final maps = await db.query(
+          'questions',
+          where: 'bank_id = ? AND group_key IN ($placeholders)',
+          whereArgs: [entry.key, ...chunk],
+        );
+        out.addAll(maps.map((m) => Question.fromMap(m)));
+      }
+    }
+    return out;
   }
 
   Future<int> getQuestionCountByBank(int bankId) async {
@@ -1044,16 +2170,19 @@ class DatabaseService {
   }
 
   /// 删除会话及其作答记录（放弃会话用：练习模式退出/未作答退出）。
-  /// v1.0.2 七项改进：级联清理 session_questions / session_banks
+  /// v1.0.2 七项改进：级联清理 session_questions / session_banks，全在单事务内原子完成。
   Future<void> deleteSessionWithRecords(int sessionId) async {
     final db = await database;
-    await db.delete('answer_records',
-        where: 'session_id = ?', whereArgs: [sessionId]);
-    await db.delete('session_questions',
-        where: 'session_id = ?', whereArgs: [sessionId]);
-    await db.delete('session_banks',
-        where: 'session_id = ?', whereArgs: [sessionId]);
-    await db.delete('quiz_sessions', where: 'id = ?', whereArgs: [sessionId]);
+    await db.transaction((txn) async {
+      await txn.delete('answer_records',
+          where: 'session_id = ?', whereArgs: [sessionId]);
+      await txn.delete('session_questions',
+          where: 'session_id = ?', whereArgs: [sessionId]);
+      await txn.delete('session_banks',
+          where: 'session_id = ?', whereArgs: [sessionId]);
+      await txn
+          .delete('quiz_sessions', where: 'id = ?', whereArgs: [sessionId]);
+    });
   }
 
   // ======================== v1.0.2 七项改进：会话题目/题库关联 ========================
@@ -1081,13 +2210,16 @@ class DatabaseService {
       int sessionId, List<Question> questions) async {
     if (questions.isEmpty) return;
     final db = await database;
-    // 预取 uid 映射，避免逐题查库（uid 由 insertQuestions 生成）
+    // 预取 uid 映射，避免逐题查库（uid 由 insertQuestions 生成）。
+    // 按 [maxBindingVars] 分块：整库/整错题集练习一次传入上千题时，
+    // 一条 `IN (...)` 在旧 SQLite 上会抛 `too many SQL variables`。
     final ids = questions.where((q) => q.id != null).map((q) => q.id!).toList();
     final uidMap = <int, String>{};
-    if (ids.isNotEmpty) {
-      final placeholders = List.filled(ids.length, '?').join(',');
+    for (var i = 0; i < ids.length; i += maxBindingVars) {
+      final chunk = ids.sublist(i, min(i + maxBindingVars, ids.length));
+      final placeholders = List.filled(chunk.length, '?').join(',');
       final rows = await db.rawQuery(
-          'SELECT id, uid FROM questions WHERE id IN ($placeholders)', ids);
+          'SELECT id, uid FROM questions WHERE id IN ($placeholders)', chunk);
       for (final r in rows) {
         final uid = r['uid'];
         if (uid != null) uidMap[r['id'] as int] = uid as String;
@@ -1166,11 +2298,33 @@ class DatabaseService {
     };
   }
 
+  /// 是否是「库已关闭」这类**可预期竞态**异常。
+  ///
+  /// 典型来源：页面在首帧/initState 发起异步查询，而查询返回前库已经被关闭
+  /// （退出应用、重置数据库、备份导入重开、测试 tearDown）。这类异常对 UI
+  /// 只意味着「这次数据拿不到了」，不该当成未捕获错误炸到 zone 上。
+  ///
+  /// 判据直接复用 sqflite 官方实现（同时覆盖 FFI 的
+  /// `This database has already been closed` 与原生 Android 的 `database_closed`）；
+  /// 语法错误 / no such table / 约束冲突等**真正的错误不算**，不能被静默吞掉。
+  static bool isDatabaseClosedError(Object error) =>
+      error is DatabaseException && error.isDatabaseClosedError();
+
   /// 最新一条未完成会话（end_time 为空且会话题目顺序仍在）。
   /// 返回 null 表示无可继续的会话
+  ///
+  /// 库已关闭时也返回 null（qa t9 全量首跑抓到的真竞态）：本查询由页面
+  /// initState/首帧发起，返回前库可能已被关闭——对 UI 而言这只等于
+  /// 「没有可继续的会话」，不该让 SqfliteFfiException 逃到未捕获 zone。
+  /// 两个窗口都堵：查询发出前句柄已关（[Database.isOpen]），以及查询发出后
+  /// 库在返回前被关（捕获 [DatabaseException.isDatabaseClosedError]）。
+  /// 其它异常一律照旧上抛。
   Future<(QuizSession, int)?> getLatestUnfinishedSession() async {
     final db = await database;
-    final maps = await db.rawQuery('''
+    if (!db.isOpen) return null;
+    final List<Map<String, Object?>> maps;
+    try {
+      maps = await db.rawQuery('''
       SELECT s.*,
         COALESCE(SUM(CASE WHEN ar.is_correct = 1 AND ar.hidden = 0 AND ar.source IN ${DatabaseService.sourceFilter}
                           THEN 1 ELSE 0 END), 0) as d_correct,
@@ -1185,6 +2339,10 @@ class DatabaseService {
       ORDER BY s.start_time DESC
       LIMIT 1
     ''');
+    } on DatabaseException catch (e) {
+      if (e.isDatabaseClosedError()) return null;
+      rethrow;
+    }
     if (maps.isEmpty) return null;
     final session = _sessionFromRow(maps.first);
     final answered = session.correctCount + session.wrongCount;
@@ -1198,20 +2356,25 @@ class DatabaseService {
   /// 返回清理的会话数
   Future<int> deleteUnfinishedSessions() async {
     final db = await database;
-    final rows = await db.query('quiz_sessions',
-        columns: ['id'],
-        where:
-            "source IN ${DatabaseService.sourceFilter} AND (end_time IS NULL OR end_time = '')");
-    if (rows.isEmpty) return 0;
-    final ids = rows.map((r) => r['id'] as int).toList();
-    final placeholders = List.filled(ids.length, '?').join(',');
-    await db.delete('session_questions',
-        where: 'session_id IN ($placeholders)', whereArgs: ids);
-    await db.delete('session_banks',
-        where: 'session_id IN ($placeholders)', whereArgs: ids);
-    await db.delete('quiz_sessions',
-        where: 'id IN ($placeholders)', whereArgs: ids);
-    return ids.length;
+    return await db.transaction((txn) async {
+      final rows = await txn.query('quiz_sessions',
+          columns: ['id'],
+          where:
+              "source IN ${DatabaseService.sourceFilter} AND (end_time IS NULL OR end_time = '')");
+      if (rows.isEmpty) return 0;
+      final ids = rows.map((r) => r['id'] as int).toList();
+      for (var start = 0; start < ids.length; start += maxBindingVars) {
+        final chunk = ids.sublist(start, min(start + maxBindingVars, ids.length));
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        await txn.delete('session_questions',
+            where: 'session_id IN ($placeholders)', whereArgs: chunk);
+        await txn.delete('session_banks',
+            where: 'session_id IN ($placeholders)', whereArgs: chunk);
+        await txn.delete('quiz_sessions',
+            where: 'id IN ($placeholders)', whereArgs: chunk);
+      }
+      return ids.length;
+    });
   }
 
   /// 会话关联的题库 id（按 session_banks）
@@ -1410,6 +2573,11 @@ class DatabaseService {
     return maps.first['value'] as String;
   }
 
+  Future<void> deleteSetting(String key) async {
+    final db = await database;
+    await db.delete('settings', where: 'key = ?', whereArgs: [key]);
+  }
+
   // ======================== 统计查询 ========================
 
   /// 累计刷题总时长（秒）。
@@ -1465,24 +2633,34 @@ class DatabaseService {
     ''');
   }
 
-  /// 关闭数据库
+  /// 关闭数据库（若当前无已打开实例则直接返回，不再误开新库或跨 Zone 卡死）
   Future<void> close() async {
-    final db = await database;
-    await db.close();
+    final op = _exclusiveOp;
+    if (op != null) await op.future;
+    _initFuture = null;
+    final db = _database;
     _database = null;
+    if (db != null && db.isOpen) {
+      await db.close();
+    }
   }
 
-  /// 重置数据库（启动恢复页用）：关闭并删除当前库文件（含 wal/shm），
+  /// 重置数据库（启动恢复页用）：关闭并删除当前库文件（含 wal/shm/journal），
   /// 下次访问自动重建空库
   Future<void> resetDatabase() async {
-    final db = await database;
-    await db.close();
-    _database = null;
-    final path = db.path;
-    for (final p in [path, '$path-wal', '$path-shm']) {
-      final f = File(p);
-      if (f.existsSync()) await f.delete();
-    }
+    await _runLifecycleExclusive(() async {
+      _initFuture = null;
+      final db = _database;
+      _database = null;
+      final path = db?.path ?? await _resolveDbPath();
+      if (db != null && db.isOpen) {
+        await db.close();
+      }
+      for (final p in [path, '$path-wal', '$path-shm', '$path-journal']) {
+        final f = File(p);
+        if (f.existsSync()) await f.delete();
+      }
+    });
   }
 
   // ======================== 错题本 ========================
@@ -1545,9 +2723,38 @@ class DatabaseService {
     final rows = await db.rawQuery('''
       SELECT COUNT(*) as cnt FROM fsrs_cards
       WHERE question_id IN (SELECT id FROM questions WHERE bank_id = ?)
-        AND datetime(next_review_at) <= datetime('now', 'localtime')
+        AND date(next_review_at) <= date('now', 'localtime')
     ''', [bankId]);
     return (rows.first['cnt'] as int?) ?? 0;
+  }
+
+  /// 某题库的「知识点目录」：题量、已作答次数、正确次数、今日到期卡数。
+  ///
+  /// 只用于首页工作台的知识点列表，不参与判题/统计口径。`answered` 是作答
+  /// 次数（同一题重做会累加），正确率按次数算；`due` 按题去重。
+  Future<List<Map<String, dynamic>>> getKnowledgePointOverview(int bankId,
+      {int limit = 5}) async {
+    final db = await database;
+    return db.rawQuery('''
+      SELECT COALESCE(NULLIF(TRIM(q.knowledge_point), ''), '未分类') AS name,
+             COUNT(DISTINCT q.id) AS total,
+             COUNT(ar.id) AS answered,
+             SUM(CASE WHEN ar.is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+             COUNT(DISTINCT CASE
+               WHEN fc.next_review_at IS NOT NULL
+                AND date(fc.next_review_at) <= date('now', 'localtime')
+               THEN q.id END) AS due
+      FROM questions q
+      LEFT JOIN answer_records ar
+        ON ar.question_id = q.id
+       AND ar.hidden = 0
+       AND ar.source IN ${DatabaseService.sourceFilter}
+      LEFT JOIN fsrs_cards fc ON fc.question_id = q.id
+      WHERE q.bank_id = ?
+      GROUP BY name
+      ORDER BY total DESC, name ASC
+      LIMIT ?
+    ''', [bankId, limit]);
   }
 
   /// 全部复习卡数
@@ -1562,9 +2769,72 @@ class DatabaseService {
     final db = await database;
     final rows = await db.rawQuery('''
       SELECT COUNT(*) as cnt FROM fsrs_cards
-      WHERE datetime(next_review_at) <= datetime('now', 'localtime')
+      WHERE date(next_review_at) <= date('now', 'localtime')
     ''');
     return (rows.first['cnt'] as int?) ?? 0;
+  }
+
+  /// 查询截至 [asOf]（本地时间，默认此刻）到期的 FSRS 题目摘要，供定时提醒通知使用。
+  ///
+  /// 返回：
+  /// - `total`: 到期总题数
+  /// - `banks`: 按到期数降序排列的 `[{name, count}]`
+  /// - `samples`: 最早到期的 3 道题干预览（已去掉 `{{img:N}}` 占位与换行）
+  Future<Map<String, dynamic>> getDueReminderSummary({DateTime? asOf}) async {
+    final db = await database;
+    final cutoff = (asOf ?? DateTime.now()).toIso8601String();
+    final bankRows = await db.rawQuery('''
+      SELECT COALESCE(NULLIF(TRIM(qb.name), ''), '未命名题库') AS name,
+             COUNT(DISTINCT q.id) AS cnt
+      FROM fsrs_cards fc
+      INNER JOIN questions q ON q.id = fc.question_id
+      LEFT JOIN question_banks qb ON qb.id = q.bank_id
+      WHERE date(fc.next_review_at) <= date(?)
+      GROUP BY q.bank_id, name
+      ORDER BY cnt DESC, name ASC
+    ''', [cutoff]);
+
+    var total = 0;
+    final banks = <Map<String, dynamic>>[];
+    for (final r in bankRows) {
+      final cnt = (r['cnt'] as int?) ?? 0;
+      if (cnt <= 0) continue;
+      total += cnt;
+      banks.add({'name': r['name'] as String, 'count': cnt});
+    }
+
+    if (total == 0) {
+      return {
+        'total': 0,
+        'banks': const <Map<String, dynamic>>[],
+        'samples': const <String>[],
+      };
+    }
+
+    final sampleRows = await db.rawQuery('''
+      SELECT q.title, q.knowledge_point
+      FROM fsrs_cards fc
+      INNER JOIN questions q ON q.id = fc.question_id
+      WHERE date(fc.next_review_at) <= date(?)
+      ORDER BY datetime(fc.next_review_at) ASC, q.id ASC
+      LIMIT 3
+    ''', [cutoff]);
+
+    final samples = <String>[];
+    for (final r in sampleRows) {
+      final raw = ((r['title'] as String?) ?? '')
+          .replaceAll(RegExp(r'\{\{img:\d+\}\}'), '[图]')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (raw.isEmpty) continue;
+      samples.add(raw.length > 22 ? '${raw.substring(0, 22)}…' : raw);
+    }
+
+    return {
+      'total': total,
+      'banks': banks,
+      'samples': samples,
+    };
   }
 
   /// 获取到期的 FSRS 错题（按题库分组）
@@ -1574,7 +2844,7 @@ class DatabaseService {
       SELECT DISTINCT q.* FROM questions q
       WHERE q.id IN (
         SELECT question_id FROM fsrs_cards
-        WHERE datetime(next_review_at) <= datetime('now', 'localtime')
+        WHERE date(next_review_at) <= date('now', 'localtime')
         UNION
         SELECT question_id FROM error_book
       )
@@ -1621,17 +2891,17 @@ class DatabaseService {
         qb.id as bank_id,
         qb.name as bank_name,
         COUNT(DISTINCT CASE
-          WHEN fc.next_review_at IS NOT NULL AND datetime(fc.next_review_at) <= datetime('now', 'localtime')
+          WHEN fc.next_review_at IS NOT NULL AND date(fc.next_review_at) <= date('now', 'localtime')
           THEN q.id END
         ) as due_count,
         COUNT(DISTINCT CASE WHEN eb.question_id IS NOT NULL THEN q.id END) as bookmark_count,
         COUNT(DISTINCT CASE
-          WHEN (fc.next_review_at IS NOT NULL AND datetime(fc.next_review_at) <= datetime('now', 'localtime'))
+          WHEN (fc.next_review_at IS NOT NULL AND date(fc.next_review_at) <= date('now', 'localtime'))
             OR eb.question_id IS NOT NULL
           THEN q.id END
         ) as all_count,
         MIN(CASE
-          WHEN fc.next_review_at IS NOT NULL AND datetime(fc.next_review_at) <= datetime('now', 'localtime')
+          WHEN fc.next_review_at IS NOT NULL AND date(fc.next_review_at) <= date('now', 'localtime')
           THEN fc.next_review_at END
         ) as next_due_at
       FROM question_banks qb
@@ -1654,12 +2924,12 @@ class DatabaseService {
     switch (mode) {
       case 'wrong':
         return "SELECT question_id FROM fsrs_cards "
-            "WHERE datetime(next_review_at) <= datetime('now', 'localtime')";
+            "WHERE date(next_review_at) <= date('now', 'localtime')";
       case 'bookmark':
         return 'SELECT question_id FROM error_book';
       default:
         return "SELECT question_id FROM fsrs_cards "
-            "WHERE datetime(next_review_at) <= datetime('now', 'localtime') "
+            "WHERE date(next_review_at) <= date('now', 'localtime') "
             "UNION SELECT question_id FROM error_book";
     }
   }
@@ -1757,25 +3027,27 @@ class DatabaseService {
 
   // ======================== v1.0.2 对齐里程碑：AI 打标签 ========================
 
-  /// 未打知识标签的错题数（空知识点，不含 AI 失败标记）
-  Future<int> getUntaggedErrorCount() async {
+  /// 未打知识标签的题目数（全库，不限错题；设置页角标与按钮可用性）。
+  ///
+  /// 此前限定 `q.id IN (SELECT question_id FROM error_book)`：模板导入的题、
+  /// 从未做错的题永远不在范围，设置页既数不到也打不到标签。
+  Future<int> getUntaggedQuestionCount() async {
     final db = await database;
     final rows = await db.rawQuery('''
-      SELECT COUNT(DISTINCT q.id) as cnt
+      SELECT COUNT(*) as cnt
       FROM questions q
-      WHERE q.id IN (SELECT question_id FROM error_book)
-        AND (q.knowledge_point IS NULL OR q.knowledge_point = '')
+      WHERE (q.knowledge_point IS NULL OR TRIM(q.knowledge_point) = '')
     ''');
     return (rows.first['cnt'] as int?) ?? 0;
   }
 
-  /// 未打知识标签的错题（limit 批处理上限）
-  Future<List<Question>> getUntaggedErrorQuestions({int limit = 200}) async {
+  /// 未打知识标签的题目（limit 批处理上限；覆盖模板导入等未做错的题）
+  Future<List<Question>> getUntaggedQuestions({int limit = 200}) async {
     final db = await database;
     final rows = await db.rawQuery('''
-      SELECT DISTINCT q.* FROM questions q
-      WHERE q.id IN (SELECT question_id FROM error_book)
-        AND (q.knowledge_point IS NULL OR q.knowledge_point = '')
+      SELECT q.* FROM questions q
+      WHERE (q.knowledge_point IS NULL OR TRIM(q.knowledge_point) = '')
+      ORDER BY q.id
       LIMIT ?
     ''', [limit]);
     return rows.map((m) => Question.fromMap(m)).toList();
@@ -1799,7 +3071,8 @@ class DatabaseService {
   /// 改判一条作答记录（会话统计同步修正；FSRS 卡片按新结果补一次复习）。
   /// v1.0.2 设计审查修复：三条写操作包进事务，中途失败整体回滚，
   /// 不再出现记录已改而会话计数未改的永久失同步
-  Future<void> rejudgeAnswerRecord(int recordId, bool isCorrect) async {
+  Future<void> rejudgeAnswerRecord(int recordId, bool isCorrect,
+      {bool skipFsrs = false}) async {
     final db = await database;
     await db.transaction((txn) async {
       final rows = await txn
@@ -1833,6 +3106,8 @@ class DatabaseService {
         }
       }
 
+      if (skipFsrs) return;
+
       // FSRS：以改判后的结果补记一次（事务内直读直写，保证原子性）
       final questionId = record['question_id'] as int;
       final now = DateTime.now();
@@ -1845,7 +3120,13 @@ class DatabaseService {
             conflictAlgorithm: ConflictAlgorithm.replace);
       } else {
         await txn.insert(
-            'fsrs_cards', FSRSService.initCard(questionId, now).toMap());
+          'fsrs_cards',
+          FSRSService.initCard(
+            questionId,
+            now,
+            rating: isCorrect ? 3 : 1,
+          ).toMap(),
+        );
       }
     });
   }
@@ -1888,8 +3169,7 @@ class DatabaseService {
   Future<List<Map<String, dynamic>>> getDailyStats(int days) async {
     final db = await database;
     final now = DateTime.now();
-    final start = DateTime(now.year, now.month, now.day)
-        .subtract(Duration(days: days - 1));
+    final start = DateTime(now.year, now.month, now.day - (days - 1));
     final rows = await db.rawQuery('''
       SELECT date(answered_at) as day, COUNT(*) as total
       FROM answer_records
@@ -1902,7 +3182,7 @@ class DatabaseService {
     }
     final result = <Map<String, dynamic>>[];
     for (var i = 0; i < days; i++) {
-      final d = start.add(Duration(days: i));
+      final d = DateTime(start.year, start.month, start.day + i);
       final key = _dateKey(d);
       result.add({'date': d, 'total': byDay[key] ?? 0});
     }
@@ -1912,10 +3192,36 @@ class DatabaseService {
   static String _dateKey(DateTime d) =>
       '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
+  /// dailyTotals（key: 'YYYY-MM-DD'）里最早的一天；没有可解析的 key 返回 null。
+  /// 用于给连击回溯定下界（P1-2）。
+  static DateTime? _earliestDay(Map<String, int> dailyTotals) {
+    DateTime? earliest;
+    for (final key in dailyTotals.keys) {
+      final parsed = DateTime.tryParse(key);
+      if (parsed == null) continue;
+      final day = DateTime(parsed.year, parsed.month, parsed.day);
+      if (earliest == null || day.isBefore(earliest)) earliest = day;
+    }
+    return earliest;
+  }
+
+  /// 「连击」回溯的硬上限（天）。与「最早记录日」一起兜住回溯循环：
+  /// 正常情况由数据下界提前终止，这一层只防病态输入（例如假期区间被设成
+  /// 横跨数十年）把主 isolate 拖死（P1-2）。10 年远超任何真实的每日 50 题连击。
+  static const int maxStreakLookbackDays = 3660;
+
   /// 连续打卡天数（纯函数）：从 upTo（默认昨天）往前数，
   /// 每日刷题量 >= threshold 记 1 天；假期日期跳过（不中断也不计入）。
   /// [vacationDays] 精确日期列表；[vacationStart]/[vacationEnd] 区间判断
   /// （v1.0.2 设计审查修复：区间不再逐日展开，长假期也不会生成大列表）
+  ///
+  /// [countTodayIfMet]（P1-1）：true 时**从今天起算**，但今天尚未达标就自动回退
+  /// 到昨天——「今天还没刷」不该把连击直接清零；今天达标则计入当天。
+  /// false（默认）永远从昨天起算，供 reminder_service 等分别取「含今天/不含今天」
+  /// 两个口径。
+  ///
+  /// 回溯有确定下界（P1-2）：不早于 dailyTotals 里最早的一天，且最多回溯
+  /// [maxStreakLookbackDays] 天；假期区间再长也不会让循环无限走下去。
   static int countConsecutiveDays(
     Map<String, int> dailyTotals, {
     required DateTime now,
@@ -1924,6 +3230,7 @@ class DatabaseService {
     DateTime? vacationEnd,
     int threshold = 50,
     DateTime? upTo,
+    bool countTodayIfMet = false,
   }) {
     assert(threshold > 0, 'threshold 必须为正数，否则缺失日期会触发无限循环');
     if (threshold <= 0) return 0;
@@ -1946,19 +3253,40 @@ class DatabaseService {
       return false;
     }
 
-    final end = upTo ??
-        DateTime(now.year, now.month, now.day)
-            .subtract(const Duration(days: 1));
+    final today = DateTime(now.year, now.month, now.day);
+    final DateTime end;
+    if (upTo != null) {
+      end = DateTime(upTo.year, upTo.month, upTo.day);
+    } else if (countTodayIfMet &&
+        (inVacation(today) ||
+            (dailyTotals[_dateKey(today)] ?? 0) >= threshold)) {
+      // 今天已达标（或今天放假：跳过它即可，与从昨天起算等价）→ 含今天
+      end = today;
+    } else {
+      end = DateTime(today.year, today.month, today.day - 1);
+    }
+
+    // 下界 1（数据下界）：比「最早有记录的一天」更早的日子必然不达标，
+    // 本可以靠 break 收尾；但假期跳过会绕过这个 break，所以必须显式设界。
+    // 下界 2（硬上限）：最多考察 [maxStreakLookbackDays] 天（含起点当天），
+    // 防 dailyTotals 本身跨度异常大或日期计算病态。
+    var cursor = end;
+    final earliest = _earliestDay(dailyTotals);
+    var floor =
+        (earliest != null && earliest.isBefore(cursor)) ? earliest : cursor;
+    final hardFloor = DateTime(
+        cursor.year, cursor.month, cursor.day - (maxStreakLookbackDays - 1));
+    if (hardFloor.isAfter(floor)) floor = hardFloor;
+
     var streak = 0;
-    var cursor = DateTime(end.year, end.month, end.day);
-    while (true) {
+    while (!cursor.isBefore(floor)) {
       if (inVacation(cursor)) {
-        cursor = cursor.subtract(const Duration(days: 1));
+        cursor = DateTime(cursor.year, cursor.month, cursor.day - 1);
         continue;
       }
       if ((dailyTotals[_dateKey(cursor)] ?? 0) >= threshold) {
         streak++;
-        cursor = cursor.subtract(const Duration(days: 1));
+        cursor = DateTime(cursor.year, cursor.month, cursor.day - 1);
       } else {
         break;
       }
@@ -1972,8 +3300,7 @@ class DatabaseService {
   Future<List<Map<String, dynamic>>> getDailyAccuracy(int days) async {
     final db = await database;
     final now = DateTime.now();
-    final start = DateTime(now.year, now.month, now.day)
-        .subtract(Duration(days: days - 1));
+    final start = DateTime(now.year, now.month, now.day - (days - 1));
     final rows = await db.rawQuery('''
       SELECT date(answered_at) as day, COUNT(*) as total,
              SUM(CASE WHEN is_correct = 1 THEN 1 ELSE 0 END) as correct
@@ -1986,7 +3313,7 @@ class DatabaseService {
     };
     final result = <Map<String, dynamic>>[];
     for (var i = 0; i < days; i++) {
-      final d = start.add(Duration(days: i));
+      final d = DateTime(start.year, start.month, start.day + i);
       final key = _dateKey(d);
       final r = byDay[key];
       result.add({
@@ -2032,8 +3359,7 @@ class DatabaseService {
     DateTime? start;
     switch (period) {
       case 'week':
-        start = DateTime(now.year, now.month, now.day)
-            .subtract(Duration(days: now.weekday - 1));
+        start = DateTime(now.year, now.month, now.day - (now.weekday - 1));
         break;
       case 'month':
         start = DateTime(now.year, now.month, 1);
@@ -2324,6 +3650,31 @@ class DatabaseService {
     return removedSessions;
   }
 
+  /// 当前 schema 版本（唯一事实来源）。
+  /// `openDatabase(version:)` 与备份校验的版本上界都用它，
+  /// 避免「升了版本但备份闸门忘了改」这类漏改。
+  static const int schemaVersion = 13;
+
+  static const int _maxEncryptedBackupBytes = 256 * 1024 * 1024;
+  static const Set<String> _allowedBackupTables = {
+    'question_banks',
+    'bank_groups',
+    'bank_group_refs',
+    'quiz_sessions',
+    'settings',
+    'questions',
+    'answer_records',
+    'ai_cache',
+    'error_book',
+    'fsrs_cards',
+    'session_questions',
+    'session_banks',
+    'follow_up_messages',
+    'question_annotations',
+    'question_images',
+    'android_metadata',
+  };
+
   /// 校验备份文件：SQLite 魔数 + user_version + 核心表存在性。返回 null 表示合法，否则返回错误信息
   Future<String?> validateBackupFile(String filePath) async {
     final file = File(filePath);
@@ -2344,17 +3695,48 @@ class DatabaseService {
     } finally {
       await raf.close();
     }
-    // 核心表 + user_version 校验：临时打开备份库检查 sqlite_master
+
+    // 核心表 + user_version + 完整性校验：只读打开备份库，不修改或生成侧文件
     Database? tmpDb;
     try {
-      tmpDb = await databaseFactory.openDatabase(filePath);
+      tmpDb = await databaseFactory.openDatabase(
+        filePath,
+        options: OpenDatabaseOptions(readOnly: true),
+      );
+      await tmpDb.execute('PRAGMA trusted_schema = OFF');
+      final checkRows = await tmpDb.rawQuery('PRAGMA quick_check(1)');
+      if (checkRows.isEmpty ||
+          checkRows.first.values.first?.toString().toLowerCase() != 'ok') {
+        return '备份文件已损坏（SQLite 完整性校验未通过）';
+      }
+      final schemaObjects = await tmpDb
+          .rawQuery('SELECT type, name, sql FROM sqlite_master');
+      for (final row in schemaObjects) {
+        final type = (row['type'] as String? ?? '').toLowerCase();
+        final name = row['name'] as String? ?? '';
+        final sql = (row['sql'] as String? ?? '').toUpperCase();
+        if (type == 'trigger' || type == 'view') {
+          return '备份包含不允许的触发器或视图，已拒绝导入';
+        }
+        if (type == 'table') {
+          if (sql.contains('CREATE VIRTUAL TABLE')) {
+            return '备份包含不允许的虚拟表，已拒绝导入';
+          }
+          if (!name.startsWith('sqlite_') &&
+              !_allowedBackupTables.contains(name)) {
+            return '备份包含未知数据表: $name';
+          }
+        }
+      }
       final versionRows = await tmpDb.rawQuery('PRAGMA user_version');
       final version =
           versionRows.isNotEmpty ? versionRows.first.values.first as int : 0;
-      if (version < 1 || version > 12) {
-        // user_version 0/非法：非本 App 生成或版本被外部重置，导入后会触发
-        // onUpgrade(0→8) 破坏性重建清空题目，拒绝导入。
-        // 版本上界随 schema 走：当前 schema v12（题目配图）
+      if (version < 1 || version > schemaVersion) {
+        // user_version 0/非法：本 App 正常写出的库不会停在 0，说明是非本 App 生成
+        // 或被外部工具重置过；来路不明的库不允许盖到用户现有数据上，直接拒绝
+        // （行为不变。注：sqflite 对 user_version == 0 走的是 onCreate →
+        //  [_onCreate] 现在会按幂等补齐处理，不再有「破坏性重建」风险）。
+        // 版本上界随 schema 走：当前 schema v13（题库分组）
         return '文件不是有效的数据库备份（版本信息缺失或非法）';
       }
       final tables = await tmpDb.rawQuery(
@@ -2424,20 +3806,32 @@ class DatabaseService {
   /// 落成临时文件，再走与明文备份相同的替换流程。调用方可以先用
   /// [isEncryptedBackup] 判断是否需要向用户索要口令。
   Future<String?> importBackup(String filePath, {String? password}) async {
+    final fileSize = File(filePath).existsSync() ? File(filePath).lengthSync() : -1;
+    DebugLogService.instance.log('DB', 'importBackup start: file=${DebugLogService.sanitizePath(filePath)} size=$fileSize encrypted=${password != null && password.isNotEmpty}');
     try {
       var effectivePath = filePath;
       File? decryptedTmp;
+      Directory? decryptedTmpDir;
 
       if (await isEncryptedBackup(filePath)) {
         if (password == null || password.isEmpty) {
           return '这是口令加密的备份，请输入导出时设置的备份口令';
         }
+        final encLen = await File(filePath).length();
+        if (encLen > _maxEncryptedBackupBytes) {
+          return '加密备份文件过大（超过 256MB 上限）';
+        }
         final container = await File(filePath).readAsBytes();
-        final plain = BackupCrypto.decrypt(container, password);
+        final plain =
+            await Isolate.run(() => BackupCrypto.decrypt(container, password));
         if (plain == null) {
           return '口令错误，或备份文件已损坏';
         }
-        decryptedTmp = File('$filePath.decrypted');
+        // 明文临时库放系统临时目录，不落在用户选的备份目录（同目录可能是
+        // 网盘/共享文件夹；进程在 finally 前被杀会留下可读的整库明文）。
+        decryptedTmpDir =
+            await Directory.systemTemp.createTemp('maojuan_backup_');
+        decryptedTmp = File('${decryptedTmpDir.path}/backup.db');
         await decryptedTmp.writeAsBytes(plain, flush: true);
         effectivePath = decryptedTmp.path;
       }
@@ -2445,51 +3839,90 @@ class DatabaseService {
       try {
         final err = await validateBackupFile(effectivePath);
         if (err != null) return err;
-        final db = await database;
-        await db.close();
-        _database = null;
-        final target = db.path;
-        // 先复制到临时文件，成功后再替换，避免复制中断产生半写入库
-        final tmpPath = '$target.importing';
-        await File(effectivePath).copy(tmpPath);
-        final tmpErr = await validateBackupFile(tmpPath);
-        if (tmpErr != null) {
+        final swapErr = await _runLifecycleExclusive<String?>(() async {
+          _initFuture = null;
+          final db = _database;
+          _database = null;
+          final target = db?.path ?? await _resolveDbPath();
+          if (db != null && db.isOpen) {
+            await db.close();
+          }
+          // 先复制到临时文件，成功后再替换，避免复制中断产生半写入库
+          final tmpPath = '$target.importing';
+          await File(effectivePath).copy(tmpPath);
+          final tmpErr = await validateBackupFile(tmpPath);
+          if (tmpErr != null) {
+            try {
+              await File(tmpPath).delete();
+            } catch (_) {}
+            return '导入失败：临时文件校验未通过（$tmpErr）';
+          }
+          final backupOld = '$target.pre-import';
+          if (File(target).existsSync()) {
+            try {
+              await File(backupOld).delete();
+            } catch (_) {}
+            await File(target).rename(backupOld);
+          }
           try {
-            await File(tmpPath).delete();
-          } catch (_) {}
-          return '导入失败：临时文件校验未通过（$tmpErr）';
-        }
-        final backupOld = '$target.pre-import';
-        if (File(target).existsSync()) {
+            await File(tmpPath).rename(target);
+          } catch (e) {
+            // 替换失败：还原旧库，数据不丢
+            try {
+              await File(backupOld).rename(target);
+            } catch (_) {}
+            try {
+              await File(tmpPath).delete();
+            } catch (_) {}
+            return '导入失败：替换数据库失败（已还原原库）';
+          }
+          // 清理旧库残留的 wal/shm/journal（防下次打开读取旧事务日志）
+          for (final p in ['$target-wal', '$target-shm', '$target-journal']) {
+            final f = File(p);
+            if (f.existsSync()) {
+              try {
+                await f.delete();
+              } catch (_) {}
+            }
+          }
           try {
             await File(backupOld).delete();
           } catch (_) {}
-          await File(target).rename(backupOld);
-        }
+          return null;
+        });
+        if (swapErr != null) return swapErr;
+        // 同步新库中的 API Key 到 Android 安全存储（有则覆盖，无则清空，
+        // 避免旧 Keystore 残留覆盖刚恢复的备份配置）。
         try {
-          await File(tmpPath).rename(target);
-        } catch (e) {
-          // 替换失败：还原旧库，数据不丢
-          try {
-            await File(backupOld).rename(target);
-          } catch (_) {}
-          try {
-            await File(tmpPath).delete();
-          } catch (_) {}
-          return '导入失败：替换数据库失败（已还原原库）';
-        }
-        // 清理旧库残留的 wal/shm（防下次打开读取旧事务日志）
-        for (final p in ['$target-wal', '$target-shm']) {
-          final f = File(p);
-          if (f.existsSync()) {
-            try {
-              await f.delete();
-            } catch (_) {}
+          final restoredApiKey = KeyCrypto.decrypt(await getSetting('api_key') ?? '');
+          final restoredDsKey = KeyCrypto.decrypt(
+              await getSetting('deepseek_official_key') ?? '');
+          final restoredVisionKey =
+              KeyCrypto.decrypt(await getSetting('vision_api_key') ?? '');
+          final wroteApi = await SecureKeyStorage.writeApiKey(restoredApiKey);
+          final wroteDs =
+              await SecureKeyStorage.writeDeepseekOfficialKey(restoredDsKey);
+          final wroteVision =
+              await SecureKeyStorage.writeVisionApiKey(restoredVisionKey);
+          if (wroteApi) {
+            await deleteSetting('api_key');
           }
-        }
-        try {
-          await File(backupOld).delete();
+          if (wroteDs) {
+            await deleteSetting('deepseek_official_key');
+          }
+          if (wroteVision) {
+            await deleteSetting('vision_api_key');
+          }
         } catch (_) {}
+        try {
+          final ep = await getSetting('api_endpoint');
+          if (ep != null &&
+              ep.trim().isNotEmpty &&
+              !ApiEndpoint.isSafeEndpoint(ep)) {
+            await setSetting('api_endpoint', ApiEndpoint.fallback);
+          }
+        } catch (_) {}
+        DebugLogService.instance.log('DB', 'importBackup success');
         return null;
       } finally {
         // 解密出的明文副本用完即删，不留在磁盘上
@@ -2498,8 +3931,16 @@ class DatabaseService {
             if (decryptedTmp.existsSync()) await decryptedTmp.delete();
           } catch (_) {}
         }
+        if (decryptedTmpDir != null) {
+          try {
+            if (decryptedTmpDir.existsSync()) {
+              await decryptedTmpDir.delete(recursive: true);
+            }
+          } catch (_) {}
+        }
       }
     } catch (e) {
+      DebugLogService.instance.log('DB', 'importBackup failed: $e');
       return '导入失败：${e.toString().split('\n').first}';
     }
   }
@@ -2518,44 +3959,155 @@ class DatabaseService {
     bool includeApiKey = false,
     String? password,
   }) async {
+    DebugLogService.instance.log('DB', 'exportBackup start: includeKey=$includeApiKey encrypted=${password != null && password.isNotEmpty}');
+    Directory? stageDir;
     try {
       if (includeApiKey && (password == null || password.isEmpty)) {
         // 不允许「带 Key 但不加密」——那等于把 Key 明文交出去
         return '导出失败：包含 API Key 时必须设置备份口令';
       }
       final db = await database;
-      // v1.0.2 设计审查修复：WAL 检查点先把未落盘的页写回主文件，
-      // 保证直接 copy 得到的是完整快照（不再是名不副实的一致性快照）
-      await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
-      await File(db.path).copy(destPath);
+      // 始终在私有临时目录里制作并加工快照（去 Key / 注入 Key / 加密），
+      // 明文含 Key 副本绝不直接落到目标目录（网盘/共享目录）。
+      stageDir = await Directory.systemTemp.createTemp('maojuan_export_');
+      final stagedPath = '${stageDir.path}/backup.db';
+      try {
+        await db.execute('VACUUM INTO ${_sqlStringLiteral(stagedPath)}');
+      } catch (_) {
+        DebugLogService.instance.log('DB', 'exportBackup: VACUUM INTO failed, falling back to checkpoint+copy');
+        await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
+        await File(db.path).copy(stagedPath);
+      }
 
-      if (!includeApiKey) {
-        final err = await _stripApiKeyFromBackup(destPath);
+      if (includeApiKey) {
+        final keyErr = await _injectSecureKeysIntoBackup(stagedPath);
+        if (keyErr != null) return keyErr;
+      } else {
+        final err = await _stripApiKeyFromBackup(stagedPath);
         if (err != null) return err;
       }
 
+      final dest = File(destPath);
+      if (await dest.exists()) await dest.delete();
       if (password != null && password.isNotEmpty) {
-        final err = await _encryptBackupFile(destPath, password);
+        final err = await _encryptBackupFile(stagedPath, destPath, password);
         if (err != null) return err;
+      } else {
+        await File(stagedPath).copy(destPath);
       }
+      DebugLogService.instance.log('DB', 'exportBackup success: dest=${DebugLogService.sanitizePath(destPath)}');
       return null;
     } catch (e) {
+      DebugLogService.instance.log('DB', 'exportBackup failed: $e');
       return '导出失败：${e.toString().split('\n').first}';
+    } finally {
+      if (stageDir != null) {
+        try {
+          if (stageDir.existsSync()) await stageDir.delete(recursive: true);
+        } catch (_) {}
+      }
     }
   }
 
-  /// 在备份副本里删除 API Key 行（副本是独立文件，不影响在用数据库）。
+  /// 将安全存储中的 API Key 加密后写入临时备份副本的 settings 表。
+  Future<String?> _injectSecureKeysIntoBackup(String path) async {
+    final secApi = await SecureKeyStorage.readApiKey();
+    final secDs = await SecureKeyStorage.readDeepseekOfficialKey();
+    final secVision = await SecureKeyStorage.readVisionApiKey();
+    if ((secApi == null || secApi.isEmpty) &&
+        (secDs == null || secDs.isEmpty) &&
+        (secVision == null || secVision.isEmpty)) {
+      return null;
+    }
+    Database? copy;
+    try {
+      copy = await databaseFactory.openDatabase(path);
+      await copy.rawQuery('PRAGMA journal_mode = DELETE');
+      if (secApi != null && secApi.isNotEmpty) {
+        await copy.insert(
+          'settings',
+          {'key': 'api_key', 'value': KeyCrypto.encrypt(secApi)},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      if (secDs != null && secDs.isNotEmpty) {
+        await copy.insert(
+          'settings',
+          {'key': 'deepseek_official_key', 'value': KeyCrypto.encrypt(secDs)},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      if (secVision != null && secVision.isNotEmpty) {
+        await copy.insert(
+          'settings',
+          {'key': 'vision_api_key', 'value': KeyCrypto.encrypt(secVision)},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await copy.close();
+      copy = null;
+      for (final sidecar in ['$path-wal', '$path-shm', '$path-journal']) {
+        final f = File(sidecar);
+        if (f.existsSync()) {
+          try {
+            await f.delete();
+          } catch (_) {}
+        }
+      }
+      return null;
+    } catch (e) {
+      try {
+        await copy?.close();
+      } catch (_) {}
+      return '导出失败：写入备份密钥时出错（${e.toString().split('\n').first}）';
+    }
+  }
+
+  /// 把路径编码成 SQL 字符串字面量（单引号加倍）。
+  ///
+  /// `VACUUM INTO` 的目标文件名是 SQL 表达式，不能当普通参数绑定。
+  static String _sqlStringLiteral(String value) =>
+      "'${value.replaceAll("'", "''")}'";
+
+  /// 在备份副本里彻底擦除全部 API Key 行（副本是独立文件，不影响在用数据库）。
+  ///
+  /// 必须启用 `secure_delete = ON` + `journal_mode = DELETE` + `VACUUM`，
+  /// 否则 SQLite 空闲页块（freelist/freeblock）和 `-wal` 侧文件仍会残留
+  /// `v3:...` 静态盐密文，可被离线还原。
   Future<String?> _stripApiKeyFromBackup(String path) async {
     Database? copy;
     try {
-      copy = await openDatabase(path);
-      await copy.delete('settings', where: 'key = ?', whereArgs: ['api_key']);
+      copy = await databaseFactory.openDatabase(path);
+      await copy.rawQuery('PRAGMA journal_mode = DELETE');
+      await copy.rawQuery('PRAGMA secure_delete = ON');
+      await copy.delete(
+        'settings',
+        where: 'key IN (?, ?, ?)',
+        whereArgs: ['api_key', 'deepseek_official_key', 'vision_api_key'],
+      );
+      await copy.execute('VACUUM');
+      await copy.close();
+      copy = null;
+      for (final sidecar in ['$path-wal', '$path-shm', '$path-journal']) {
+        final f = File(sidecar);
+        if (f.existsSync()) {
+          try {
+            await f.delete();
+          } catch (_) {}
+        }
+      }
       return null;
     } catch (e) {
       // 清不掉就当作导出失败：宁可让用户重试，也不能悄悄导出带 Key 的备份
       try {
-        await File(path).delete();
+        await copy?.close();
       } catch (_) {}
+      for (final p in [path, '$path-wal', '$path-shm', '$path-journal']) {
+        try {
+          final f = File(p);
+          if (f.existsSync()) await f.delete();
+        } catch (_) {}
+      }
       return '导出失败：无法从备份中移除 API Key（${e.toString().split('\n').first}）';
     } finally {
       try {
@@ -2564,16 +4116,18 @@ class DatabaseService {
     }
   }
 
-  /// 把已生成的明文备份就地加密为口令保护容器。
-  Future<String?> _encryptBackupFile(String path, String password) async {
+  /// 把临时明文备份加密为口令保护容器并写到目标路径。
+  Future<String?> _encryptBackupFile(
+      String srcPath, String destPath, String password) async {
     try {
-      final plain = await File(path).readAsBytes();
-      final sealed = BackupCrypto.encrypt(plain, password);
-      await File(path).writeAsBytes(sealed, flush: true);
+      final plain = await File(srcPath).readAsBytes();
+      final sealed =
+          await Isolate.run(() => BackupCrypto.encrypt(plain, password));
+      await File(destPath).writeAsBytes(sealed, flush: true);
       return null;
     } catch (e) {
       try {
-        await File(path).delete(); // 加密失败不留半成品
+        await File(destPath).delete(); // 加密失败不留半成品
       } catch (_) {}
       return '导出失败：加密备份时出错（${e.toString().split('\n').first}）';
     }
@@ -2780,5 +4334,120 @@ class DatabaseService {
       ORDER BY $orderBy
     ''', args);
     return rows;
+  }
+
+  /// 查询最近时间窗口（默认 24 小时）内答错过的题目及统计。
+  /// 不受 FSRS 排期影响，用于考前/日内高频错题速刷。
+  Future<List<Map<String, dynamic>>> getRecentWrongQuestionsWithStats({
+    Duration window = const Duration(hours: 24),
+    DateTime? now,
+  }) async {
+    final db = await database;
+    final cutoff = (now ?? DateTime.now()).subtract(window).toIso8601String();
+    final rows = await db.rawQuery('''
+      SELECT q.*,
+             r24.wrong_24h_count,
+             r24.last_wrong_at,
+             COALESCE(s.total, 0) AS answered_count,
+             COALESCE(s.correct, 0) AS correct_count,
+             COALESCE(s.total, 0) - COALESCE(s.correct, 0) AS wrong_count,
+             s.last_answered_at,
+             (
+               SELECT ar2.is_correct
+               FROM answer_records ar2
+               WHERE ar2.question_id = q.id
+                 AND ar2.hidden = 0
+                 AND ar2.source IN ${DatabaseService.sourceFilter}
+               ORDER BY ar2.answered_at DESC, ar2.id DESC
+               LIMIT 1
+             ) AS latest_is_correct
+      FROM questions q
+      INNER JOIN (
+        SELECT question_id,
+               COUNT(*) AS wrong_24h_count,
+               MAX(answered_at) AS last_wrong_at
+        FROM answer_records
+        WHERE hidden = 0
+          AND is_correct = 0
+          AND source IN ${DatabaseService.sourceFilter}
+          AND datetime(answered_at) >= datetime(?)
+        GROUP BY question_id
+      ) r24 ON r24.question_id = q.id
+      LEFT JOIN (
+        SELECT question_id,
+               COUNT(*) AS total,
+               SUM(CASE WHEN is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+               MAX(answered_at) AS last_answered_at
+        FROM answer_records
+        WHERE hidden = 0 AND source IN ${DatabaseService.sourceFilter}
+        GROUP BY question_id
+      ) s ON s.question_id = q.id
+      ORDER BY r24.last_wrong_at DESC, q.id DESC
+    ''', [cutoff]);
+    return rows;
+  }
+
+  /// 批量查询哪些题目在错题本（收藏）中，按 [maxBindingVars] 分块防 SQLite 绑定变量超限。
+  Future<Set<int>> getBookmarkedQuestionIds(List<int> questionIds) async {
+    if (questionIds.isEmpty) return const {};
+    final db = await database;
+    final out = <int>{};
+    for (var i = 0; i < questionIds.length; i += maxBindingVars) {
+      final chunk =
+          questionIds.sublist(i, min(i + maxBindingVars, questionIds.length));
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      final rows = await db.rawQuery(
+        'SELECT DISTINCT question_id FROM error_book WHERE question_id IN ($placeholders)',
+        chunk,
+      );
+      for (final r in rows) {
+        final id = r['question_id'] as int?;
+        if (id != null) out.add(id);
+      }
+    }
+    return out;
+  }
+
+  /// 循序渐进全景图：单条 SQL 一次取回某题库所有题目的顺序状态
+  /// （作答次数、正确次数、最近一次对错、收藏状态、FSRS 是否到期、章节、题型），
+  /// 按入库顺序 `q.id ASC` 返回，零 N+1 查询。
+  Future<List<Map<String, dynamic>>> getBankQuestionProgress(int bankId) async {
+    final db = await database;
+    return await db.rawQuery('''
+      SELECT
+        q.id,
+        q.title,
+        q.question_type,
+        q.chapter,
+        q.knowledge_point,
+        COALESCE(s.total, 0) AS answered_count,
+        COALESCE(s.correct, 0) AS correct_count,
+        COALESCE(s.total, 0) - COALESCE(s.correct, 0) AS wrong_count,
+        lr.is_correct AS last_is_correct,
+        CASE WHEN eb.question_id IS NOT NULL THEN 1 ELSE 0 END AS is_bookmarked,
+        CASE
+          WHEN fc.next_review_at IS NOT NULL
+               AND date(fc.next_review_at) <= date('now', 'localtime')
+          THEN 1 ELSE 0
+        END AS is_due
+      FROM questions q
+      LEFT JOIN (
+        SELECT
+          question_id,
+          COUNT(*) AS total,
+          SUM(CASE WHEN is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+          MAX(id) AS last_record_id
+        FROM answer_records
+        WHERE hidden = 0 AND source IN ${DatabaseService.sourceFilter}
+        GROUP BY question_id
+      ) s ON s.question_id = q.id
+      LEFT JOIN answer_records lr ON lr.id = s.last_record_id
+      LEFT JOIN (
+        SELECT DISTINCT question_id FROM error_book
+      ) eb ON eb.question_id = q.id
+      LEFT JOIN fsrs_cards fc ON fc.question_id = q.id
+      WHERE q.bank_id = ?
+      ORDER BY q.id ASC
+    ''', [bankId]);
   }
 }

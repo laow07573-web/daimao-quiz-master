@@ -36,7 +36,13 @@ class ApiEndpoint {
       s = s.substring(0, s.length - 1);
     }
     final uri = Uri.tryParse(s);
-    if (uri == null || uri.host.isEmpty) return Uri.parse(fallback);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        (uri.scheme == 'http' && !_isLoopbackHost(uri.host)) ||
+        _isBlockedMetadataOrLinkLocalHost(uri.host)) {
+      return Uri.parse(fallback);
+    }
 
     final path = uri.path;
     final lower = path.toLowerCase();
@@ -54,24 +60,94 @@ class ApiEndpoint {
     } else {
       newPath = '$path/v1/chat/completions';
     }
-    return uri.replace(path: newPath);
+    return Uri(
+      scheme: uri.scheme,
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      path: newPath,
+    );
   }
 
-  /// 是否以「基址段」结尾（版本号 / openai / compatible-mode 等）
+  static String _normalizeHost(String host) {
+    var h = host.trim().toLowerCase();
+    if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
+      h = h.substring(1, h.length - 1);
+    }
+    final pct = h.indexOf('%');
+    if (pct >= 0) {
+      h = h.substring(0, pct);
+    }
+    return h;
+  }
+
+  static bool _isLoopbackHost(String host) {
+    final h = _normalizeHost(host);
+    if (h == 'localhost' || h == '::1' || h == '0:0:0:0:0:0:0:1') return true;
+    final m = RegExp(r'^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(h);
+    if (m == null) return false;
+    for (var i = 1; i <= 3; i++) {
+      final octet = int.tryParse(m.group(i)!);
+      if (octet == null || octet > 255) return false;
+    }
+    return true;
+  }
+
+  static bool _isBlockedMetadataOrLinkLocalHost(String host) {
+    final h = _normalizeHost(host);
+    if (h == '0.0.0.0' ||
+        h == '::' ||
+        h == 'metadata.google.internal' ||
+        h == 'metadata') {
+      return true;
+    }
+    return h.startsWith('169.254.') || h.startsWith('fe80:');
+  }
+
+  static bool _isSafeUri(Uri uri) {
+    if (uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
+    if (_isBlockedMetadataOrLinkLocalHost(uri.host)) return false;
+    return uri.scheme == 'https' ||
+        (uri.scheme == 'http' && _isLoopbackHost(uri.host));
+  }
+
+  /// 校验用户配置的端点是否安全（允许 HTTPS，仅回环地址允许 HTTP，禁止内网元数据与 userInfo）。
+  static bool isSafeEndpoint(String raw) {
+    var s = raw.trim();
+    if (s.isEmpty) return true;
+    if (!s.contains('://')) s = 'https://$s';
+    final uri = Uri.tryParse(s);
+    return uri != null && _isSafeUri(uri);
+  }
+
+  /// 是否以「基址路径」结尾（版本段 / openai / compatible-mode 等）。
+  ///
+  /// v1.30：路径中间已经带版本段的也算基址——例如千帆 Token Plan 的
+  /// `https://qianfan.baidubce.com/v2/tokenplan/personal`。旧规则只看结尾，
+  /// 会把它拼成 `.../personal/v1/chat/completions`，请求直接 404
+  /// （真机实测：导入第 1 块即报「AI服务返回错误 (404)」）。
   static bool _endsWithBaseSegment(String lowerPath) {
-    if (RegExp(r'/v\d+[a-z]*$').hasMatch(lowerPath)) return true; // /v1 /v2 /v1beta
+    if (RegExp(r'/v\d+[a-z]*(/|$)').hasMatch(lowerPath)) return true;
     return lowerPath.endsWith('/openai') ||
         lowerPath.endsWith('/compatible-mode') ||
         lowerPath.endsWith('/openai-compatible');
   }
 
-  /// 是否需要注入 OpenRouter 归因头（其服务要求/建议带上）
-  static bool isOpenRouter(Uri uri) =>
-      uri.host.toLowerCase().contains('openrouter.ai');
+  static bool _hostMatches(Uri uri, String domain) {
+    final host = uri.host.toLowerCase();
+    return host == domain || host.endsWith('.$domain');
+  }
 
-  /// opencode Zen/Go 网关（要求 x-opencode-session 才能路由与缓存）
+  /// 是否需要注入 OpenRouter 归因头（仅 HTTPS + 精确匹配域名或子域名）
+  static bool isOpenRouter(Uri uri) =>
+      uri.scheme == 'https' && _hostMatches(uri, 'openrouter.ai');
+
+  /// opencode Zen/Go 网关（仅 HTTPS + 精确匹配域名或子域名）
   static bool isOpenCode(Uri uri) =>
-      uri.host.toLowerCase().contains('opencode.ai');
+      uri.scheme == 'https' && _hostMatches(uri, 'opencode.ai');
+
+  /// DeepSeek 官方域名（仅 HTTPS + 精确匹配域名，防向非加密或第三方网关泄露 Key）
+  static bool isDeepSeek(Uri uri) =>
+      uri.scheme == 'https' && _hostMatches(uri, 'deepseek.com');
 
   /// 请求用的 User-Agent。
   ///
@@ -123,8 +199,12 @@ class ApiEndpoint {
   }
 
   /// 余额查询地址：官方 DeepSeek 用专用接口，其余供应商按通用路径尝试
+  ///
+  /// 用 [Uri.replace] 只换 path，保留 scheme/host/**port**/userInfo——
+  /// 旧实现重新 new Uri 丢了端口，自建/局域网网关（如 192.168.1.10:8000）
+  /// 永远查不到余额。
   static Uri balanceUrl(Uri chatUri) =>
-      Uri(scheme: chatUri.scheme, host: chatUri.host, path: '/user/balance');
+      chatUri.replace(path: '/user/balance');
 
   /// 把 HTTP 状态码翻译成用户能看懂的原因
   static String explainStatus(int status, String body) {

@@ -18,6 +18,8 @@ import '../services/sync/sync_engine.dart';
 import '../services/theme_service.dart';
 import '../utils/responsive.dart';
 import '../widgets/kit/mj_kit.dart';
+import '../widgets/kit/mj_logo.dart';
+import '../widgets/kit/telemetry_kit.dart';
 import '../services/sync/sync_code.dart';
 import '../services/sync/sync_pair_payload.dart';
 import '../widgets/sync_qr_view.dart';
@@ -54,7 +56,7 @@ enum SettingsGroup {
   String get subtitle => switch (this) {
         SettingsGroup.all => '全部设置',
         SettingsGroup.ai => 'API Key、模型、回答风格',
-        SettingsGroup.appearance => '三套主题、深色模式',
+        SettingsGroup.appearance => '三套纸品主题、界面风格、深色模式',
         SettingsGroup.sync => '局域网、假期、每日提醒',
         SettingsGroup.advanced => '标签、音效、日志、说明',
       };
@@ -62,10 +64,11 @@ enum SettingsGroup {
   /// 该组包含的 sections 顶层索引（与 build 中 sections 字面量顺序一致）
   List<int> get indices => switch (this) {
         SettingsGroup.all => const [],
-        SettingsGroup.ai => const [0, 1, 2, 3, 4, 5],
-        SettingsGroup.appearance => const [18, 19, 20, 21, 22, 23, 24, 25],
-        SettingsGroup.sync => const [10, 11, 12, 13, 14, 15, 29],
-        SettingsGroup.advanced => const [6, 7, 8, 9, 16, 17, 26, 27, 28],
+        SettingsGroup.ai => const [0, 1, 2, 3, 4, 5, 6, 7],
+        SettingsGroup.appearance =>
+          const [20, 21, 22, 23, 24, 25, 26, 27, 32, 33, 34, 35],
+        SettingsGroup.sync => const [12, 13, 14, 15, 16, 17, 31],
+        SettingsGroup.advanced => const [8, 9, 10, 11, 18, 19, 28, 29, 30],
       };
 }
 
@@ -95,6 +98,131 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
+class _SettingsRail extends StatelessWidget {
+  const _SettingsRail({required this.active, required this.onSelect});
+
+  final SettingsGroup active;
+  final ValueChanged<SettingsGroup> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    const groups = [
+      SettingsGroup.ai,
+      SettingsGroup.appearance,
+      SettingsGroup.sync,
+      SettingsGroup.advanced,
+    ];
+    return SizedBox(
+      width: 240,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'SETTINGS',
+            style: MaoType.microStyle.copyWith(
+              color: ac.textTertiary,
+              letterSpacing: 1.8,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 4),
+          const SizedBox(height: 18),
+          Container(height: 1, color: ac.border),
+          const SizedBox(height: 10),
+          for (var i = 0; i < groups.length; i++)
+            _SettingsRailItem(
+              index: i + 1,
+              group: groups[i],
+              selected: active == groups[i],
+              onTap: () => onSelect(groups[i]),
+            ),
+          const SizedBox(height: 18),
+          const Spacer(),
+          Padding(
+            padding: const EdgeInsets.only(left: 14),
+            child: Text(
+              '修改会保存在本机；跨设备同步在「同步与提醒」。',
+              style: MaoType.microStyle.copyWith(
+                color: ac.textTertiary,
+                height: 1.6,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsRailItem extends StatelessWidget {
+  const _SettingsRailItem({
+    required this.index,
+    required this.group,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final int index;
+  final SettingsGroup group;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(MaoRadius.small),
+          hoverColor: ac.accent.withOpacity(0.05),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: MaoMotion.effective(context, MaoMotion.fast),
+            curve: MaoMotion.standard,
+            padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
+            decoration: BoxDecoration(
+              color: selected ? ac.accentSoft : Colors.transparent,
+              borderRadius: BorderRadius.circular(MaoRadius.small),
+              border: Border(
+                left: BorderSide(
+                  color: selected ? ac.accent : Colors.transparent,
+                  width: 3,
+                ),
+              ),
+            ),
+            child: Row(
+              children: [
+                Text(
+                  index.toString().padLeft(2, '0'),
+                  style: MaoType.microStyle.copyWith(
+                    color: selected ? ac.accent : ac.textTertiary,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    group.label,
+                    style: MaoType.bodyStyle.copyWith(
+                      color: selected ? ac.accent : ac.textSecondary,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                    ),
+                  ),
+                ),
+                if (selected)
+                  Icon(Icons.arrow_forward, size: 14, color: ac.accent),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
   @override
@@ -108,9 +236,21 @@ class _SettingsScreenState extends State<SettingsScreen>
   final _endpointController = TextEditingController();
   final _modelController = TextEditingController();
   final _nicknameController = TextEditingController();
+  final _dsOfficialKeyCtrl = TextEditingController();
+  final _customPromptController = TextEditingController();
+  final _visionEndpointController = TextEditingController();
+  final _visionApiKeyController = TextEditingController();
+  final _visionModelController = TextEditingController();
+  bool _useIndependentVision = false;
+  bool _obscureVisionKey = true;
+  bool _visionTesting = false;
+  bool _visionTestOk = false;
+  String? _visionTestResult;
+  MultimodalGradeTiming _multimodalTiming = MultimodalGradeTiming.instant;
 
   /// 对端识别码输入框（2026-10-08：接入端必须输入识别码才能同步）
   final _peerCodeController = TextEditingController();
+  final _directAddrController = TextEditingController();
 
   /// 临时码倒计时的秒级刷新定时器（仅有效期内运行）
   Timer? _tempCodeTicker;
@@ -233,6 +373,10 @@ class _SettingsScreenState extends State<SettingsScreen>
   AnalysisDetail _detail = AnalysisDetail.brief;
   bool _keywordHighlight = true;
 
+  /// 宽屏设置页的分组导航。进入时取入口分组，切换只改本地筛选，
+  /// 不重新压栈，因此未保存的输入不会丢。
+  late SettingsGroup _group;
+
   /// 从当前端点拉取模型列表（OpenAI 兼容 GET /models）
   Future<void> _loadModels() async {
     if (_modelsLoading) return;
@@ -289,7 +433,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     if (cur.isEmpty || p.endpoint.isEmpty) return false;
     return cur == p.endpoint ||
         cur.startsWith('${p.endpoint}/') ||
-        cur == '$p.endpoint/chat/completions';
+        cur == '${p.endpoint}/chat/completions';
   }
 
   /// 一键应用预设（端点 + 模型），并清空上一次测试结果
@@ -340,6 +484,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       nickname: _nicknameController.text.trim(),
       analysisDetail: _detail,
       keywordHighlight: _keywordHighlight,
+      customAnalysisPrompt: _customPromptController.text.trim(),
     );
     final svc = AIService(temp);
     try {
@@ -360,20 +505,44 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
   }
 
+  /// 纯文本输入不会触发父页 build，`PopScope.canPop` 会一直停在旧值；
+  /// 监听 controller，让「有未保存修改」的拦截随每次输入实时更新。
+  void _onFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
+    _group = widget.group;
     WidgetsBinding.instance.addObserver(this);
     _debugEnabled = DebugLogService.instance.enabled;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final settings = context.read<AppState>().settings;
       _apiKeyController.text = settings.apiKey;
       _endpointController.text = settings.apiEndpoint;
       _modelController.text = settings.model;
       _nicknameController.text = settings.nickname;
+      _dsOfficialKeyCtrl.text = settings.deepseekOfficialKey;
+      _customPromptController.text = settings.customAnalysisPrompt;
+      _visionEndpointController.text = settings.visionApiEndpoint;
+      _visionApiKeyController.text = settings.visionApiKey;
+      _visionModelController.text = settings.visionModel;
+      _apiKeyController.addListener(_onFieldChanged);
+      _endpointController.addListener(_onFieldChanged);
+      _modelController.addListener(_onFieldChanged);
+      _nicknameController.addListener(_onFieldChanged);
+      _dsOfficialKeyCtrl.addListener(_onFieldChanged);
+      _customPromptController.addListener(_onFieldChanged);
+      _visionEndpointController.addListener(_onFieldChanged);
+      _visionApiKeyController.addListener(_onFieldChanged);
+      _visionModelController.addListener(_onFieldChanged);
       setState(() {
         _detail = settings.analysisDetail;
         _keywordHighlight = settings.keywordHighlight;
+        _useIndependentVision = settings.useIndependentVisionModel;
+        _multimodalTiming = settings.multimodalGradeTiming;
       });
       _fetchBalance();
       _loadKeepaliveStatus();
@@ -392,9 +561,77 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Future<void> _loadUntaggedCount() async {
-    final count = await context.read<AppState>().getUntaggedErrorCount();
+    final count = await context.read<AppState>().getUntaggedQuestionCount();
     if (!mounted) return;
     setState(() => _untaggedCount = count);
+  }
+
+  bool _isVisionPresetActive(ApiPreset p) {
+    final cur = _visionEndpointController.text.trim();
+    if (p.isCustom) {
+      return cur.isEmpty ||
+          !kVisionPresets.any((x) => !x.isCustom && x.endpoint == cur);
+    }
+    return cur == p.endpoint &&
+        _visionModelController.text.trim() == p.model;
+  }
+
+  void _applyVisionPreset(ApiPreset p) {
+    setState(() {
+      if (p.isCustom) {
+        _visionEndpointController.clear();
+        _visionModelController.clear();
+      } else {
+        _visionEndpointController.text = p.endpoint;
+        _visionModelController.text = p.model;
+      }
+      _visionTestResult = null;
+    });
+  }
+
+  Future<void> _testVisionConnection() async {
+    final appState = context.read<AppState>();
+    setState(() {
+      _visionTesting = true;
+      _visionTestResult = null;
+    });
+    final temp = appState.settings.copyWith(
+      apiKey: _apiKeyController.text.trim().isEmpty
+          ? appState.settings.apiKey
+          : _apiKeyController.text.trim(),
+      apiEndpoint: _endpointController.text.trim().isEmpty
+          ? appState.settings.apiEndpoint
+          : _endpointController.text.trim(),
+      model: _modelController.text.trim().isEmpty
+          ? appState.settings.model
+          : _modelController.text.trim(),
+      useIndependentVisionModel: _useIndependentVision,
+      visionApiEndpoint: _visionEndpointController.text.trim(),
+      visionApiKey: _visionApiKeyController.text.trim(),
+      visionModel: _visionModelController.text.trim(),
+    );
+    final svc = AIService(temp);
+    try {
+      final (ok, msg) = await svc.testVisionConnection();
+      if (!mounted) return;
+      setState(() {
+        _visionTesting = false;
+        _visionTestOk = ok;
+        _visionTestResult = msg;
+      });
+    } finally {
+      svc.dispose();
+    }
+  }
+
+  /// F6：保存 DeepSeek 官方 Key（立即持久化）
+  void _saveDsOfficialKey(AppState appState, BuildContext ctx) {
+    final key = _dsOfficialKeyCtrl.text.trim();
+    appState.updateSettings(appState.settings.copyWith(deepseekOfficialKey: key));
+    ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
+      content: Text(key.isEmpty ? '已清除官方 Key' : '官方 Key 已保存'),
+      duration: const Duration(seconds: 2),
+    ));
   }
 
   Future<void> _fetchBalance() async {
@@ -414,11 +651,25 @@ class _SettingsScreenState extends State<SettingsScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _apiKeyController.removeListener(_onFieldChanged);
+    _endpointController.removeListener(_onFieldChanged);
+    _modelController.removeListener(_onFieldChanged);
+    _nicknameController.removeListener(_onFieldChanged);
     _apiKeyController.dispose();
     _endpointController.dispose();
     _modelController.dispose();
     _nicknameController.dispose();
+    _dsOfficialKeyCtrl.dispose();
+    _customPromptController.removeListener(_onFieldChanged);
+    _customPromptController.dispose();
+    _visionEndpointController.removeListener(_onFieldChanged);
+    _visionApiKeyController.removeListener(_onFieldChanged);
+    _visionModelController.removeListener(_onFieldChanged);
+    _visionEndpointController.dispose();
+    _visionApiKeyController.dispose();
+    _visionModelController.dispose();
     _peerCodeController.dispose();
+    _directAddrController.dispose();
     _stopTempCodeTicker();
     _endpointFocus.dispose();
     super.dispose();
@@ -427,6 +678,11 @@ class _SettingsScreenState extends State<SettingsScreen>
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final contentLeft =
+        (viewportWidth - MaoWorkbench.maxWidth).clamp(0.0, double.infinity) /
+                2 +
+            MaoWorkbench.gutter;
     // v1.0.2: 未保存修改拦截
     final settings = context.watch<AppState>().settings;
     final dirty = _apiKeyController.text != settings.apiKey ||
@@ -434,7 +690,15 @@ class _SettingsScreenState extends State<SettingsScreen>
         _modelController.text != settings.model ||
         _nicknameController.text != settings.nickname ||
         _detail != settings.analysisDetail ||
-        _keywordHighlight != settings.keywordHighlight;
+        _keywordHighlight != settings.keywordHighlight ||
+        _customPromptController.text.trim() !=
+            settings.customAnalysisPrompt.trim() ||
+        _useIndependentVision != settings.useIndependentVisionModel ||
+        _visionEndpointController.text.trim() !=
+            settings.visionApiEndpoint.trim() ||
+        _visionApiKeyController.text.trim() != settings.visionApiKey.trim() ||
+        _visionModelController.text.trim() != settings.visionModel.trim() ||
+        _multimodalTiming != settings.multimodalGradeTiming;
     return PopScope(
       canPop: !dirty,
       onPopInvokedWithResult: (didPop, _) async {
@@ -464,1117 +728,22 @@ class _SettingsScreenState extends State<SettingsScreen>
       child: Scaffold(
         backgroundColor: ac.background,
         appBar: AppBar(
-          title: Text(widget.group.label),
+          title: const Text('设置'),
+          titleSpacing: contentLeft,
         ),
-        // 平板适配：内容限宽居中（手机无影响）；
-        // v1.0.3 宽屏重设计：宽屏限宽自动提升至 1080 + 分组双列并排
+        // 设置是表单，不是仪表盘：与一级页同一条 1760 网格，
+        // 左侧固定分组导航，右侧内容区两列等宽；手机退回单列。
         body: ResponsivePage(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: Builder(builder: (context) {
-              final allSections = <Widget>[
-                // API 配置卡片
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.api, color: ac.accent, size: 20),
-                          const SizedBox(width: 8),
-                          Text('AI 接口配置',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.h3,
-                                  color: ac.textPrimary)),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '默认使用 DeepSeek API，填写你的 API Key 即可使用。'
-                        '也支持任意 OpenAI 兼容的官方或第三方接口。',
-                        style: TextStyle(
-                            fontSize: MaoType.body, color: ac.textSecondary),
-                      ),
-                      const SizedBox(height: MaoSpace.md),
-
-                      // v1.28 预设供应商：一键填入端点 + 模型
-                      Text('快速选择服务商',
-                          style: TextStyle(
-                              fontSize: MaoType.body,
-                              fontWeight: FontWeight.w500,
-                              color: ac.textPrimary)),
-                      const SizedBox(height: MaoSpace.xs),
-                      Wrap(
-                        spacing: MaoSpace.xs,
-                        runSpacing: MaoSpace.xs,
-                        children: [
-                          for (final p in kApiPresets)
-                            InkWell(
-                              borderRadius:
-                                  BorderRadius.circular(MaoRadius.pill),
-                              onTap: () => _applyPreset(p),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: MaoSpace.sm + 2,
-                                    vertical: MaoSpace.xs - 1),
-                                decoration: BoxDecoration(
-                                  color: _isPresetActive(p)
-                                      ? ac.accentSoft
-                                      : ac.surface,
-                                  borderRadius:
-                                      BorderRadius.circular(MaoRadius.pill),
-                                  border: Border.all(
-                                    color: _isPresetActive(p)
-                                        ? ac.accent
-                                        : ac.border,
-                                    width: _isPresetActive(p) ? 1.4 : 1,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (p.isCustom) ...[
-                                      Icon(Icons.tune,
-                                          size: 13,
-                                          color: _isPresetActive(p)
-                                              ? ac.accent
-                                              : ac.textSecondary),
-                                      const SizedBox(width: 4),
-                                    ],
-                                    Text(p.name,
-                                        style: MaoType.captionStyle.copyWith(
-                                          color: _isPresetActive(p)
-                                              ? ac.accent
-                                              : ac.textSecondary,
-                                          fontWeight: _isPresetActive(p)
-                                              ? FontWeight.w600
-                                              : FontWeight.w400,
-                                        )),
-                                  ],
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: MaoSpace.md),
-
-                      // API Key
-                      Text('API Key',
-                          style: TextStyle(
-                              fontSize: MaoType.body,
-                              fontWeight: FontWeight.w500,
-                              color: ac.textPrimary)),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _apiKeyController,
-                        obscureText: _obscureKey,
-                        decoration: InputDecoration(
-                          hintText: 'sk-xxxxxxxxxxxxxxxxxxxxxxxx',
-                          border: OutlineInputBorder(
-                              borderRadius:
-                                  BorderRadius.circular(MaoRadius.small)),
-                          contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 12),
-                          suffixIcon: IconButton(
-                            icon: Icon(
-                                _obscureKey
-                                    ? Icons.visibility_off
-                                    : Icons.visibility,
-                                size: 20),
-                            onPressed: () =>
-                                setState(() => _obscureKey = !_obscureKey),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-
-                      // 余额展示
-                      if (_balance != null) ...[
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: ac.accentSoft.withOpacity(0.4),
-                            borderRadius:
-                                BorderRadius.circular(MaoRadius.small),
-                          ),
-                          child: Row(
-                            children: [
-                              // v1.0.2 设计审查修复：硬编码色 → 主题语义色
-                              Icon(Icons.account_balance_wallet,
-                                  size: 18,
-                                  color: AppThemeColors.of(context).warning),
-                              const SizedBox(width: 8),
-                              Text('剩余 ¥${_balance!.toStringAsFixed(2)}',
-                                  style: TextStyle(
-                                      fontSize: MaoType.body,
-                                      fontWeight: FontWeight.w600,
-                                      color: ac.accent)),
-                              if (_estimated > 0) ...[
-                                const SizedBox(width: 8),
-                                Text('≈ $_estimated 题',
-                                    style: TextStyle(
-                                        fontSize: MaoType.body,
-                                        color: ac.accent.withOpacity(0.7))),
-                              ],
-                              const Spacer(),
-                              _balanceLoading
-                                  ? const SizedBox(
-                                      width: 16,
-                                      height: 16,
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 2))
-                                  : IconButton(
-                                      icon: const Icon(Icons.refresh, size: 18),
-                                      onPressed: _fetchBalance,
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(),
-                                    ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                      ],
-
-                      // v1.0.2 对齐里程碑：余额不足提示
-                      if (_balance != null && _balance! < 1) ...[
-                        Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: ac.danger.withOpacity(0.1),
-                            borderRadius:
-                                BorderRadius.circular(MaoRadius.small),
-                          ),
-                          child: Row(
-                            children: [
-                              // v1.0.2 设计审查修复：硬编码色 → 主题错误色
-                              Icon(Icons.warning_amber,
-                                  size: 16, color: ac.danger),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text('API 余额不足 ¥1，建议尽快充值以免影响使用',
-                                    style: TextStyle(
-                                        fontSize: MaoType.body,
-                                        color: ac.danger)),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                      ],
-
-                      // API Endpoint
-                      Text('API 地址',
-                          style: TextStyle(
-                              fontSize: MaoType.body,
-                              fontWeight: FontWeight.w500,
-                              color: ac.textPrimary)),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _endpointController,
-                        focusNode: _endpointFocus,
-                        // v1.0.2 UI 审查修复：长 API 地址单行截断，
-                        // 改为最多 2 行换行完整显示
-                        minLines: 1,
-                        maxLines: 2,
-                        keyboardType: TextInputType.url,
-                        decoration: InputDecoration(
-                          hintText: AppSettings.defaultApiEndpoint,
-                          border: OutlineInputBorder(
-                              borderRadius:
-                                  BorderRadius.circular(MaoRadius.small)),
-                          contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 12),
-                        ),
-                        style: const TextStyle(fontSize: MaoType.body),
-                      ),
-                      const SizedBox(height: 14),
-
-                      // v1.28 连接测试：填完 Key/地址后可直接验证是否可用
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: _testing ? null : _testConnection,
-                              icon: _testing
-                                  ? const SizedBox(
-                                      width: 15,
-                                      height: 15,
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 2))
-                                  : const Icon(Icons.bolt_outlined, size: 18),
-                              label: Text(_testing ? '测试中…' : '测试连接'),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (_testResult != null) ...[
-                        const SizedBox(height: MaoSpace.xs),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(MaoSpace.sm),
-                          decoration: BoxDecoration(
-                            color: (_testOk ? ac.success : ac.danger)
-                                .withOpacity(0.10),
-                            borderRadius: MaoRadius.smallBorder,
-                            border: Border.all(
-                                color: (_testOk ? ac.success : ac.danger)
-                                    .withOpacity(0.45)),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(
-                                  _testOk
-                                      ? Icons.check_circle_outline
-                                      : Icons.error_outline,
-                                  size: 17,
-                                  color: _testOk ? ac.success : ac.danger),
-                              const SizedBox(width: MaoSpace.xs),
-                              Expanded(
-                                child: Text(_testResult!,
-                                    style: MaoType.captionStyle.copyWith(
-                                        color: _testOk ? ac.success : ac.danger,
-                                        height: 1.5)),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 14),
-
-                      // Model
-                      Row(
-                        children: [
-                          Text('模型名称',
-                              style: TextStyle(
-                                  fontSize: MaoType.body,
-                                  fontWeight: FontWeight.w500,
-                                  color: ac.textPrimary)),
-                          const Spacer(),
-                          // v1.28：从接口拉取模型列表供选择（第三方网关模型名各异，
-                          // 手填易错；能拉取的供应商直接点选）
-                          TextButton.icon(
-                            onPressed: _modelsLoading ? null : _loadModels,
-                            style: TextButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: MaoSpace.xs, vertical: 2),
-                              minimumSize: Size.zero,
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            icon: _modelsLoading
-                                ? const SizedBox(
-                                    width: 13,
-                                    height: 13,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2))
-                                : const Icon(Icons.list_alt_rounded, size: 15),
-                            label: Text(_modelsLoading ? '拉取中…' : '选择模型',
-                                style: MaoType.captionStyle
-                                    .copyWith(color: ac.accent)),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _modelController,
-                        decoration: InputDecoration(
-                          hintText: AppSettings.defaultModel,
-                          border: OutlineInputBorder(
-                              borderRadius:
-                                  BorderRadius.circular(MaoRadius.small)),
-                          contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 12),
-                        ),
-                      ),
-                      if (_modelsError != null) ...[
-                        const SizedBox(height: MaoSpace.xs),
-                        Text(_modelsError!,
-                            style: MaoType.captionStyle
-                                .copyWith(color: ac.danger)),
-                      ],
-                      if (_modelOptions.isNotEmpty) ...[
-                        const SizedBox(height: MaoSpace.sm),
-                        // 模型选择：点击即填入（超过 12 个时缩略为可横向滚动）
-                        Container(
-                          constraints: const BoxConstraints(maxHeight: 168),
-                          decoration: BoxDecoration(
-                            color: ac.surface,
-                            borderRadius: MaoRadius.smallBorder,
-                            border: Border.all(
-                                color: ac.border, width: MaoShadow.hairline),
-                          ),
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.all(MaoSpace.xs),
-                            child: Wrap(
-                              spacing: MaoSpace.xs,
-                              runSpacing: MaoSpace.xs,
-                              children: [
-                                for (final m in _modelOptions)
-                                  InkWell(
-                                    borderRadius:
-                                        BorderRadius.circular(MaoRadius.pill),
-                                    onTap: () => setState(() {
-                                      _modelController.text = m;
-                                      _testResult = null;
-                                    }),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: MaoSpace.sm,
-                                          vertical: MaoSpace.xxs + 1),
-                                      decoration: BoxDecoration(
-                                        color: _modelController.text.trim() == m
-                                            ? ac.accentSoft
-                                            : ac.surfaceAlt,
-                                        borderRadius: BorderRadius.circular(
-                                            MaoRadius.pill),
-                                        border: Border.all(
-                                          color:
-                                              _modelController.text.trim() == m
-                                                  ? ac.accent
-                                                  : Colors.transparent,
-                                        ),
-                                      ),
-                                      child: Text(m,
-                                          style: MaoType.microStyle.copyWith(
-                                            color:
-                                                _modelController.text.trim() ==
-                                                        m
-                                                    ? ac.accent
-                                                    : ac.textSecondary,
-                                            fontWeight:
-                                                _modelController.text.trim() ==
-                                                        m
-                                                    ? FontWeight.w600
-                                                    : FontWeight.w400,
-                                          )),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 14),
-
-                      // v1.0.2 对齐里程碑：昵称（首页专属问候）
-                      Text('你的昵称',
-                          style: TextStyle(
-                              fontSize: MaoType.body,
-                              fontWeight: FontWeight.w500,
-                              color: ac.textPrimary)),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: _nicknameController,
-                        decoration: InputDecoration(
-                          hintText: '设置后，首页会显示对你的专属问候。',
-                          border: OutlineInputBorder(
-                              borderRadius:
-                                  BorderRadius.circular(MaoRadius.small)),
-                          contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 12),
-                        ),
-                        style: const TextStyle(fontSize: MaoType.body),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // v1.28 AI 回答风格：篇幅档位 + 关键词高亮开关
-                // 「先试一下吧，或者在设置里面加一个切换的开关」
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.auto_awesome, color: ac.accent, size: 20),
-                          const SizedBox(width: 8),
-                          Text('AI 回答风格',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.h3,
-                                  color: ac.textPrimary)),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-
-                      // 篇幅档位（三选一）
-                      Text('回答详细程度',
-                          style: TextStyle(
-                              fontSize: MaoType.body,
-                              fontWeight: FontWeight.w500,
-                              color: ac.textPrimary)),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: AnalysisDetail.values.map((d) {
-                          final active = _detail == d;
-                          return Expanded(
-                            child: Padding(
-                              padding: EdgeInsets.only(
-                                  right:
-                                      d == AnalysisDetail.values.last ? 0 : 8),
-                              child: GestureDetector(
-                                onTap: () => setState(() => _detail = d),
-                                child: AnimatedContainer(
-                                  duration: MaoMotion.fast,
-                                  curve: MaoMotion.standard,
-                                  padding:
-                                      const EdgeInsets.symmetric(vertical: 10),
-                                  decoration: BoxDecoration(
-                                    color: active ? ac.accentSoft : ac.surface,
-                                    borderRadius:
-                                        BorderRadius.circular(MaoRadius.small),
-                                    border: Border.all(
-                                      color: active ? ac.accent : ac.border,
-                                      width: active ? 1.4 : 1,
-                                    ),
-                                  ),
-                                  child: Center(
-                                    child: Text(d.label,
-                                        style: TextStyle(
-                                          fontSize: MaoType.body,
-                                          color: active
-                                              ? ac.accent
-                                              : ac.textSecondary,
-                                          fontWeight: active
-                                              ? FontWeight.w600
-                                              : FontWeight.w400,
-                                        )),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-                        }).toList(),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(_detail.hint,
-                          style: TextStyle(
-                              fontSize: MaoType.caption,
-                              color: ac.textTertiary,
-                              height: 1.4)),
-
-                      const SizedBox(height: 14),
-                      Divider(height: 1, color: ac.border),
-
-                      // 关键词高亮开关
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: _keywordHighlight,
-                        onChanged: (v) => setState(() => _keywordHighlight = v),
-                        title: Text(_keywordHighlight ? '关键词高亮已开启' : '关键词高亮已关闭',
-                            style: TextStyle(
-                                fontSize: MaoType.h3, color: ac.textPrimary)),
-                        subtitle: Text(
-                          '开启后，AI 会用颜色标出决定答案的关键词和易错陷阱，一眼抓重点。',
-                          style: TextStyle(
-                              fontSize: MaoType.caption,
-                              color: ac.textSecondary,
-                              height: 1.4),
-                        ),
-                        secondary: Icon(
-                          _keywordHighlight
-                              ? Icons.format_color_text
-                              : Icons.format_color_reset,
-                          color:
-                              _keywordHighlight ? ac.accent : ac.textTertiary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // 保存按钮
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    onPressed: () async {
-                      final newSettings =
-                          context.read<AppState>().settings.copyWith(
-                                apiKey: _apiKeyController.text.trim(),
-                                apiEndpoint:
-                                    _endpointController.text.trim().isEmpty
-                                        ? AppSettings.defaultApiEndpoint
-                                        : _endpointController.text.trim(),
-                                model: _modelController.text.trim().isEmpty
-                                    ? AppSettings.defaultModel
-                                    : _modelController.text.trim(),
-                                nickname: _nicknameController.text.trim(),
-                                analysisDetail: _detail,
-                                keywordHighlight: _keywordHighlight,
-                              );
-                      // v1.0.2 修复：等待保存完成再提示/返回（此前 fire-and-forget）
-                      // 先同步取 messenger / navigator，避免 await 之后跨异步使用 context
-                      final messenger = ScaffoldMessenger.of(context);
-                      final nav = Navigator.of(context);
-                      await context
-                          .read<AppState>()
-                          .updateSettings(newSettings);
-                      if (!mounted) return;
-                      messenger.showSnackBar(
-                        SnackBar(
-                          content: const Text('设置已保存'),
-                          backgroundColor: ac.accent,
-                        ),
-                      );
-                      nav.pop();
-                    },
-                    child: const Text('保存设置',
-                        style: TextStyle(fontSize: MaoType.h3)),
-                  ),
-                ),
-
-                const SizedBox(height: 24),
-
-                // v1.0.2 对齐里程碑：为剩余题目打标签
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.sell_outlined, color: ac.accent, size: 20),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text('为剩余题目打标签',
-                                style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: MaoType.h3,
-                                    color: ac.textPrimary)),
-                          ),
-                          if (_untaggedCount > 0)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: ac.danger.withOpacity(0.12),
-                                borderRadius:
-                                    BorderRadius.circular(MaoRadius.small),
-                              ),
-                              child: Text('$_untaggedCount 题未打标签',
-                                  style: TextStyle(
-                                      fontSize: MaoType.caption,
-                                      color: ac.danger)),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      // v1.0.2 对齐里程碑：打标签用途说明
-                      Text(
-                        '用于：根据错题分析薄弱知识点、错题本按章节分组。按知识点统计错题分布，优先攻克薄弱类型',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            color: ac.textSecondary,
-                            height: 1.4),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '部分错题未打知识点标签，可去设置页「为剩余题目打标签」补齐后精炼更准。',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            color: ac.textSecondary,
-                            height: 1.4),
-                      ),
-                      const SizedBox(height: 12),
-                      SizedBox(
-                        width: double.infinity,
-                        child: FilledButton.tonalIcon(
-                          icon: const Icon(Icons.auto_awesome, size: 16),
-                          label: Text(_untaggedCount > 0 ? '开始打标签' : '暂无未打标签题目',
-                              style: const TextStyle(fontSize: MaoType.body)),
-                          onPressed: (_untaggedCount > 0 &&
-                                  context
-                                      .read<AppState>()
-                                      .settings
-                                      .isConfigured)
-                              ? () => _startTagging()
-                              : null,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // 音效开关
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.music_note, color: ac.accent, size: 20),
-                          const SizedBox(width: 8),
-                          Text('音效',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.h3,
-                                  color: ac.textPrimary)),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text('答对/答错时播放提示音',
-                          style: TextStyle(
-                              fontSize: MaoType.body, color: ac.textSecondary)),
-                      const SizedBox(height: 8),
-                      Consumer<AppState>(
-                        builder: (context, appState, _) => Column(
-                          children: [
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                  appState.settings.soundEnabled
-                                      ? '音效已开启'
-                                      : '音效已关闭',
-                                  style: TextStyle(
-                                      fontSize: MaoType.body,
-                                      color: ac.textPrimary)),
-                              value: appState.settings.soundEnabled,
-                              onChanged: (v) {
-                                appState.updateSettings(appState.settings
-                                    .copyWith(soundEnabled: v));
-                              },
-                            ),
-                            // 老吴模式（2026-10-09 用户需求）：开启后点首页/我的页的
-                            // Logo 不再弹语录，改放一段音频
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                  appState.settings.laoWuMode
-                                      ? '老吴模式已开启'
-                                      : '老吴模式已关闭',
-                                  style: TextStyle(
-                                      fontSize: MaoType.body,
-                                      color: ac.textPrimary)),
-                              subtitle: Text('开启后点猫卷 Logo 不弹语录、改放一段音频',
-                                  style: TextStyle(
-                                      fontSize: MaoType.caption,
-                                      color: ac.textSecondary)),
-                              value: appState.settings.laoWuMode,
-                              onChanged: (v) {
-                                appState.updateSettings(
-                                    appState.settings.copyWith(laoWuMode: v));
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // 局域网同步（v11：纯本地、无云端，同一局域网设备间同步）
-                Consumer2<AppState, SyncEngine>(
-                  builder: (context, appState, sync, _) {
-                    final syncSettings = appState.settings;
-                    final displayName = syncSettings.deviceName.isEmpty
-                        ? DeviceService.instance.defaultDeviceName
-                        : syncSettings.deviceName;
-                    // 临时码倒计时需要秒级刷新：在帧末安排启停，避免 build 期副作用
-                    WidgetsBinding.instance.addPostFrameCallback(
-                        (_) => _syncTempCodeTicker(sync.tempCodeAlive));
-                    return Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: ac.surfaceAlt,
-                        borderRadius: BorderRadius.circular(MaoRadius.control),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(Icons.sync, color: ac.accent, size: 20),
-                              const SizedBox(width: 8),
-                              Text('局域网同步',
-                                  style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: MaoType.h3,
-                                      color: ac.textPrimary)),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '同一局域网内的设备自动发现并同步题库、刷题记录、错题与批注，'
-                            '纯本地传输、无云端。批注按设备各自保留，刷题页只显示本机批注。'
-                            '若发现不了设备：确认双方接同一 Wi-Fi、对端应用在前台，'
-                            'Windows 首次运行需在防火墙弹窗中允许本应用联网。',
-                            style: TextStyle(
-                                fontSize: MaoType.body,
-                                color: ac.textSecondary,
-                                height: 1.4),
-                          ),
-                          const SizedBox(height: 8),
-                          SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(
-                                syncSettings.autoSync ? '自动同步已开启' : '自动同步已关闭',
-                                style: TextStyle(
-                                    fontSize: MaoType.body,
-                                    color: ac.textPrimary)),
-                            subtitle: Text(
-                                '开启后接入同一局域网自动发现并同步；'
-                                '关闭时设备仍可互相发现，用「立即同步」手动触发',
-                                style: TextStyle(
-                                    fontSize: MaoType.caption,
-                                    color: ac.textSecondary)),
-                            value: syncSettings.autoSync,
-                            onChanged: _syncChanging ? null : _changeAutoSync,
-                          ),
-                          if (_syncChanging) const Text('正在应用同步设置…'),
-                          if (_syncError != null)
-                            Text(_syncError!,
-                                style: TextStyle(color: ac.danger)),
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                            leading: const Icon(Icons.devices_other, size: 20),
-                            title: Text('设备名：$displayName',
-                                style: const TextStyle(fontSize: MaoType.body)),
-                            trailing: const Icon(Icons.edit, size: 18),
-                            onTap: () => _editDeviceName(displayName),
-                          ),
-                          const Divider(height: 24),
-                          // ── 识别码（2026-10-08）──
-                          // 用户要求：识别码分两种——6 位数字用于临时分享；
-                          // 长字符串由设备码派生，可复制/生成二维码，另一台设备
-                          // 扫码或输入后才能与本机同步。避免同步到不想同步的设备。
-                          Text('识别码',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.body,
-                                  color: ac.textPrimary)),
-                          const SizedBox(height: 4),
-                          Text(
-                            '同步前双方要核对识别码：没有识别码的设备连不上本机，'
-                            '本机也不会把数据推给它。识别码只在局域网内校验，'
-                            '传输仍是明文，它用来防误连、不是加密。',
-                            style: TextStyle(
-                                fontSize: MaoType.caption,
-                                color: ac.textSecondary,
-                                height: 1.4),
-                          ),
-                          const SizedBox(height: 8),
-                          // 设备码（长期）
-                          Row(
-                            children: [
-                              Expanded(
-                                child: SelectableText(
-                                  sync.deviceCode.isEmpty
-                                      ? '正在生成…'
-                                      : SyncCode.formatDeviceCode(
-                                          sync.deviceCode),
-                                  style: TextStyle(
-                                      fontSize: MaoType.body,
-                                      fontWeight: FontWeight.w600,
-                                      letterSpacing: 1.2,
-                                      color: ac.textPrimary),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: '复制本机识别码',
-                                icon: const Icon(Icons.copy, size: 18),
-                                onPressed: sync.deviceCode.isEmpty
-                                    ? null
-                                    : () async {
-                                        await Clipboard.setData(ClipboardData(
-                                            text: sync.deviceCode));
-                                        if (!context.mounted) return;
-                                        ScaffoldMessenger.of(context)
-                                            .showSnackBar(const SnackBar(
-                                                content: Text('本机识别码已复制')));
-                                      },
-                              ),
-                              IconButton(
-                                tooltip: '显示配对二维码',
-                                icon: const Icon(Icons.qr_code_2, size: 20),
-                                onPressed: sync.deviceCode.isEmpty
-                                    ? null
-                                    : () => _showPairQr(sync),
-                              ),
-                            ],
-                          ),
-                          Text('本机识别码（长期有效，交给要同步的设备）',
-                              style: TextStyle(
-                                  fontSize: MaoType.caption,
-                                  color: ac.textSecondary)),
-                          const SizedBox(height: 8),
-                          // 临时码（6 位 / 10 分钟）
-                          if (sync.tempCodeAlive)
-                            Row(
-                              children: [
-                                Text(
-                                  sync.tempCode,
-                                  style: TextStyle(
-                                      fontSize: 22,
-                                      fontWeight: FontWeight.bold,
-                                      letterSpacing: 4,
-                                      color: ac.accent),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    '临时码·${_tempCodeRemaining(sync.tempExpiry)}',
-                                    style: TextStyle(
-                                        fontSize: MaoType.caption,
-                                        color: ac.textSecondary),
-                                  ),
-                                ),
-                                TextButton(
-                                  onPressed: sync.clearTempCode,
-                                  child: const Text('作废'),
-                                ),
-                              ],
-                            )
-                          else
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: TextButton.icon(
-                                onPressed: sync.generateTempCode,
-                                icon: const Icon(Icons.pin, size: 18),
-                                label: const Text('生成 6 位临时码（10 分钟有效）'),
-                              ),
-                            ),
-                          // 对端码输入
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _peerCodeController,
-                                  decoration: InputDecoration(
-                                    isDense: true,
-                                    labelText: '对端识别码',
-                                    hintText: '粘贴长码或输入 6 位临时码',
-                                    helperText: sync.paired
-                                        ? '已配对：${sync.peerCode.length > 8 ? '${sync.peerCode.substring(0, 8)}…' : sync.peerCode}'
-                                        : '未配对，不会自动同步',
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              IconButton.filledTonal(
-                                tooltip: '扫码配对',
-                                icon:
-                                    const Icon(Icons.qr_code_scanner, size: 20),
-                                onPressed: () => _scanToPair(sync),
-                              ),
-                              const SizedBox(width: 4),
-                              FilledButton(
-                                onPressed: () {
-                                  sync.applyPeerCode(_peerCodeController.text);
-                                  _peerCodeController.clear();
-                                },
-                                child: const Text('配对'),
-                              ),
-                              if (sync.paired)
-                                IconButton(
-                                  tooltip: '解除配对',
-                                  icon: const Icon(Icons.link_off, size: 18),
-                                  onPressed: () {
-                                    sync.applyPeerCode('');
-                                    _peerCodeController.clear();
-                                  },
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 4),
-                          // 同步范围：整库 / 仅题库
-                          SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                            title: Text('只同步题库（分享给别人用）',
-                                style: TextStyle(
-                                    fontSize: MaoType.body,
-                                    color: ac.textPrimary)),
-                            subtitle: Text(
-                                '开启后只发题库与题目，不带刷题记录、错题与批注；'
-                                '适合把题库分享给同学',
-                                style: TextStyle(
-                                    fontSize: MaoType.caption,
-                                    color: ac.textSecondary)),
-                            value: sync.banksOnly,
-                            onChanged: sync.applyBanksOnly,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            sync.syncing
-                                ? '同步中...'
-                                : '已发现 ${sync.peers.length} 台设备'
-                                    '${sync.lastSyncAt != null ? ' · 上次同步 ${_fmtTime(sync.lastSyncAt)}' : ''}'
-                                    '${sync.statusMessage.isNotEmpty ? '\n${sync.statusMessage}' : ''}',
-                            style: TextStyle(
-                                fontSize: MaoType.body,
-                                color: ac.textSecondary,
-                                height: 1.5),
-                          ),
-                          const SizedBox(height: 12),
-                          SizedBox(
-                            width: double.infinity,
-                            child: FilledButton.tonalIcon(
-                              icon: sync.syncing
-                                  ? const SizedBox(
-                                      width: 16,
-                                      height: 16,
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 2))
-                                  : const Icon(Icons.sync, size: 16),
-                              label: Text(sync.syncing ? '同步中...' : '立即同步',
-                                  style:
-                                      const TextStyle(fontSize: MaoType.body)),
-                              onPressed: sync.syncing ? null : _syncNow,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-
-                const SizedBox(height: 16),
-
-                // 假期模式（v1.0.2）
-                Consumer<AppState>(
-                  builder: (context, appState, _) {
-                    final now = DateTime.now();
-                    return Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: ac.surfaceAlt,
-                        borderRadius: BorderRadius.circular(MaoRadius.control),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(Icons.beach_access,
-                                  color: ac.danger, size: 20),
-                              const SizedBox(width: 8),
-                              Text('寒暑假模式',
-                                  style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: MaoType.h3,
-                                      color: ac.textPrimary)),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          // v1.0.2 对齐里程碑：寒暑假模式说明文案
-                          Text(
-                            '作用：开启后暂停每日提醒、错题 FSRS 复习与答题练习，本周战绩日历自动标注假期区间；连击冻结，假期不刷题也不断卡。',
-                            style: TextStyle(
-                                fontSize: MaoType.body,
-                                color: ac.textSecondary,
-                                height: 1.4),
-                          ),
-                          // v1.0.2 修复：提示默认区间为当前自然月，需按实际假期调整
-                          Text(
-                            '默认区间为当前自然月，请开启后按实际假期调整起止日期。',
-                            style: TextStyle(
-                                fontSize: MaoType.caption,
-                                color: ac.textSecondary.withOpacity(0.8)),
-                          ),
-                          const SizedBox(height: 8),
-                          SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(
-                                appState.vacationModeEnabled ? '已开启' : '已关闭',
-                                style: TextStyle(
-                                    fontSize: MaoType.body,
-                                    color: ac.textPrimary)),
-                            value: appState.vacationModeEnabled,
-                            onChanged: (v) async {
-                              final now = DateTime.now();
-                              final start = appState.vacationStartDate ??
-                                  DateTime(now.year, now.month, 1);
-                              final end = appState.vacationEndDate ??
-                                  DateTime(now.year, now.month + 1, 0);
-                              await appState.setVacationMode(
-                                  enabled: v, start: start, end: end);
-                              // v1.0.2: 假期切换同步提醒启停
-                              await ReminderService.instance.syncSchedule();
-                            },
-                          ),
-                          if (appState.vacationModeEnabled) ...[
-                            // 起止日期联动：选开始上限=结束日，选结束下限=开始日。
-                            // v1.0.2 设计审查修复：选择范围收窄为前后 1 年
-                            // （此前 2000~2100 可产生 3.6 万个假期日期）
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: _DateField(
-                                    // v1.0.2 对齐里程碑：选择假期开始日期
-                                    label: '选择假期开始日期',
-                                    value: appState.vacationStartDate,
-                                    firstDate: DateTime(
-                                        now.year - 1, now.month, now.day),
-                                    lastDate: appState.vacationEndDate ??
-                                        DateTime(
-                                            now.year + 1, now.month, now.day),
-                                    onChanged: (d) => appState.setVacationMode(
-                                        enabled: true,
-                                        start: d,
-                                        end: appState.vacationEndDate),
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: _DateField(
-                                    // v1.0.2 对齐里程碑：选择假期结束日期
-                                    label: '选择假期结束日期',
-                                    value: appState.vacationEndDate,
-                                    firstDate: appState.vacationStartDate ??
-                                        DateTime(
-                                            now.year - 1, now.month, now.day),
-                                    lastDate: DateTime(
-                                        now.year + 1, now.month, now.day),
-                                    onChanged: (d) => appState.setVacationMode(
-                                        enabled: true,
-                                        start: appState.vacationStartDate,
-                                        end: d),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ],
-                      ),
-                    );
-                  },
-                ),
-
-                const SizedBox(height: 16),
-
-                // 每日提醒（v1.0.2）
-                Consumer<AppState>(
-                  builder: (context, appState, _) => Container(
+          maxWidth: MaoWorkbench.maxWidth,
+          alignTop: true,
+          child: LayoutBuilder(builder: (context, constraints) {
+            final wide = constraints.maxWidth >= 1000;
+            final content = SingleChildScrollView(
+              padding: EdgeInsets.all(wide ? 24 : 16),
+              child: Builder(builder: (context) {
+                final allSections = <Widget>[
+                  // API 配置卡片
+                  Container(
                     padding: const EdgeInsets.all(16),
                     decoration: BoxDecoration(
                       color: ac.surfaceAlt,
@@ -1585,11 +754,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                       children: [
                         Row(
                           children: [
-                            Icon(Icons.notifications_outlined,
-                                color: ac.accent, size: 20),
+                            Icon(Icons.api, color: ac.accent, size: 20),
                             const SizedBox(width: 8),
-                            // v1.0.2 对齐里程碑：提醒与复习
-                            Text('提醒与复习',
+                            Text('AI 接口配置',
                                 style: TextStyle(
                                     fontWeight: FontWeight.bold,
                                     fontSize: MaoType.h3,
@@ -1597,349 +764,2091 @@ class _SettingsScreenState extends State<SettingsScreen>
                           ],
                         ),
                         const SizedBox(height: 8),
-                        // v1.0.2 对齐里程碑：到点会提醒你刷题打卡，保持连胜
-                        Text('到点会提醒你刷题打卡，保持连胜',
+                        Text(
+                          '默认使用 DeepSeek API，填写你的 API Key 即可使用。'
+                          '也支持任意 OpenAI 兼容的官方或第三方接口。',
+                          style: TextStyle(
+                              fontSize: MaoType.body, color: ac.textSecondary),
+                        ),
+                        const SizedBox(height: MaoSpace.md),
+
+                        // v1.28 预设供应商：一键填入端点 + 模型
+                        Text('快速选择服务商',
                             style: TextStyle(
                                 fontSize: MaoType.body,
-                                color: ac.textSecondary)),
+                                fontWeight: FontWeight.w500,
+                                color: ac.textPrimary)),
+                        const SizedBox(height: MaoSpace.xs),
+                        Wrap(
+                          spacing: MaoSpace.xs,
+                          runSpacing: MaoSpace.xs,
+                          children: [
+                            for (final p in kApiPresets)
+                              InkWell(
+                                borderRadius:
+                                    BorderRadius.circular(MaoRadius.pill),
+                                onTap: () => _applyPreset(p),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: MaoSpace.sm + 2,
+                                      vertical: MaoSpace.xs - 1),
+                                  decoration: BoxDecoration(
+                                    color: _isPresetActive(p)
+                                        ? ac.accentSoft
+                                        : ac.surface,
+                                    borderRadius:
+                                        BorderRadius.circular(MaoRadius.pill),
+                                    border: Border.all(
+                                      color: _isPresetActive(p)
+                                          ? ac.accent
+                                          : ac.border,
+                                      width: _isPresetActive(p) ? 1.4 : 1,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (p.isCustom) ...[
+                                        Icon(Icons.tune,
+                                            size: 13,
+                                            color: _isPresetActive(p)
+                                                ? ac.accent
+                                                : ac.textSecondary),
+                                        const SizedBox(width: 4),
+                                      ],
+                                      Text(p.name,
+                                          style: MaoType.captionStyle.copyWith(
+                                            color: _isPresetActive(p)
+                                                ? ac.accent
+                                                : ac.textSecondary,
+                                            fontWeight: _isPresetActive(p)
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          )),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: MaoSpace.md),
+
+                        // API Key
+                        Text('API Key',
+                            style: TextStyle(
+                                fontSize: MaoType.body,
+                                fontWeight: FontWeight.w500,
+                                color: ac.textPrimary)),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _apiKeyController,
+                          obscureText: _obscureKey,
+                          decoration: InputDecoration(
+                            hintText: 'sk-xxxxxxxxxxxxxxxxxxxxxxxx',
+                            border: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.circular(MaoRadius.small)),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 12),
+                            suffixIcon: IconButton(
+                              icon: Icon(
+                                  _obscureKey
+                                      ? Icons.visibility_off
+                                      : Icons.visibility,
+                                  size: 20),
+                              onPressed: () =>
+                                  setState(() => _obscureKey = !_obscureKey),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+
+                        // 余额展示
+                        if (_balance != null) ...[
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: ac.accentSoft.withOpacity(0.4),
+                              borderRadius:
+                                  BorderRadius.circular(MaoRadius.small),
+                            ),
+                            child: Row(
+                              children: [
+                                // v1.0.2 设计审查修复：硬编码色 → 主题语义色
+                                Icon(Icons.account_balance_wallet,
+                                    size: 18,
+                                    color: AppThemeColors.of(context).warning),
+                                const SizedBox(width: 8),
+                                Text('剩余 ¥${_balance!.toStringAsFixed(2)}',
+                                    style: TextStyle(
+                                        fontSize: MaoType.body,
+                                        fontWeight: FontWeight.w600,
+                                        color: ac.accent)),
+                                if (_estimated > 0) ...[
+                                  const SizedBox(width: 8),
+                                  Text('≈ $_estimated 题',
+                                      style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.accent.withOpacity(0.7))),
+                                ],
+                                const Spacer(),
+                                _balanceLoading
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2))
+                                    : IconButton(
+                                        icon:
+                                            const Icon(Icons.refresh, size: 18),
+                                        onPressed: _fetchBalance,
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                      ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+
+                        // v1.0.2 对齐里程碑：余额不足提示
+                        if (_balance != null && _balance! < 1) ...[
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: ac.danger.withOpacity(0.1),
+                              borderRadius:
+                                  BorderRadius.circular(MaoRadius.small),
+                            ),
+                            child: Row(
+                              children: [
+                                // v1.0.2 设计审查修复：硬编码色 → 主题错误色
+                                Icon(Icons.warning_amber,
+                                    size: 16, color: ac.danger),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text('API 余额不足 ¥1，建议尽快充值以免影响使用',
+                                      style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.danger)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+
+                        // API Endpoint
+                        Text('API 地址',
+                            style: TextStyle(
+                                fontSize: MaoType.body,
+                                fontWeight: FontWeight.w500,
+                                color: ac.textPrimary)),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _endpointController,
+                          focusNode: _endpointFocus,
+                          // v1.0.2 UI 审查修复：长 API 地址单行截断，
+                          // 改为最多 2 行换行完整显示
+                          minLines: 1,
+                          maxLines: 2,
+                          keyboardType: TextInputType.url,
+                          decoration: InputDecoration(
+                            hintText: AppSettings.defaultApiEndpoint,
+                            border: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.circular(MaoRadius.small)),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 12),
+                          ),
+                          style: const TextStyle(fontSize: MaoType.body),
+                        ),
+                        const SizedBox(height: 14),
+
+                        // v1.28 连接测试：填完 Key/地址后可直接验证是否可用
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: _testing ? null : _testConnection,
+                                icon: _testing
+                                    ? const SizedBox(
+                                        width: 15,
+                                        height: 15,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2))
+                                    : const Icon(Icons.bolt_outlined, size: 18),
+                                label: Text(_testing ? '测试中…' : '测试连接'),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (_testResult != null) ...[
+                          const SizedBox(height: MaoSpace.xs),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(MaoSpace.sm),
+                            decoration: BoxDecoration(
+                              color: (_testOk ? ac.success : ac.danger)
+                                  .withOpacity(0.10),
+                              borderRadius: MaoRadius.smallBorder,
+                              border: Border.all(
+                                  color: (_testOk ? ac.success : ac.danger)
+                                      .withOpacity(0.45)),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(
+                                    _testOk
+                                        ? Icons.check_circle_outline
+                                        : Icons.error_outline,
+                                    size: 17,
+                                    color: _testOk ? ac.success : ac.danger),
+                                const SizedBox(width: MaoSpace.xs),
+                                Expanded(
+                                  child: Text(_testResult!,
+                                      style: MaoType.captionStyle.copyWith(
+                                          color:
+                                              _testOk ? ac.success : ac.danger,
+                                          height: 1.5)),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 14),
+
+                        // Model
+                        Row(
+                          children: [
+                            Text('模型名称',
+                                style: TextStyle(
+                                    fontSize: MaoType.body,
+                                    fontWeight: FontWeight.w500,
+                                    color: ac.textPrimary)),
+                            const Spacer(),
+                            // v1.28：从接口拉取模型列表供选择（第三方网关模型名各异，
+                            // 手填易错；能拉取的供应商直接点选）
+                            TextButton.icon(
+                              onPressed: _modelsLoading ? null : _loadModels,
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: MaoSpace.xs, vertical: 2),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              icon: _modelsLoading
+                                  ? const SizedBox(
+                                      width: 13,
+                                      height: 13,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2))
+                                  : const Icon(Icons.list_alt_rounded,
+                                      size: 15),
+                              label: Text(_modelsLoading ? '拉取中…' : '选择模型',
+                                  style: MaoType.captionStyle
+                                      .copyWith(color: ac.accent)),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _modelController,
+                          decoration: InputDecoration(
+                            hintText: AppSettings.defaultModel,
+                            border: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.circular(MaoRadius.small)),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 12),
+                          ),
+                        ),
+                        if (_modelsError != null) ...[
+                          const SizedBox(height: MaoSpace.xs),
+                          Text(_modelsError!,
+                              style: MaoType.captionStyle
+                                  .copyWith(color: ac.danger)),
+                        ],
+                        if (_modelOptions.isNotEmpty) ...[
+                          const SizedBox(height: MaoSpace.sm),
+                          // 模型选择：点击即填入（超过 12 个时缩略为可横向滚动）
+                          Container(
+                            constraints: const BoxConstraints(maxHeight: 168),
+                            decoration: BoxDecoration(
+                              color: ac.surface,
+                              borderRadius: MaoRadius.smallBorder,
+                              border: Border.all(
+                                  color: ac.border, width: MaoShadow.hairline),
+                            ),
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(MaoSpace.xs),
+                              child: Wrap(
+                                spacing: MaoSpace.xs,
+                                runSpacing: MaoSpace.xs,
+                                children: [
+                                  for (final m in _modelOptions)
+                                    InkWell(
+                                      borderRadius:
+                                          BorderRadius.circular(MaoRadius.pill),
+                                      onTap: () => setState(() {
+                                        _modelController.text = m;
+                                        _testResult = null;
+                                      }),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: MaoSpace.sm,
+                                            vertical: MaoSpace.xxs + 1),
+                                        decoration: BoxDecoration(
+                                          color:
+                                              _modelController.text.trim() == m
+                                                  ? ac.accentSoft
+                                                  : ac.surfaceAlt,
+                                          borderRadius: BorderRadius.circular(
+                                              MaoRadius.pill),
+                                          border: Border.all(
+                                            color:
+                                                _modelController.text.trim() ==
+                                                        m
+                                                    ? ac.accent
+                                                    : Colors.transparent,
+                                          ),
+                                        ),
+                                        child: Text(m,
+                                            style: MaoType.microStyle.copyWith(
+                                              color: _modelController.text
+                                                          .trim() ==
+                                                      m
+                                                  ? ac.accent
+                                                  : ac.textSecondary,
+                                              fontWeight: _modelController.text
+                                                          .trim() ==
+                                                      m
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w400,
+                                            )),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 14),
+
+                        // v1.0.2 对齐里程碑：昵称（首页专属问候）
+                        Text('你的昵称',
+                            style: TextStyle(
+                                fontSize: MaoType.body,
+                                fontWeight: FontWeight.w500,
+                                color: ac.textPrimary)),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _nicknameController,
+                          decoration: InputDecoration(
+                            hintText: '设置后，首页会显示对你的专属问候。',
+                            border: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.circular(MaoRadius.small)),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 12),
+                          ),
+                          style: const TextStyle(fontSize: MaoType.body),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // v1.28 AI 回答风格：篇幅档位 + 关键词高亮开关
+                  // 「先试一下吧，或者在设置里面加一个切换的开关」
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.auto_awesome,
+                                color: ac.accent, size: 20),
+                            const SizedBox(width: 8),
+                            Text('AI 回答风格',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.h3,
+                                    color: ac.textPrimary)),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+
+                        // 篇幅档位（三选一）
+                        Text('回答详细程度',
+                            style: TextStyle(
+                                fontSize: MaoType.body,
+                                fontWeight: FontWeight.w500,
+                                color: ac.textPrimary)),
                         const SizedBox(height: 8),
+                        Row(
+                          children: AnalysisDetail.values.map((d) {
+                            final active = _detail == d;
+                            return Expanded(
+                              child: Padding(
+                                padding: EdgeInsets.only(
+                                    right: d == AnalysisDetail.values.last
+                                        ? 0
+                                        : 8),
+                                child: GestureDetector(
+                                  onTap: () => setState(() => _detail = d),
+                                  child: AnimatedContainer(
+                                    duration: MaoMotion.effective(
+                                        context, MaoMotion.fast),
+                                    curve: MaoMotion.standard,
+                                    padding: const EdgeInsets.symmetric(
+                                        vertical: 10),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          active ? ac.accentSoft : ac.surface,
+                                      borderRadius: BorderRadius.circular(
+                                          MaoRadius.small),
+                                      border: Border.all(
+                                        color: active ? ac.accent : ac.border,
+                                        width: active ? 1.4 : 1,
+                                      ),
+                                    ),
+                                    child: Center(
+                                      child: Text(d.label,
+                                          style: TextStyle(
+                                            fontSize: MaoType.body,
+                                            color: active
+                                                ? ac.accent
+                                                : ac.textSecondary,
+                                            fontWeight: active
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          )),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(_detail.hint,
+                            style: TextStyle(
+                                fontSize: MaoType.caption,
+                                color: ac.textTertiary,
+                                height: 1.4)),
+
+                        const SizedBox(height: 14),
+                        Divider(height: 1, color: ac.border),
+
+                        // 关键词高亮开关
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
-                          key: const ValueKey('settings-reminder-switch'),
+                          value: _keywordHighlight,
+                          onChanged: (v) =>
+                              setState(() => _keywordHighlight = v),
                           title: Text(
-                              _notificationGranted == null
-                                  ? '正在检查通知权限…'
-                                  : appState.reminderEnabled &&
-                                          _notificationGranted!
-                                      ? '已开启'
-                                      : '已关闭',
+                              _keywordHighlight ? '关键词高亮已开启' : '关键词高亮已关闭',
                               style: TextStyle(
-                                  fontSize: MaoType.body,
-                                  color: ac.textPrimary)),
-                          value: appState.reminderEnabled &&
-                              _notificationGranted == true,
-                          onChanged:
-                              _reminderChanging || _notificationGranted == null
-                                  ? null
-                                  : _changeReminder,
-                        ),
-                        if (_reminderChanging) const Text('正在应用提醒设置…'),
-                        if (_reminderError != null)
-                          Text(_reminderError!,
-                              style: TextStyle(color: ac.danger)),
-                        if (_notificationGranted == false &&
-                            _reminderError == null)
-                          const Text('通知权限未开启，提醒不可用。请到系统设置允许通知权限。'),
-                        if (appState.reminderEnabled &&
-                            _notificationGranted == true)
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                            leading: const Icon(Icons.schedule, size: 20),
-                            title: Text(
-                              '提醒时间：${_fmtTime(appState.reminderTime)}',
-                              style: const TextStyle(fontSize: MaoType.body),
-                            ),
-                            trailing: const Icon(Icons.edit, size: 18),
-                            onTap: () async {
-                              final now = DateTime.now();
-                              final current = appState.reminderTime ??
-                                  DateTime(now.year, now.month, now.day, 20);
-                              final picked = await showTimePicker(
-                                context: context,
-                                initialTime: TimeOfDay.fromDateTime(current),
-                              );
-                              if (picked != null) {
-                                await appState.setReminderSettings(
-                                    enabled: true,
-                                    time: DateTime(
-                                        current.year,
-                                        current.month,
-                                        current.day,
-                                        picked.hour,
-                                        picked.minute));
-                                await ReminderService.instance.syncSchedule();
-                              }
-                            },
+                                  fontSize: MaoType.h3, color: ac.textPrimary)),
+                          subtitle: Text(
+                            '开启后，AI 会用颜色标出决定答案的关键词和易错陷阱，一眼抓重点。',
+                            style: TextStyle(
+                                fontSize: MaoType.caption,
+                                color: ac.textSecondary,
+                                height: 1.4),
                           ),
+                          secondary: Icon(
+                            _keywordHighlight
+                                ? Icons.format_color_text
+                                : Icons.format_color_reset,
+                            color:
+                                _keywordHighlight ? ac.accent : ac.textTertiary,
+                          ),
+                        ),
+
+                        const SizedBox(height: 14),
+                        Divider(height: 1, color: ac.border),
+                        const SizedBox(height: 14),
+
+                        // 自定义 AI 解析提示词（留空使用官方默认）
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              '自定义 AI 解析提示词',
+                              style: TextStyle(
+                                fontSize: MaoType.body,
+                                fontWeight: FontWeight.w500,
+                                color: ac.textPrimary,
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: _customPromptController.text
+                                        .trim()
+                                        .isEmpty
+                                    ? ac.surface
+                                    : ac.accentSoft,
+                                borderRadius:
+                                    BorderRadius.circular(MaoRadius.small),
+                                border: Border.all(
+                                  color: _customPromptController.text
+                                          .trim()
+                                          .isEmpty
+                                      ? ac.border
+                                      : ac.accent,
+                                  width: MaoLine.width,
+                                ),
+                              ),
+                              child: Text(
+                                _customPromptController.text.trim().isEmpty
+                                    ? '官方默认'
+                                    : '自定义生效中',
+                                style: MaoType.microStyle.copyWith(
+                                  color: _customPromptController.text
+                                          .trim()
+                                          .isEmpty
+                                      ? ac.textSecondary
+                                      : ac.accent,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            if (_customPromptController.text
+                                .trim()
+                                .isNotEmpty)
+                              TextButton(
+                                onPressed: () => setState(
+                                    () => _customPromptController.clear()),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 6),
+                                ),
+                                child: Text(
+                                  '恢复官方默认',
+                                  style: MaoType.captionStyle
+                                      .copyWith(color: ac.accent),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: _customPromptController,
+                          maxLines: 5,
+                          minLines: 3,
+                          style: MaoType.captionStyle.copyWith(
+                            color: ac.textPrimary,
+                            height: 1.5,
+                          ),
+                          decoration: InputDecoration(
+                            hintText:
+                                '留空则使用官方默认「高等教育权威教辅风格」提示词。\n可写自己的讲解风格，也支持占位符：{{title}}、{{options}}、{{answer}}、{{subject}}、{{material}}。',
+                            hintStyle: MaoType.microStyle.copyWith(
+                              color: ac.textTertiary,
+                              height: 1.5,
+                            ),
+                            filled: true,
+                            fillColor: ac.surface,
+                            contentPadding: const EdgeInsets.all(10),
+                            border: OutlineInputBorder(
+                              borderRadius:
+                                  BorderRadius.circular(MaoRadius.small),
+                              borderSide: BorderSide(color: ac.border),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius:
+                                  BorderRadius.circular(MaoRadius.small),
+                              borderSide: BorderSide(color: ac.border),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius:
+                                  BorderRadius.circular(MaoRadius.small),
+                              borderSide:
+                                  BorderSide(color: ac.accent, width: 1.4),
+                            ),
+                          ),
+                        ),
                         const SizedBox(height: 4),
-                        // v1.0.2 对齐里程碑：测试通知
-                        SizedBox(
-                          width: double.infinity,
-                          child: OutlinedButton.icon(
-                            icon: const Icon(Icons.notifications_active,
-                                size: 16),
-                            label: const Text('发送测试通知',
-                                style: TextStyle(fontSize: MaoType.body)),
-                            onPressed: () async {
-                              // 先同步取 messenger，避免 await 之后跨异步使用 context
-                              final messenger = ScaffoldMessenger.of(context);
-                              // v1.0.2 修复：Android 13+ 先请求通知权限，再发测试通知
-                              await ReminderService.instance
-                                  .requestNotificationPermission();
-                              final sent = await ReminderService.instance
-                                  .sendTestNotification();
-                              if (!mounted) return;
-                              messenger.showSnackBar(
-                                SnackBar(
-                                    content: Text(sent
-                                        ? '测试通知已发送，下拉通知栏查看'
-                                        // v1.0.2 设计审查修复：按真实原因提示
-                                        : (Platform.isAndroid
-                                            ? '通知权限未开启，请到系统设置允许通知权限'
-                                            : '当前平台不支持发送测试通知'))),
-                              );
-                            },
+                        Text(
+                          '仅对新生成或重新生成的 AI 解析生效，不会改动已缓存的历史解析。',
+                          style: MaoType.microStyle
+                              .copyWith(color: ac.textTertiary),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 独立视觉模型配置（多模态作答判分：可选「先识图转写，再交主模型判分」）
+                  MJSurface(
+                    padding: const EdgeInsets.all(MaoSpace.md),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.document_scanner_outlined,
+                                color: ac.info, size: 20),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '独立视觉模型（多模态识图）',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: MaoType.h3,
+                                  color: ac.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            _useIndependentVision ? '已启用独立视觉模型' : '使用主模型多模态能力',
+                            style: TextStyle(
+                              fontSize: MaoType.body,
+                              fontWeight: FontWeight.w500,
+                              color: ac.textPrimary,
+                            ),
+                          ),
+                          subtitle: Text(
+                            _useIndependentVision
+                                ? '开启后，图片先由独立视觉模型纯视觉转写为文本/LaTeX，再交给主模型判分'
+                                : '关闭时直接使用上方主模型的多模态能力识图并判分',
+                            style: MaoType.captionStyle
+                                .copyWith(color: ac.textSecondary),
+                          ),
+                          value: _useIndependentVision,
+                          onChanged: (v) =>
+                              setState(() => _useIndependentVision = v),
+                        ),
+                        MJCollapse(
+                          expanded: _useIndependentVision,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: [
+                                  for (final p in kVisionPresets)
+                                    MJChip(
+                                      dense: true,
+                                      label: p.name,
+                                      selected: _isVisionPresetActive(p),
+                                      onTap: () => _applyVisionPreset(p),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              TextField(
+                                controller: _visionEndpointController,
+                                style: TextStyle(
+                                    fontSize: MaoType.body,
+                                    color: ac.textPrimary),
+                                decoration: InputDecoration(
+                                  labelText: '视觉接口地址',
+                                  hintText: '留空则复用上方主接口地址',
+                                  border: OutlineInputBorder(
+                                    borderRadius:
+                                        BorderRadius.circular(MaoRadius.small),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              TextField(
+                                controller: _visionApiKeyController,
+                                obscureText: _obscureVisionKey,
+                                style: TextStyle(
+                                    fontSize: MaoType.body,
+                                    color: ac.textPrimary),
+                                decoration: InputDecoration(
+                                  labelText: '视觉 API Key',
+                                  hintText: '留空则复用上方主 API Key',
+                                  suffixIcon: IconButton(
+                                    icon: Icon(
+                                      _obscureVisionKey
+                                          ? Icons.visibility_outlined
+                                          : Icons.visibility_off_outlined,
+                                      size: 18,
+                                    ),
+                                    onPressed: () => setState(() =>
+                                        _obscureVisionKey = !_obscureVisionKey),
+                                  ),
+                                  border: OutlineInputBorder(
+                                    borderRadius:
+                                        BorderRadius.circular(MaoRadius.small),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              TextField(
+                                controller: _visionModelController,
+                                style: TextStyle(
+                                    fontSize: MaoType.body,
+                                    color: ac.textPrimary),
+                                decoration: InputDecoration(
+                                  labelText: '视觉模型名称',
+                                  hintText: '如 qwen-vl-plus / glm-4v-flash',
+                                  border: OutlineInputBorder(
+                                    borderRadius:
+                                        BorderRadius.circular(MaoRadius.small),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: MJButton(
+                                  label:
+                                      _visionTesting ? '测试中…' : '测试视觉连接',
+                                  kind: MJButtonKind.secondary,
+                                  dense: true,
+                                  icon: Icons.wifi_tethering,
+                                  onPressed: _visionTesting
+                                      ? null
+                                      : _testVisionConnection,
+                                ),
+                              ),
+                              if (_visionTestResult != null) ...[
+                                const SizedBox(height: 8),
+                                Text(
+                                  _visionTestResult!,
+                                  style: MaoType.captionStyle.copyWith(
+                                    color: _visionTestOk
+                                        ? ac.success
+                                        : ac.danger,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       ],
                     ),
                   ),
-                ),
 
-                const SizedBox(height: 16),
+                  const SizedBox(height: 16),
 
-                // v1.0.2 设计审查修复（简化保活）：移除无障碍保活
-                // （过度保活 + 商店合规风险），保留电池优化豁免
-                // （前台提醒服务不被系统激进清理）
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.battery_charging_full,
-                              color: ac.accent, size: 20),
-                          const SizedBox(width: 8),
-                          Text('电池优化',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.h3,
-                                  color: ac.textPrimary)),
-                          const Spacer(),
-                          Icon(
-                            _batteryIgnored
-                                ? Icons.check_circle
-                                : Icons.error_outline,
-                            size: 18,
-                            color: _batteryIgnored ? ac.accent : ac.danger,
+                  // 保存按钮
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton(
+                      onPressed: () async {
+                        final newSettings =
+                            context.read<AppState>().settings.copyWith(
+                                  apiKey: _apiKeyController.text.trim(),
+                                  apiEndpoint:
+                                      _endpointController.text.trim().isEmpty
+                                          ? AppSettings.defaultApiEndpoint
+                                          : _endpointController.text.trim(),
+                                  model: _modelController.text.trim().isEmpty
+                                      ? AppSettings.defaultModel
+                                      : _modelController.text.trim(),
+                                  nickname: _nicknameController.text.trim(),
+                                  analysisDetail: _detail,
+                                  keywordHighlight: _keywordHighlight,
+                                  customAnalysisPrompt:
+                                      _customPromptController.text.trim(),
+                                  useIndependentVisionModel:
+                                      _useIndependentVision,
+                                  visionApiEndpoint:
+                                      _visionEndpointController.text.trim(),
+                                  visionApiKey:
+                                      _visionApiKeyController.text.trim(),
+                                  visionModel:
+                                      _visionModelController.text.trim(),
+                                  multimodalGradeTiming: _multimodalTiming,
+                                );
+                        // v1.0.2 修复：等待保存完成再提示/返回（此前 fire-and-forget）
+                        // 先同步取 messenger / navigator，避免 await 之后跨异步使用 context
+                        final messenger = ScaffoldMessenger.of(context);
+                        final nav = Navigator.of(context);
+                        await context
+                            .read<AppState>()
+                            .updateSettings(newSettings);
+                        if (!mounted) return;
+                        messenger.showSnackBar(
+                          SnackBar(
+                            content: const Text('设置已保存'),
+                            backgroundColor: ac.accent,
                           ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _batteryIgnored ? '电池优化：已豁免' : '电池优化：未豁免',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            color: _batteryIgnored ? ac.accent : ac.danger),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '允许忽略电池优化，防止系统在后台清理每日提醒服务',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            color: ac.textSecondary,
-                            height: 1.4),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '若仍收不到提醒：最近任务中长按本应用并锁定',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            color: ac.textSecondary,
-                            height: 1.4),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              icon: const Icon(Icons.battery_alert, size: 16),
-                              label: Text(
-                                  _batteryIgnored ? '电池优化：已豁免' : '请求忽略电池优化',
-                                  style: const TextStyle(
-                                      fontSize: MaoType.caption)),
-                              onPressed: _batteryIgnored
-                                  ? null
-                                  : () async {
-                                      await KeepAliveService.instance
-                                          .requestIgnoreBatteryOptimizations();
-                                      await _loadKeepaliveStatus();
-                                    },
+                        );
+                        nav.pop();
+                      },
+                      child: const Text('保存设置',
+                          style: TextStyle(fontSize: MaoType.h3)),
+                    ),
+                  ),
+
+                  const SizedBox(height: 24),
+
+                  // v1.0.2 对齐里程碑：为剩余题目打标签
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.sell_outlined,
+                                color: ac.accent, size: 20),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text('为剩余题目打标签',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: MaoType.h3,
+                                      color: ac.textPrimary)),
                             ),
+                            if (_untaggedCount > 0)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: ac.danger.withOpacity(0.12),
+                                  borderRadius:
+                                      BorderRadius.circular(MaoRadius.small),
+                                ),
+                                child: Text('$_untaggedCount 题未打标签',
+                                    style: TextStyle(
+                                        fontSize: MaoType.caption,
+                                        color: ac.danger)),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        // v1.0.2 对齐里程碑：打标签用途说明（覆盖全库，含模板导入题）
+                        Text(
+                          '按知识点统计题目分布、错题本按章节分组；模板导入的题也在此补齐。',
+                          style: TextStyle(
+                              fontSize: MaoType.body,
+                              color: ac.textSecondary,
+                              height: 1.4),
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.tonalIcon(
+                            icon: const Icon(Icons.auto_awesome, size: 16),
+                            label: Text(
+                                _untaggedCount > 0 ? '开始打标签' : '暂无未打标签题目',
+                                style: const TextStyle(fontSize: MaoType.body)),
+                            onPressed: (_untaggedCount > 0 &&
+                                    context
+                                        .read<AppState>()
+                                        .settings
+                                        .isConfigured)
+                                ? () => _startTagging()
+                                : null,
                           ),
-                        ],
-                      ),
-                    ],
+                        ),
+                      ],
+                    ),
                   ),
-                ),
 
-                const SizedBox(height: 16),
+                  const SizedBox(height: 16),
 
-                // 主题切换
-                Text('主题外观',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: MaoType.h3,
-                        color: ac.textPrimary)),
-                const SizedBox(height: 8),
-                Consumer<ThemeService>(
-                  builder: (context, themeService, _) => Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(children: [
-                        ...AppTheme.values.map((t) {
-                          final label = ThemeService.labelOf(t);
-                          // v1.0.2 UI 审查修复：主题选择行加三色预览
-                          // （导航/背景/强调），降低切换决策成本
-                          final previews = ThemeService.previewColorsOf(t);
-                          return RadioListTile<AppTheme>(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: Row(
-                              children: [
-                                ...previews.map((c) => Padding(
-                                      padding: const EdgeInsets.only(right: 4),
-                                      child: Container(
-                                        width: 14,
-                                        height: 14,
-                                        decoration: BoxDecoration(
-                                          color: c,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                              color: ac.textPrimary
-                                                  .withOpacity(0.15),
-                                              width: 0.8),
+                  // 音效开关
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.music_note, color: ac.accent, size: 20),
+                            const SizedBox(width: 8),
+                            Text('音效',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.h3,
+                                    color: ac.textPrimary)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text('答对/答错时播放提示音',
+                            style: TextStyle(
+                                fontSize: MaoType.body,
+                                color: ac.textSecondary)),
+                        const SizedBox(height: 8),
+                        Consumer<AppState>(
+                          builder: (context, appState, _) => Column(
+                            children: [
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                    appState.settings.soundEnabled
+                                        ? '音效已开启'
+                                        : '音效已关闭',
+                                    style: TextStyle(
+                                        fontSize: MaoType.body,
+                                        color: ac.textPrimary)),
+                                value: appState.settings.soundEnabled,
+                                onChanged: (v) {
+                                  appState.updateSettings(appState.settings
+                                      .copyWith(soundEnabled: v));
+                                },
+                              ),
+                              // 刷题跳题与本地解析控制（可折叠总开关组）
+                              Theme(
+                                data: Theme.of(context)
+                                    .copyWith(dividerColor: Colors.transparent),
+                                child: ExpansionTile(
+                                  tilePadding: EdgeInsets.zero,
+                                  childrenPadding:
+                                      const EdgeInsets.only(left: 8, bottom: 4),
+                                  leading: Icon(
+                                    Icons.tune_rounded,
+                                    color: ac.accent,
+                                  ),
+                                  title: Text(
+                                    '刷题跳题与解析行为',
+                                    style: TextStyle(
+                                      fontSize: MaoType.body,
+                                      fontWeight: FontWeight.w600,
+                                      color: ac.textPrimary,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    '${appState.settings.autoAdvanceOnCorrect ? '答对自动跳题' : '答对停留本题'} · '
+                                    '${appState.settings.autoShowLocalAnalysis ? '自动展示本地解析' : '手动点开本地解析'} · '
+                                    '多模态${appState.settings.multimodalGradeTiming.label}',
+                                    style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      color: ac.textSecondary,
+                                    ),
+                                  ),
+                                  children: [
+                                    SwitchListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      title: Text(
+                                        appState.settings.autoAdvanceOnCorrect
+                                            ? '答对后自动跳下一题'
+                                            : '已关闭答对自动跳题',
+                                        style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.textPrimary,
                                         ),
                                       ),
-                                    )),
-                                const SizedBox(width: 6),
-                                Text(label,
+                                      subtitle: Text(
+                                        '关闭后答对不会自动切题，方便停留看解析或记笔记',
+                                        style: TextStyle(
+                                          fontSize: MaoType.caption,
+                                          color: ac.textSecondary,
+                                        ),
+                                      ),
+                                      value: appState
+                                          .settings.autoAdvanceOnCorrect,
+                                      onChanged: (v) {
+                                        appState.updateSettings(
+                                          appState.settings.copyWith(
+                                            autoAdvanceOnCorrect: v,
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                    SwitchListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      title: Text(
+                                        appState.settings.autoShowLocalAnalysis
+                                            ? '答题后自动展示本地解析'
+                                            : '自动展示本地解析已关闭',
+                                        style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.textPrimary,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        '开启后，只要题库自带本地解析就自动展开（独立于 AI 解析，不消耗额度）',
+                                        style: TextStyle(
+                                          fontSize: MaoType.caption,
+                                          color: ac.textSecondary,
+                                        ),
+                                      ),
+                                      value: appState
+                                          .settings.autoShowLocalAnalysis,
+                                      onChanged: (v) {
+                                        appState.updateSettings(
+                                          appState.settings.copyWith(
+                                            autoShowLocalAnalysis: v,
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Divider(height: 1, color: ac.border),
+                                    const SizedBox(height: 10),
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        '多模态判分时机',
+                                        style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          fontWeight: FontWeight.w500,
+                                          color: ac.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: SingleChildScrollView(
+                                        scrollDirection: Axis.horizontal,
+                                        child: MJSegmentedControl<
+                                            MultimodalGradeTiming>(
+                                          dense: true,
+                                          value: appState
+                                              .settings.multimodalGradeTiming,
+                                          segments: const [
+                                            (
+                                              MultimodalGradeTiming.instant,
+                                              '即时判分'
+                                            ),
+                                            (
+                                              MultimodalGradeTiming.onSummary,
+                                              '结算统一判分'
+                                            ),
+                                          ],
+                                          onChanged: (v) {
+                                            setState(
+                                                () => _multimodalTiming = v);
+                                            appState.updateSettings(
+                                              appState.settings.copyWith(
+                                                multimodalGradeTiming: v,
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Align(
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        appState
+                                            .settings.multimodalGradeTiming.hint,
+                                        style: TextStyle(
+                                          fontSize: MaoType.caption,
+                                          color: ac.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                ),
+                              ),
+                              // 老吴模式（2026-10-09 用户需求）：开启后点首页/我的页的
+                              // Logo 不再弹语录，改放一段音频
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                    appState.settings.laoWuMode
+                                        ? '老吴模式已开启'
+                                        : '老吴模式已关闭',
+                                    style: TextStyle(
+                                        fontSize: MaoType.body,
+                                        color: ac.textPrimary)),
+                                subtitle: Text('开启后点猫卷 Logo 不弹语录、改放一段音频',
+                                    style: TextStyle(
+                                        fontSize: MaoType.caption,
+                                        color: ac.textSecondary)),
+                                value: appState.settings.laoWuMode,
+                                onChanged: (v) {
+                                  appState.updateSettings(
+                                      appState.settings.copyWith(laoWuMode: v));
+                                },
+                              ),
+                              // F2 导入校对：导入完成后 AI 自动检查可疑题
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                    appState.settings.importProofread
+                                        ? '导入校对已开启'
+                                        : '导入校对已关闭',
+                                    style: TextStyle(
+                                        fontSize: MaoType.body,
+                                        color: ac.textPrimary)),
+                                subtitle: Text(
+                                    '开启后，导入题库时 AI 会自动检测答案异常、格式错误等问题，并提示你确认修复。',
+                                    style: TextStyle(
+                                        fontSize: MaoType.caption,
+                                        color: ac.textSecondary)),
+                                secondary: Icon(
+                                  appState.settings.importProofread
+                                      ? Icons.spellcheck
+                                      : Icons.spellcheck_outlined,
+                                  color: appState.settings.importProofread
+                                      ? ac.accent
+                                      : ac.textTertiary,
+                                ),
+                                value: appState.settings.importProofread,
+                                onChanged: (v) {
+                                  appState.updateSettings(appState.settings
+                                      .copyWith(importProofread: v));
+                                },
+                              ),
+                              // F6 在线解析：DeepSeek 官方文件 API
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                    appState.settings.onlineOcrEnabled
+                                        ? '在线解析已开启'
+                                        : '在线解析已关闭',
+                                    style: TextStyle(
+                                        fontSize: MaoType.body,
+                                        color: ac.textPrimary)),
+                                subtitle: Text(
+                                    '使用 DeepSeek 官方文件 API 解析 PDF/DOCX（含扫描件 OCR），需填写官方 Key。关闭时走本地解析。',
+                                    style: TextStyle(
+                                        fontSize: MaoType.caption,
+                                        color: ac.textSecondary)),
+                                secondary: Icon(
+                                  appState.settings.onlineOcrEnabled
+                                      ? Icons.cloud_done
+                                      : Icons.cloud_off,
+                                  color: appState.settings.onlineOcrEnabled
+                                      ? ac.accent
+                                      : ac.textTertiary,
+                                ),
+                                value: appState.settings.onlineOcrEnabled,
+                                onChanged: (v) {
+                                  appState.updateSettings(appState.settings
+                                      .copyWith(onlineOcrEnabled: v));
+                                },
+                              ),
+                              if (appState.settings.onlineOcrEnabled)
+                                Padding(
+                                  padding: const EdgeInsets.only(
+                                      left: 4, right: 4, bottom: 12),
+                                  child: TextField(
+                                    controller: _dsOfficialKeyCtrl,
+                                    obscureText: true,
+                                    decoration: InputDecoration(
+                                      labelText:
+                                          'DeepSeek 官方 API Key（sk-开头）',
+                                      hintText: '仅用于在线文件解析',
+                                      border: OutlineInputBorder(
+                                          borderRadius: BorderRadius.circular(
+                                              MaoRadius.control)),
+                                      isDense: true,
+                                      suffixIcon: IconButton(
+                                        icon: const Icon(Icons.save_outlined,
+                                            size: 18),
+                                        tooltip: '保存 Key',
+                                        onPressed: () => _saveDsOfficialKey(
+                                            appState, context),
+                                      ),
+                                    ),
                                     style: const TextStyle(
-                                        fontSize: MaoType.body)),
+                                        fontSize: MaoType.body),
+                                    onSubmitted: (_) =>
+                                        _saveDsOfficialKey(appState, context),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 局域网同步（v11：纯本地、无云端，同一局域网设备间同步）
+                  Consumer2<AppState, SyncEngine>(
+                    builder: (context, appState, sync, _) {
+                      final syncSettings = appState.settings;
+                      final displayName = syncSettings.deviceName.isEmpty
+                          ? DeviceService.instance.defaultDeviceName
+                          : syncSettings.deviceName;
+                      // 临时码倒计时需要秒级刷新：在帧末安排启停，避免 build 期副作用
+                      WidgetsBinding.instance.addPostFrameCallback(
+                          (_) => _syncTempCodeTicker(sync.tempCodeAlive));
+                      return Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: ac.surfaceAlt,
+                          borderRadius:
+                              BorderRadius.circular(MaoRadius.control),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.sync, color: ac.accent, size: 20),
+                                const SizedBox(width: 8),
+                                Text('局域网同步',
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: MaoType.h3,
+                                        color: ac.textPrimary)),
                               ],
                             ),
-                            value: t,
-                            groupValue: themeService.current,
-                            onChanged: (v) => themeService.switchTo(v!),
-                          );
-                        }),
-                      ]),
-                    ),
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // v1.0.2 七项改进：深色模式（跟随系统/浅色/深色）
-                Text('深色模式',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: MaoType.h3,
-                        color: ac.textPrimary)),
-                const SizedBox(height: 8),
-                Consumer<ThemeService>(
-                  builder: (context, themeService, _) => Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(children: [
-                        for (final (mode, label) in [
-                          (ThemeMode.system, '跟随系统'),
-                          (ThemeMode.light, '浅色'),
-                          (ThemeMode.dark, '深色'),
-                        ])
-                          RadioListTile<ThemeMode>(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(label,
-                                style: const TextStyle(fontSize: MaoType.body)),
-                            value: mode,
-                            groupValue: themeService.themeMode,
-                            onChanged: (v) => themeService.switchThemeMode(v!),
-                          ),
-                      ]),
-                    ),
-                  ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // 调试日志
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                    // v1.0.2 UI 审查修复：星际穿越等主题下卡片与页面背景
-                    // 对比微弱，加细边框分隔
-                    border: Border.all(color: ac.border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.bug_report,
-                              color: ac.textSecondary, size: 20),
-                          const SizedBox(width: 8),
-                          Text('调试日志',
+                            const SizedBox(height: 8),
+                            Text(
+                              '同一局域网内的设备自动发现并同步题库、刷题记录、错题与批注，'
+                              '纯本地传输、无云端。批注按设备各自保留，刷题页只显示本机批注。'
+                              '若发现不了设备：确认双方接同一 Wi-Fi、对端应用在前台，'
+                              'Windows 首次运行需在防火墙弹窗中允许本应用联网。',
                               style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.h3,
-                                  color: ac.textPrimary)),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '开启后记录 AI 渲染链路、答案提交等关键数据，帮助排查前端 Bug。',
-                        style: TextStyle(
-                            fontSize: MaoType.body, color: ac.textSecondary),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: SwitchListTile(
+                                  fontSize: MaoType.body,
+                                  color: ac.textSecondary,
+                                  height: 1.4),
+                            ),
+                            const SizedBox(height: 8),
+                            SwitchListTile(
                               contentPadding: EdgeInsets.zero,
                               title: Text(
-                                _debugEnabled ? '日志已开启' : '日志已关闭',
+                                  syncSettings.autoSync ? '自动同步已开启' : '自动同步已关闭',
+                                  style: TextStyle(
+                                      fontSize: MaoType.body,
+                                      color: ac.textPrimary)),
+                              subtitle: Text(
+                                  '开启后接入同一局域网自动发现并同步；'
+                                  '关闭时设备仍可互相发现，用「立即同步」手动触发',
+                                  style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      color: ac.textSecondary)),
+                              value: syncSettings.autoSync,
+                              onChanged: _syncChanging ? null : _changeAutoSync,
+                            ),
+                            if (_syncChanging) const Text('正在应用同步设置…'),
+                            if (_syncError != null)
+                              Text(_syncError!,
+                                  style: TextStyle(color: ac.danger)),
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              leading:
+                                  const Icon(Icons.devices_other, size: 20),
+                              title: Text('设备名：$displayName',
+                                  style:
+                                      const TextStyle(fontSize: MaoType.body)),
+                              trailing: const Icon(Icons.edit, size: 18),
+                              onTap: () => _editDeviceName(displayName),
+                            ),
+                            const Divider(height: 24),
+                            // ── 识别码（2026-10-08）──
+                            // 用户要求：识别码分两种——短数字临时码（位数见
+                            // SyncCode.tempCodeLength，不在这里写死）用于临时分享；
+                            // 长字符串由设备码派生，可复制/生成二维码，另一台设备
+                            // 扫码或输入后才能与本机同步。避免同步到不想同步的设备。
+                            Text('识别码',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.body,
+                                    color: ac.textPrimary)),
+                            const SizedBox(height: 4),
+                            Text(
+                              '同步前双方要核对识别码：没有识别码的设备连不上本机，'
+                              '本机也不会把数据推给它。识别码只在局域网内校验，'
+                              '传输仍是明文，它用来防误连、不是加密。',
+                              style: TextStyle(
+                                  fontSize: MaoType.caption,
+                                  color: ac.textSecondary,
+                                  height: 1.4),
+                            ),
+                            const SizedBox(height: 8),
+                            // 设备码（长期）
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: SelectableText(
+                                    sync.deviceCode.isEmpty
+                                        ? '正在生成…'
+                                        : SyncCode.formatDeviceCode(
+                                            sync.deviceCode),
+                                    style: TextStyle(
+                                        fontSize: MaoType.body,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: 1.2,
+                                        color: ac.textPrimary),
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: '复制本机识别码',
+                                  icon: const Icon(Icons.copy, size: 18),
+                                  onPressed: sync.deviceCode.isEmpty
+                                      ? null
+                                      : () async {
+                                          await Clipboard.setData(ClipboardData(
+                                              text: sync.deviceCode));
+                                          if (!context.mounted) return;
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(const SnackBar(
+                                                  content: Text('本机识别码已复制')));
+                                        },
+                                ),
+                                IconButton(
+                                  tooltip: '显示配对二维码',
+                                  icon: const Icon(Icons.qr_code_2, size: 20),
+                                  onPressed: sync.deviceCode.isEmpty
+                                      ? null
+                                      : () => _showPairQr(sync),
+                                ),
+                              ],
+                            ),
+                            Text('本机识别码（长期有效，交给要同步的设备）',
+                                style: TextStyle(
+                                    fontSize: MaoType.caption,
+                                    color: ac.textSecondary)),
+                            const SizedBox(height: 8),
+                            // 临时码（位数 SyncCode.tempCodeLength，有效期
+                            // SyncCode.tempCodeTtl；两处都引用常量，不写死数字）
+                            if (sync.tempCodeAlive)
+                              Row(
+                                children: [
+                                  Flexible(
+                                    flex: 2,
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      alignment: Alignment.centerLeft,
+                                      child: Text(
+                                        sync.tempCode,
+                                        style: TextStyle(
+                                            fontSize: 22,
+                                            fontWeight: FontWeight.bold,
+                                            letterSpacing: 4,
+                                            color: ac.accent),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      '临时码·${_tempCodeRemaining(sync.tempExpiry)}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontSize: MaoType.caption,
+                                          color: ac.textSecondary),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: sync.clearTempCode,
+                                    child: const Text('作废'),
+                                  ),
+                                ],
+                              )
+                            else
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: TextButton.icon(
+                                  onPressed: sync.generateTempCode,
+                                  icon: const Icon(Icons.pin, size: 18),
+                                  // 位数与有效期都取自 SyncCode（单一来源）——这里曾写死
+                                  // 「6 位」，t4 把长度提到 8 位后文案就失真了
+                                  label: Text('生成 ${SyncCode.tempCodeLength} 位'
+                                      '临时码（${SyncCode.tempCodeTtl.inMinutes} 分钟有效）'),
+                                ),
+                              ),
+                            // 对端码输入（窄屏换行，保证输入框完整宽度不被按钮挤压）
+                            Builder(builder: (context) {
+                              final peerField = TextField(
+                                controller: _peerCodeController,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: '对端识别码',
+                                  hintText: '粘贴长码或输入 '
+                                      '${SyncCode.tempCodeLength} 位临时码',
+                                  helperText: sync.paired
+                                      ? '已配对：${sync.peerCode.length > 8 ? '${sync.peerCode.substring(0, 8)}…' : sync.peerCode}'
+                                      : '未配对，不会自动同步',
+                                ),
+                              );
+                              final peerActions = Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  IconButton.filledTonal(
+                                    tooltip: '扫码配对',
+                                    icon: const Icon(Icons.qr_code_scanner,
+                                        size: 20),
+                                    onPressed: () => _scanToPair(sync),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () {
+                                      sync.applyPeerCode(
+                                          _peerCodeController.text);
+                                      _peerCodeController.clear();
+                                    },
+                                    child: const Text('配对'),
+                                  ),
+                                  if (sync.paired)
+                                    IconButton(
+                                      tooltip: '解除配对',
+                                      icon:
+                                          const Icon(Icons.link_off, size: 18),
+                                      onPressed: () {
+                                        sync.applyPeerCode('');
+                                        _peerCodeController.clear();
+                                      },
+                                    ),
+                                ],
+                              );
+                              if (MediaQuery.sizeOf(context).width < 420) {
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    peerField,
+                                    const SizedBox(height: 6),
+                                    peerActions,
+                                  ],
+                                );
+                              }
+                              return Row(
+                                children: [
+                                  Expanded(child: peerField),
+                                  const SizedBox(width: 8),
+                                  peerActions,
+                                ],
+                              );
+                            }),
+                            const SizedBox(height: 8),
+                            // 手动直连地址（UDP 发现被校园网/AP 隔离拦掉时的兜底）
+                            Builder(builder: (context) {
+                              final directField = TextField(
+                                controller: _directAddrController,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: '对端直连地址（可选）',
+                                  hintText: '例：192.168.1.8:51630',
+                                  helperText: sync.directAddressLabel != null
+                                      ? '当前直连：${sync.directAddressLabel}'
+                                      : '发现 0 台设备时可填对端二维码里显示的 IP:端口',
+                                ),
+                              );
+                              final directActions = Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  OutlinedButton(
+                                    onPressed: () {
+                                      final err = sync.setDirectAddress(
+                                          _directAddrController.text);
+                                      if (err != null) {
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(
+                                                SnackBar(content: Text(err)));
+                                      } else {
+                                        _directAddrController.clear();
+                                      }
+                                    },
+                                    child: const Text('设定'),
+                                  ),
+                                  if (sync.hasDirectPeer)
+                                    IconButton(
+                                      tooltip: '清除直连地址',
+                                      icon: const Icon(Icons.close, size: 18),
+                                      onPressed: () {
+                                        sync.setDirectAddress('');
+                                        _directAddrController.clear();
+                                      },
+                                    ),
+                                ],
+                              );
+                              if (MediaQuery.sizeOf(context).width < 420) {
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    directField,
+                                    const SizedBox(height: 6),
+                                    directActions,
+                                  ],
+                                );
+                              }
+                              return Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(child: directField),
+                                  const SizedBox(width: 8),
+                                  directActions,
+                                ],
+                              );
+                            }),
+                            const SizedBox(height: 4),
+                            // 同步范围：整库 / 仅题库
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              title: Text('只同步题库（分享给别人用）',
+                                  style: TextStyle(
+                                      fontSize: MaoType.body,
+                                      color: ac.textPrimary)),
+                              subtitle: Text(
+                                  '开启后只发题库与题目，不带刷题记录、错题与批注；'
+                                  '适合把题库分享给同学',
+                                  style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      color: ac.textSecondary)),
+                              value: sync.banksOnly,
+                              onChanged: sync.applyBanksOnly,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              sync.syncing
+                                  ? '同步中...'
+                                  : '已发现 ${sync.peers.length} 台设备'
+                                      '${sync.lastSyncAt != null ? ' · 上次同步 ${_fmtTime(sync.lastSyncAt)}' : ''}'
+                                      '${sync.statusMessage.isNotEmpty ? '\n${sync.statusMessage}' : ''}',
+                              style: TextStyle(
+                                  fontSize: MaoType.body,
+                                  color: ac.textSecondary,
+                                  height: 1.5),
+                            ),
+                            const SizedBox(height: 12),
+                            SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.tonalIcon(
+                                icon: sync.syncing
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2))
+                                    : const Icon(Icons.sync, size: 16),
+                                label: Text(sync.syncing ? '同步中...' : '立即同步',
+                                    style: const TextStyle(
+                                        fontSize: MaoType.body)),
+                                onPressed: sync.syncing ? null : _syncNow,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 假期模式（v1.0.2）
+                  Consumer<AppState>(
+                    builder: (context, appState, _) {
+                      final now = DateTime.now();
+                      return Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: ac.surfaceAlt,
+                          borderRadius:
+                              BorderRadius.circular(MaoRadius.control),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.beach_access,
+                                    color: ac.danger, size: 20),
+                                const SizedBox(width: 8),
+                                Text('寒暑假模式',
+                                    style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: MaoType.h3,
+                                        color: ac.textPrimary)),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            // v1.0.2 对齐里程碑：寒暑假模式说明文案
+                            Text(
+                              '作用：开启后暂停每日提醒、错题 FSRS 复习与答题练习，本周战绩日历自动标注假期区间；连击冻结，假期不刷题也不断卡。',
+                              style: TextStyle(
+                                  fontSize: MaoType.body,
+                                  color: ac.textSecondary,
+                                  height: 1.4),
+                            ),
+                            // v1.0.2 修复：提示默认区间为当前自然月，需按实际假期调整
+                            Text(
+                              '默认区间为当前自然月，请开启后按实际假期调整起止日期。',
+                              style: TextStyle(
+                                  fontSize: MaoType.caption,
+                                  color: ac.textSecondary.withOpacity(0.8)),
+                            ),
+                            const SizedBox(height: 8),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(
+                                  appState.vacationModeEnabled ? '已开启' : '已关闭',
+                                  style: TextStyle(
+                                      fontSize: MaoType.body,
+                                      color: ac.textPrimary)),
+                              value: appState.vacationModeEnabled,
+                              onChanged: (v) async {
+                                final now = DateTime.now();
+                                final start = appState.vacationStartDate ??
+                                    DateTime(now.year, now.month, 1);
+                                final end = appState.vacationEndDate ??
+                                    DateTime(now.year, now.month + 1, 0);
+                                await appState.setVacationMode(
+                                    enabled: v, start: start, end: end);
+                                // v1.0.2: 假期切换同步提醒启停
+                                await ReminderService.instance.syncSchedule();
+                              },
+                            ),
+                            if (appState.vacationModeEnabled) ...[
+                              // 起止日期联动：选开始上限=结束日，选结束下限=开始日。
+                              // v1.0.2 设计审查修复：选择范围收窄为前后 1 年
+                              // （此前 2000~2100 可产生 3.6 万个假期日期）
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: _DateField(
+                                      // v1.0.2 对齐里程碑：选择假期开始日期
+                                      label: '选择假期开始日期',
+                                      value: appState.vacationStartDate,
+                                      firstDate: DateTime(
+                                          now.year - 1, now.month, now.day),
+                                      lastDate: appState.vacationEndDate ??
+                                          DateTime(
+                                              now.year + 1, now.month, now.day),
+                                      onChanged: (d) =>
+                                          appState.setVacationMode(
+                                              enabled: true,
+                                              start: d,
+                                              end: appState.vacationEndDate),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: _DateField(
+                                      // v1.0.2 对齐里程碑：选择假期结束日期
+                                      label: '选择假期结束日期',
+                                      value: appState.vacationEndDate,
+                                      firstDate: appState.vacationStartDate ??
+                                          DateTime(
+                                              now.year - 1, now.month, now.day),
+                                      lastDate: DateTime(
+                                          now.year + 1, now.month, now.day),
+                                      onChanged: (d) =>
+                                          appState.setVacationMode(
+                                              enabled: true,
+                                              start: appState.vacationStartDate,
+                                              end: d),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 每日提醒（v1.0.2）
+                  Consumer<AppState>(
+                    builder: (context, appState, _) => Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: ac.surfaceAlt,
+                        borderRadius: BorderRadius.circular(MaoRadius.control),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(Icons.notifications_outlined,
+                                  color: ac.accent, size: 20),
+                              const SizedBox(width: 8),
+                              // v1.0.2 对齐里程碑：提醒与复习
+                              Text('提醒与复习',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: MaoType.h3,
+                                      color: ac.textPrimary)),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          // v1.0.2 对齐里程碑：到点会提醒你刷题打卡，保持连胜
+                          Text('到点会提醒你刷题打卡，保持连胜',
+                              style: TextStyle(
+                                  fontSize: MaoType.body,
+                                  color: ac.textSecondary)),
+                          const SizedBox(height: 8),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            key: const ValueKey('settings-reminder-switch'),
+                            title: Text(
+                                _notificationGranted == null
+                                    ? '正在检查通知权限…'
+                                    : appState.reminderEnabled &&
+                                            _notificationGranted!
+                                        ? '已开启'
+                                        : '已关闭',
                                 style: TextStyle(
                                     fontSize: MaoType.body,
-                                    color: ac.textPrimary),
+                                    color: ac.textPrimary)),
+                            value: appState.reminderEnabled &&
+                                _notificationGranted == true,
+                            onChanged: _reminderChanging ||
+                                    _notificationGranted == null
+                                ? null
+                                : _changeReminder,
+                          ),
+                          if (_reminderChanging) const Text('正在应用提醒设置…'),
+                          if (_reminderError != null)
+                            Text(_reminderError!,
+                                style: TextStyle(color: ac.danger)),
+                          if (_notificationGranted == false &&
+                              _reminderError == null)
+                            const Text('通知权限未开启，提醒不可用。请到系统设置允许通知权限。'),
+                          if (appState.reminderEnabled &&
+                              _notificationGranted == true)
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              leading: const Icon(Icons.schedule, size: 20),
+                              title: Text(
+                                '提醒时间：${_fmtTime(appState.reminderTime)}',
+                                style: const TextStyle(fontSize: MaoType.body),
                               ),
-                              value: _debugEnabled,
-                              onChanged: (v) {
-                                setState(() => _debugEnabled = v);
-                                if (v) {
-                                  DebugLogService.instance.enable();
-                                } else {
-                                  DebugLogService.instance.disable();
+                              trailing: const Icon(Icons.edit, size: 18),
+                              onTap: () async {
+                                final now = DateTime.now();
+                                final current = appState.reminderTime ??
+                                    DateTime(now.year, now.month, now.day, 20);
+                                final picked = await showTimePicker(
+                                  context: context,
+                                  initialTime: TimeOfDay.fromDateTime(current),
+                                );
+                                if (picked != null) {
+                                  await appState.setReminderSettings(
+                                      enabled: true,
+                                      time: DateTime(
+                                          current.year,
+                                          current.month,
+                                          current.day,
+                                          picked.hour,
+                                          picked.minute));
+                                  await ReminderService.instance.syncSchedule();
                                 }
+                              },
+                            ),
+                          const SizedBox(height: 4),
+                          // v1.0.2 对齐里程碑：测试通知
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              icon: const Icon(Icons.notifications_active,
+                                  size: 16),
+                              label: const Text('发送测试通知',
+                                  style: TextStyle(fontSize: MaoType.body)),
+                              onPressed: () async {
+                                // 先同步取 messenger，避免 await 之后跨异步使用 context
+                                final messenger = ScaffoldMessenger.of(context);
+                                // v1.0.2 修复：Android 13+ 先请求通知权限，再发测试通知
+                                await ReminderService.instance
+                                    .requestNotificationPermission();
+                                final sent = await ReminderService.instance
+                                    .sendTestNotification();
+                                if (!mounted) return;
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                      content: Text(sent
+                                          ? '测试通知已发送，下拉通知栏查看'
+                                          // v1.0.2 设计审查修复：按真实原因提示
+                                          : (Platform.isAndroid
+                                              ? '通知权限未开启，请到系统设置允许通知权限'
+                                              : '当前平台不支持发送测试通知'))),
+                                );
                               },
                             ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // v1.0.2 设计审查修复（简化保活）：移除无障碍保活
+                  // （过度保活 + 商店合规风险），保留电池优化豁免
+                  // （前台提醒服务不被系统激进清理）
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.battery_charging_full,
+                                color: ac.accent, size: 20),
+                            const SizedBox(width: 8),
+                            Text('电池优化',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.h3,
+                                    color: ac.textPrimary)),
+                            const Spacer(),
+                            Icon(
+                              _batteryIgnored
+                                  ? Icons.check_circle
+                                  : Icons.error_outline,
+                              size: 18,
+                              color: _batteryIgnored ? ac.accent : ac.danger,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _batteryIgnored ? '电池优化：已豁免' : '电池优化：未豁免',
+                          style: TextStyle(
+                              fontSize: MaoType.body,
+                              color: _batteryIgnored ? ac.accent : ac.danger),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '允许忽略电池优化，防止系统在后台清理每日提醒服务',
+                          style: TextStyle(
+                              fontSize: MaoType.body,
+                              color: ac.textSecondary,
+                              height: 1.4),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '若仍收不到提醒：最近任务中长按本应用并锁定',
+                          style: TextStyle(
+                              fontSize: MaoType.body,
+                              color: ac.textSecondary,
+                              height: 1.4),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                icon: const Icon(Icons.battery_alert, size: 16),
+                                label: Text(
+                                    _batteryIgnored ? '电池优化：已豁免' : '请求忽略电池优化',
+                                    style: const TextStyle(
+                                        fontSize: MaoType.caption)),
+                                onPressed: _batteryIgnored
+                                    ? null
+                                    : () async {
+                                        await KeepAliveService.instance
+                                            .requestIgnoreBatteryOptimizations();
+                                        await _loadKeepaliveStatus();
+                                      },
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 主题切换
+                  Text('主题外观',
+                      style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: MaoType.h3,
+                          color: ac.textPrimary)),
+                  const SizedBox(height: 8),
+                  Consumer<ThemeService>(
+                    builder: (context, themeService, _) => Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(children: [
+                          ...AppTheme.values.map((t) {
+                            final label = ThemeService.labelOf(t);
+                            // v1.0.2 UI 审查修复：主题选择行加三色预览
+                            // （导航/背景/强调），降低切换决策成本
+                            final previews = ThemeService.previewColorsOf(t);
+                            return RadioListTile<AppTheme>(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Row(
+                                children: [
+                                  ...previews.map((c) => Padding(
+                                        padding:
+                                            const EdgeInsets.only(right: 4),
+                                        child: Container(
+                                          width: 13,
+                                          height: 13,
+                                          decoration: BoxDecoration(
+                                            color: c,
+                                            borderRadius: MaoRadius.chipBorder,
+                                            border: Border.all(
+                                                color: ac.textPrimary
+                                                    .withOpacity(0.22),
+                                                width: 0.8),
+                                          ),
+                                        ),
+                                      )),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(label,
+                                            style: const TextStyle(
+                                                fontSize: MaoType.body,
+                                                fontWeight: FontWeight.w500)),
+                                        Text(ThemeService.descOf(t),
+                                            style: MaoType.microStyle.copyWith(
+                                                color: ac.textSecondary)),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              value: t,
+                              groupValue: themeService.current,
+                              onChanged: (v) => themeService.switchTo(v!),
+                            );
+                          }),
+                        ]),
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // v1.0.2 七项改进：深色模式（跟随系统/浅色/深色）
+                  Text('深色模式',
+                      style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: MaoType.h3,
+                          color: ac.textPrimary)),
+                  const SizedBox(height: 8),
+                  Consumer<ThemeService>(
+                    builder: (context, themeService, _) => Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(children: [
+                          for (final (mode, label) in [
+                            (ThemeMode.system, '跟随系统'),
+                            (ThemeMode.light, '浅色'),
+                            (ThemeMode.dark, '深色'),
+                          ])
+                            RadioListTile<ThemeMode>(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(label,
+                                  style:
+                                      const TextStyle(fontSize: MaoType.body)),
+                              value: mode,
+                              groupValue: themeService.themeMode,
+                              onChanged: (v) =>
+                                  themeService.switchThemeMode(v!),
+                            ),
+                        ]),
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 调试日志
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                      // v1.0.2 UI 审查修复：星际穿越等主题下卡片与页面背景
+                      // 对比微弱，加细边框分隔
+                      border: Border.all(color: ac.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.bug_report,
+                                color: ac.textSecondary, size: 20),
+                            const SizedBox(width: 8),
+                            Text('调试日志',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.h3,
+                                    color: ac.textPrimary)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '开启后记录 AI 渲染链路、答案提交等关键数据，帮助排查前端 Bug。',
+                          style: TextStyle(
+                              fontSize: MaoType.body, color: ac.textSecondary),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                  _debugEnabled ? '日志已开启' : '日志已关闭',
+                                  style: TextStyle(
+                                      fontSize: MaoType.body,
+                                      color: ac.textPrimary),
+                                ),
+                                value: _debugEnabled,
+                                onChanged: (v) {
+                                  setState(() => _debugEnabled = v);
+                                  if (v) {
+                                    DebugLogService.instance.enable();
+                                  } else {
+                                    DebugLogService.instance.disable();
+                                  }
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            OutlinedButton.icon(
                               icon: const Icon(Icons.file_download, size: 16),
-                              // v1.0.2 UI 审查修复：短文案 + 单行 + 紧凑，
-                              // 原"导出日志文件"在窄按钮内换行两行
                               label: const Text('导出日志',
                                   maxLines: 1,
                                   softWrap: false,
                                   style: TextStyle(fontSize: MaoType.body)),
                               style: OutlinedButton.styleFrom(
                                 padding:
-                                    const EdgeInsets.symmetric(horizontal: 6),
+                                    const EdgeInsets.symmetric(horizontal: 10),
                                 visualDensity: VisualDensity.compact,
                               ),
                               onPressed: () async {
@@ -1972,197 +2881,302 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 }
                               },
                             ),
-                          ),
-                          const SizedBox(width: 10),
-                          OutlinedButton.icon(
-                            icon: const Icon(Icons.delete_outline, size: 16),
-                            label: const Text('清空',
-                                style: TextStyle(fontSize: MaoType.body)),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: ac.danger,
-                            ),
-                            onPressed: () {
-                              DebugLogService.instance.clear();
-                              if (mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: const Text('日志已清空'),
-                                    backgroundColor: ac.textSecondary,
-                                  ),
-                                );
-                              }
-                            },
-                          ),
-                          const SizedBox(width: 10),
-                          OutlinedButton.icon(
-                            icon: const Icon(Icons.share, size: 16),
-                            label: const Text('分享',
-                                style: TextStyle(fontSize: MaoType.body)),
-                            style: OutlinedButton.styleFrom(
-                                foregroundColor: ac.accent),
-                            onPressed: () async {
-                              // 先同步取 messenger，避免 await 之后跨异步使用 context
-                              final messenger = ScaffoldMessenger.of(context);
-                              try {
-                                if (!DebugLogService.instance.enabled) {
-                                  DebugLogService.instance.enable();
-                                }
-                                final file = await DebugLogService.instance
-                                    .exportToFile();
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.delete_outline, size: 16),
+                              label: const Text('清空',
+                                  style: TextStyle(fontSize: MaoType.body)),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: ac.danger,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () {
+                                DebugLogService.instance.clear();
                                 if (mounted) {
-                                  await Share.shareXFiles(
-                                    [XFile(file.path)],
-                                    subject: '猫卷调试日志',
-                                  );
-                                }
-                              } catch (e) {
-                                if (mounted) {
-                                  messenger.showSnackBar(
+                                  ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(
-                                        content: Text('分享失败: $e'),
-                                        backgroundColor: ac.danger),
+                                      content: const Text('日志已清空'),
+                                      backgroundColor: ac.textSecondary,
+                                    ),
                                   );
                                 }
-                              }
-                            },
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 24),
-
-                // 使用说明
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('使用说明',
-                          style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: MaoType.h3,
-                              color: ac.textPrimary)),
-                      const SizedBox(height: 12),
-                      _HelpItem(
-                        icon: Icons.lock_outline,
-                        text: 'API Key 仅保存在本地，不会上传到任何服务器',
-                        ac: ac,
-                      ),
-                      _HelpItem(
-                        icon: Icons.shield_outlined,
-                        // v1.0.2 设计审查修复：如实说明保护强度（本地混淆存储，非强加密）
-                        text: 'API Key 本地混淆存储（防随手翻看，非强加密保护）',
-                        ac: ac,
-                      ),
-                      _HelpItem(
-                        icon: Icons.cached,
-                        text: 'AI 解析结果会本地缓存，同一道题不会重复消耗 Token',
-                        ac: ac,
-                      ),
-                      _HelpItem(
-                        icon: Icons.file_present,
-                        text: '支持导入 DOC/DOCX 格式题库文件，自动识别题目和选项',
-                        ac: ac,
-                      ),
-                      _HelpItem(
-                        icon: Icons.phone_android,
-                        // v1.0.2 只做 Android 端（Windows 平台工程已移除）
-                        text: '支持 Android 端使用',
-                        ac: ac,
-                      ),
-                    ],
-                  ),
-                ),
-
-                // 数据库备份（2026-10-08：从开发者选项移入普通设置——整库备份/恢复
-                // 是常规数据管理能力，不该藏在开发者模式里）
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: ac.surfaceAlt,
-                    borderRadius: BorderRadius.circular(MaoRadius.control),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.backup_outlined,
-                              color: ac.accent, size: 20),
-                          const SizedBox(width: 8),
-                          Text('数据库备份',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: MaoType.h3,
-                                  color: ac.textPrimary)),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '整库备份与恢复：换机、重装或留档时使用。'
-                        '备份包含题库、刷题记录、错题与批注；导出时可选是否包含 API Key。',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            color: ac.textSecondary,
-                            height: 1.4),
-                      ),
-                      const SizedBox(height: 12),
-                      MJButton(
-                        label: '打开备份与恢复',
-                        expand: true,
-                        onPressed: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => const BackupScreen()),
+                              },
+                            ),
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.share, size: 16),
+                              label: const Text('分享',
+                                  style: TextStyle(fontSize: MaoType.body)),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: ac.accent,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () async {
+                                // 先同步取 messenger，避免 await 之后跨异步使用 context
+                                final messenger = ScaffoldMessenger.of(context);
+                                try {
+                                  if (!DebugLogService.instance.enabled) {
+                                    DebugLogService.instance.enable();
+                                  }
+                                  final file = await DebugLogService.instance
+                                      .exportToFile();
+                                  if (mounted) {
+                                    await Share.shareXFiles(
+                                      [XFile(file.path)],
+                                      subject: '猫卷调试日志',
+                                    );
+                                  }
+                                } catch (e) {
+                                  if (mounted) {
+                                    messenger.showSnackBar(
+                                      SnackBar(
+                                          content: Text('分享失败: $e'),
+                                          backgroundColor: ac.danger),
+                                    );
+                                  }
+                                }
+                              },
+                            ),
+                          ],
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ];
-              // 按分组过滤：非 all 时只保留该组的 sections（索引表见 SettingsGroup.indices）
-              final sections = widget.group == SettingsGroup.all
-                  ? allSections
-                  : [for (final i in widget.group.indices) allSections[i]];
-              // 窄屏：单列（原设计）；宽屏：分组交错分左右两列并排（近似平衡）
-              if (!isWideLayout(context)) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: sections,
-                );
-              }
-              final left = <Widget>[];
-              final right = <Widget>[];
-              for (var i = 0; i < sections.length; i++) {
-                (i.isEven ? left : right).add(sections[i]);
-              }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: left,
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 16),
-                  Expanded(
+
+                  const SizedBox(height: 24),
+
+                  // 使用说明
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: right,
+                      children: [
+                        Text('使用说明',
+                            style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: MaoType.h3,
+                                color: ac.textPrimary)),
+                        const SizedBox(height: 12),
+                        _HelpItem(
+                          icon: Icons.lock_outline,
+                          text: 'API Key 仅保存在本地，不会上传到任何服务器',
+                          ac: ac,
+                        ),
+                        _HelpItem(
+                          icon: Icons.shield_outlined,
+                          // v1.0.2 设计审查修复：如实说明保护强度（本地混淆存储，非强加密）
+                          text: 'API Key 本地混淆存储（防随手翻看，非强加密保护）',
+                          ac: ac,
+                        ),
+                        _HelpItem(
+                          icon: Icons.cached,
+                          text: 'AI 解析结果会本地缓存，同一道题不会重复消耗 Token',
+                          ac: ac,
+                        ),
+                        _HelpItem(
+                          icon: Icons.file_present,
+                          text: '支持导入 DOC/DOCX 格式题库文件，自动识别题目和选项',
+                          ac: ac,
+                        ),
+                        _HelpItem(
+                          icon: Icons.phone_android,
+                          // v1.0.2 只做 Android 端（Windows 平台工程已移除）
+                          text: '支持 Android 与 Windows 桌面端，并支持局域网同步',
+                          ac: ac,
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  // 数据库备份（2026-10-08：从开发者选项移入普通设置——整库备份/恢复
+                  // 是常规数据管理能力，不该藏在开发者模式里）
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(MaoRadius.control),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.backup_outlined,
+                                color: ac.accent, size: 20),
+                            const SizedBox(width: 8),
+                            Text('数据库备份',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.h3,
+                                    color: ac.textPrimary)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '整库备份与恢复：换机、重装或留档时使用。'
+                          '备份包含题库、刷题记录、错题与批注；导出时可选是否包含 API Key。',
+                          style: TextStyle(
+                              fontSize: MaoType.body,
+                              color: ac.textSecondary,
+                              height: 1.4),
+                        ),
+                        const SizedBox(height: 12),
+                        MJButton(
+                          label: '打开备份与恢复',
+                          expand: true,
+                          onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => const BackupScreen()),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  // 索引 32..35：界面风格（瑞士精密 / 温暖纸品独立切换）
+                  const SizedBox(height: 16),
+                  Text('界面风格',
+                      style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: MaoType.h3,
+                          color: ac.textPrimary)),
+                  const SizedBox(height: 8),
+                  Consumer<ThemeService>(
+                    builder: (context, themeService, _) => Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(children: [
+                          for (final style in AppUiStyle.values)
+                            RadioListTile<AppUiStyle>(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(ThemeService.styleLabelOf(style),
+                                      style: const TextStyle(
+                                          fontSize: MaoType.body,
+                                          fontWeight: FontWeight.w500)),
+                                  const SizedBox(height: 2),
+                                  Text(ThemeService.styleDescOf(style),
+                                      style: MaoType.microStyle.copyWith(
+                                          color: ac.textSecondary)),
+                                ],
+                              ),
+                              value: style,
+                              groupValue: themeService.uiStyle,
+                              secondary: switch (style) {
+                                AppUiStyle.swiss => Container(
+                                    width: 14,
+                                    height: 14,
+                                    color: ac.accent,
+                                  ),
+                                AppUiStyle.warmPaper =>
+                                  MJLogo(size: 18, color: ac.accent),
+                                AppUiStyle.telemetry =>
+                                  const TelemetryBrandMark(size: 18),
+                              },
+                              onChanged: (v) => themeService.switchUiStyle(v!),
+                            ),
+                        ]),
+                      ),
+                    ),
+                  ),
+                ];
+                // 按分组过滤：非 all 时只保留该组的 sections（索引表见 SettingsGroup.indices）
+                final sections = _group == SettingsGroup.all
+                    ? allSections
+                    : [for (final i in _group.indices) allSections[i]];
+                final contentWidth =
+                    wide ? constraints.maxWidth - 220 : constraints.maxWidth;
+                final twoColumns = contentWidth >= 900;
+                if (!twoColumns) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: sections,
+                  );
+                }
+                final contentCards = <Widget>[];
+                final saveActions = <Widget>[];
+                for (var i = 0; i < sections.length; i++) {
+                  final section = sections[i];
+                  if (section is SizedBox && section.width == double.infinity) {
+                    saveActions.add(section);
+                    continue;
+                  }
+                  if (section is SizedBox) continue;
+                  // 标题 + 间距 + 卡片必须作为一组进入同一列，
+                  // 否则宽屏分列会把「主题外观」标题和选项卡拆到两边。
+                  if (section is Text &&
+                      i + 2 < sections.length &&
+                      sections[i + 1] is SizedBox &&
+                      (sections[i + 1] as SizedBox).width == null) {
+                    contentCards.add(Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [section, sections[i + 1], sections[i + 2]],
+                    ));
+                    i += 2;
+                    continue;
+                  }
+                  contentCards.add(section);
+                }
+                final left = <Widget>[];
+                final right = <Widget>[];
+                for (var i = 0; i < contentCards.length; i++) {
+                  final card = Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: contentCards[i],
+                  );
+                  (i.isEven ? left : right).add(card);
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(child: Column(children: left)),
+                        const SizedBox(width: 16),
+                        Expanded(child: Column(children: right)),
+                      ],
+                    ),
+                    ...saveActions,
+                  ],
+                );
+              }),
+            );
+            if (!wide) return content;
+            return SizedBox(
+              width: constraints.maxWidth,
+              height: constraints.maxHeight,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _SettingsRail(
+                    active: _group,
+                    onSelect: (group) => setState(() => _group = group),
+                  ),
+                  const SizedBox(width: 32),
+                  Expanded(
+                    child: MJSwitchFade(
+                      switchKey: _group,
+                      animateSize: false,
+                      slideDistance: 10,
+                      duration: MaoMotion.contentSwap,
+                      child: content,
                     ),
                   ),
                 ],
-              );
-            }),
-          ),
+              ),
+            );
+          }),
         ),
       ),
     );
@@ -2262,18 +3276,41 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
   }
 
-  /// 扫码配对：扫到后保存识别码，若带地址则立刻同步一次
+  /// 扫码配对：扫到后先弹窗确认对端设备名与局域网地址，确认后才保存识别码并同步
   Future<void> _scanToPair(SyncEngine sync) async {
     final payload = await Navigator.push<SyncPairPayload>(
       context,
       MaterialPageRoute(builder: (_) => const SyncScanScreen()),
     );
     if (!mounted || payload == null) return;
+    final peerLabel =
+        payload.deviceName.isEmpty ? '对端设备' : payload.deviceName;
+    final addrLine = payload.hasAddress
+        ? '\n地址：${payload.ip}:${payload.port}'
+        : '\n（未附带局域网地址，将等待局域网自动发现）';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认配对设备'),
+        content: Text('确定与「$peerLabel」配对并同步数据吗？$addrLine'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认配对'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
     final ok = await sync.pairFromScan(payload);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text(ok
-          ? '已与「${payload.deviceName.isEmpty ? '对端设备' : payload.deviceName}」配对'
+          ? '已与「$peerLabel」配对'
           : '已保存识别码，但首次同步失败：${sync.statusMessage}'),
     ));
   }
@@ -2292,23 +3329,30 @@ class _SettingsScreenState extends State<SettingsScreen>
     } catch (e) {
       if (!mounted) return;
       messenger.showSnackBar(
-        SnackBar(content: Text('同步服务启动失败：$e')),
+        SnackBar(
+          content: Text(SyncErrorCode.unknown.format('同步服务启动失败：$e')),
+          backgroundColor: errorColor,
+        ),
       );
       return;
     }
-    if (engine.peers.isEmpty) {
+    if (engine.peers.isEmpty && !engine.hasDirectPeer) {
       messenger.showSnackBar(
-        const SnackBar(
-            content: Text('未发现其他设备：请确认双方接入同一局域网，'
-                '且对端应用正在前台运行')),
+        SnackBar(
+          content: Text(SyncErrorCode.noPeerFound.format()),
+          backgroundColor: errorColor,
+        ),
       );
       return;
     }
     final (tried, ok) = await engine.manualSync();
     if (!mounted) return;
+    final detail = engine.statusMessage.isNotEmpty
+        ? engine.statusMessage
+        : SyncErrorCode.unknown.format();
     messenger.showSnackBar(
       SnackBar(
-        content: Text(ok > 0 ? '同步完成：$ok/$tried 台设备成功' : '同步失败：请检查对端应用是否在前台运行'),
+        content: Text(ok > 0 ? '同步完成：$ok/$tried 台设备成功' : detail),
         backgroundColor: ok > 0 ? null : errorColor,
       ),
     );
@@ -2361,7 +3405,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     // 先同步取 messenger 与三次色，避免多次 await 之后跨异步使用 context
     final messenger = ScaffoldMessenger.of(context);
     final tertiaryColor = Theme.of(context).colorScheme.tertiary;
-    final questions = await appState.getUntaggedErrorQuestions();
+    final questions = await appState.getUntaggedQuestions();
     if (!mounted || questions.isEmpty) return;
     final applied = await showDialog<({int applied, int skipped})>(
       context: context,
@@ -2410,7 +3454,21 @@ class _TaggingDialogState extends State<_TaggingDialog> {
   bool _applying = false;
   bool _cancelled = false;
   Completer<void>? _resumeCompleter;
-  final List<(Question, String)> _labels = [];
+  final List<(Question, String, bool)> _labels = [];
+
+  static bool _isTagError(String kp) =>
+      kp.isEmpty ||
+      kp.startsWith('AI请求失败') ||
+      kp.startsWith('AI服务返回错误') ||
+      kp.startsWith('AI解析生成失败');
+
+  void _completeResumeIfPending() {
+    final c = _resumeCompleter;
+    _resumeCompleter = null;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
+  }
 
   @override
   void initState() {
@@ -2418,29 +3476,47 @@ class _TaggingDialogState extends State<_TaggingDialog> {
     _run();
   }
 
+  @override
+  void dispose() {
+    _cancelled = true;
+    _completeResumeIfPending();
+    super.dispose();
+  }
+
   Future<void> _run() async {
-    for (final q in widget.questions) {
-      if (_cancelled) break;
-      while (_paused) {
-        final c = _resumeCompleter;
-        if (c == null) break;
-        await c.future;
+    try {
+      for (final q in widget.questions) {
+        if (_cancelled) break;
+        while (_paused) {
+          final c = _resumeCompleter;
+          if (c == null) break;
+          await c.future;
+        }
+        if (_cancelled) break;
+        String kp;
+        bool failed;
+        try {
+          kp = await widget.ai.tagKnowledgePoint(q);
+          failed = _isTagError(kp);
+        } catch (e) {
+          kp = 'AI请求失败';
+          failed = true;
+        }
+        if (_cancelled) break;
+        _labels.add((q, kp, failed));
+        if (mounted) setState(() => _done++);
       }
-      if (_cancelled) break;
-      final kp = await widget.ai.tagKnowledgePoint(q);
-      if (_cancelled) break;
-      _labels.add((q, kp));
-      if (mounted) setState(() => _done++);
+    } finally {
+      if (mounted) {
+        setState(() => _finished = true);
+      }
     }
-    if (!mounted) return;
-    setState(() => _finished = true);
   }
 
   void _togglePause() {
     if (_paused) {
-      final c = _resumeCompleter;
       setState(() => _paused = false);
-      c?.complete();
+      _completeResumeIfPending();
     } else {
       _resumeCompleter = Completer<void>();
       setState(() => _paused = true);
@@ -2450,9 +3526,10 @@ class _TaggingDialogState extends State<_TaggingDialog> {
   Future<void> _apply() async {
     setState(() => _applying = true);
     var skipped = 0;
-    for (final (q, kp) in _labels) {
-      if (kp.startsWith('AI')) {
-        // v1.0.2 修复：失败标记（AI请求失败 等）不写入知识点，避免污染错题本统计
+    for (final (q, kp, failed) in _labels) {
+      if (failed) {
+        // 失败标记（AI请求失败/AI服务返回错误/AI解析生成失败）不写入知识点；
+        // 合法的 "AI 伦理" / "AI 算法" 等知识点照常写入。
         skipped++;
         continue;
       }
@@ -2474,7 +3551,7 @@ class _TaggingDialogState extends State<_TaggingDialog> {
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         _cancelled = true;
-        _resumeCompleter?.complete();
+        _completeResumeIfPending();
         Navigator.pop(context, (applied: 0, skipped: 0));
       },
       child: AlertDialog(
@@ -2490,8 +3567,7 @@ class _TaggingDialogState extends State<_TaggingDialog> {
               ? ListView.builder(
                   itemCount: _labels.length,
                   itemBuilder: (context, i) {
-                    final (q, kp) = _labels[i];
-                    final failed = kp.startsWith('AI');
+                    final (q, kp, failed) = _labels[i];
                     return ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
@@ -2548,7 +3624,7 @@ class _TaggingDialogState extends State<_TaggingDialog> {
                 TextButton(
                   onPressed: () {
                     _cancelled = true;
-                    _resumeCompleter?.complete();
+                    _completeResumeIfPending();
                     Navigator.pop(context, (applied: 0, skipped: 0));
                   },
                   child: const Text('取消'),
@@ -2584,9 +3660,12 @@ class _DateField extends StatelessWidget {
     return InkWell(
       borderRadius: BorderRadius.circular(MaoRadius.small),
       onTap: () async {
+        var init = value ?? DateTime.now();
+        if (init.isBefore(firstDate)) init = firstDate;
+        if (init.isAfter(lastDate)) init = lastDate;
         final picked = await showDatePicker(
           context: context,
-          initialDate: value ?? DateTime.now(),
+          initialDate: init,
           firstDate: firstDate,
           lastDate: lastDate,
           helpText: label,
@@ -2603,11 +3682,15 @@ class _DateField extends StatelessWidget {
           children: [
             Icon(Icons.calendar_today, size: 14, color: ac.accent),
             const SizedBox(width: 8),
-            Text(
-              value == null
-                  ? label
-                  : '${value!.year}-${value!.month.toString().padLeft(2, '0')}-${value!.day.toString().padLeft(2, '0')}',
-              style: TextStyle(fontSize: MaoType.body, color: ac.textPrimary),
+            Expanded(
+              child: Text(
+                value == null
+                    ? label
+                    : '${value!.year}-${value!.month.toString().padLeft(2, '0')}-${value!.day.toString().padLeft(2, '0')}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: MaoType.body, color: ac.textPrimary),
+              ),
             ),
           ],
         ),

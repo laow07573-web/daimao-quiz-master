@@ -1,15 +1,19 @@
 package com.flashcard.app;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import androidx.core.content.FileProvider;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
+import java.io.File;
 import java.security.MessageDigest;
 
 public class MainActivity extends FlutterActivity {
@@ -17,7 +21,13 @@ public class MainActivity extends FlutterActivity {
     private static final String KEEPALIVE_CHANNEL = "com.flashcard.app/keepalive";
     private static final String NOTIFICATION_CHANNEL = "com.flashcard.app/notification";
     private static final String SYNC_CHANNEL = "com.flashcard.app/sync";
+    private static final String CAMERA_CHANNEL = "com.flashcard.app/camera";
     private static final int REQ_NOTIFICATION_PERMISSION = 2001;
+    private static final int REQ_CAPTURE_PHOTO = 2002;
+    private static final int REQ_CAMERA_PERMISSION = 2003;
+
+    private MethodChannel.Result pendingCameraResult;
+    private File pendingCaptureFile;
 
     // 局域网同步（v11）：Wi-Fi 默认丢弃广播/多播 UDP 包，
     // 持有 MulticastLock 才能收到对端发现信标（需 CHANGE_WIFI_MULTICAST_STATE）
@@ -32,16 +42,29 @@ public class MainActivity extends FlutterActivity {
             .setMethodCallHandler((call, result) -> {
                 if (call.method.equals("getSignatureHash")) {
                     try {
-                        android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(
-                                getPackageName(),
-                                android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
                         android.content.pm.Signature sig;
-                        if (info.signingInfo != null
-                                && info.signingInfo.getApkContentsSigners() != null
-                                && info.signingInfo.getApkContentsSigners().length > 0) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(
+                                    getPackageName(),
+                                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+                            if (info.signingInfo == null
+                                    || info.signingInfo.hasMultipleSigners()
+                                    || info.signingInfo.getApkContentsSigners() == null
+                                    || info.signingInfo.getApkContentsSigners().length == 0) {
+                                result.error("SIG_ERROR", "Missing or multiple signing certificates", null);
+                                return;
+                            }
                             // API 28+ 推荐：APK contents signer（v2/v3 签名真实证书）
                             sig = info.signingInfo.getApkContentsSigners()[0];
                         } else {
+                            @SuppressWarnings("deprecation")
+                            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(
+                                    getPackageName(),
+                                    android.content.pm.PackageManager.GET_SIGNATURES);
+                            if (info.signatures == null || info.signatures.length != 1) {
+                                result.error("SIG_ERROR", "Missing or multiple legacy signatures", null);
+                                return;
+                            }
                             sig = info.signatures[0];
                         }
                         MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -63,7 +86,7 @@ public class MainActivity extends FlutterActivity {
             .setMethodCallHandler((call, result) -> {
                 if (call.method.equals("isIgnoringBatteryOptimizations")) {
                     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                    result.success(pm.isIgnoringBatteryOptimizations(getPackageName()));
+                    result.success(pm != null && pm.isIgnoringBatteryOptimizations(getPackageName()));
                 } else if (call.method.equals("requestIgnoreBatteryOptimizations")) {
                     try {
                         Intent intent = new Intent(
@@ -117,6 +140,10 @@ public class MainActivity extends FlutterActivity {
                     try {
                         android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
                                 getApplicationContext().getSystemService(WIFI_SERVICE);
+                        if (wm == null) {
+                            result.error("MULTICAST_ERROR", "WifiManager unavailable", null);
+                            return;
+                        }
                         if (multicastLock == null) {
                             multicastLock = wm.createMulticastLock("flashcard_sync");
                             multicastLock.setReferenceCounted(false);
@@ -141,5 +168,132 @@ public class MainActivity extends FlutterActivity {
                     result.notImplemented();
                 }
             });
+
+        // 多模态作答：调用系统相机拍摄纸质草稿（FileProvider 临时文件，拍完由 Dart 压缩并删除）
+        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), CAMERA_CHANNEL)
+            .setMethodCallHandler((call, result) -> {
+                if (call.method.equals("capturePhoto")) {
+                    if (pendingCameraResult != null) {
+                        result.error("BUSY", "相机请求正在进行中", null);
+                        return;
+                    }
+                    pendingCameraResult = result;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                            && checkSelfPermission(Manifest.permission.CAMERA)
+                                    != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(
+                                new String[]{Manifest.permission.CAMERA},
+                                REQ_CAMERA_PERMISSION);
+                        return;
+                    }
+                    launchCameraCapture();
+                } else {
+                    result.notImplemented();
+                }
+            });
+    }
+
+    private void launchCameraCapture() {
+        try {
+            File dir = new File(getCacheDir(), "captures");
+            if (!dir.exists() && !dir.mkdirs()) {
+                finishCameraResult(null);
+                return;
+            }
+            pendingCaptureFile = new File(dir, "cap_" + System.currentTimeMillis() + ".jpg");
+            Uri uri = FileProvider.getUriForFile(
+                    this,
+                    getPackageName() + ".captureprovider",
+                    pendingCaptureFile);
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (intent.resolveActivity(getPackageManager()) == null) {
+                cleanupCaptureFile();
+                finishCameraResult(null);
+                return;
+            }
+            startActivityForResult(intent, REQ_CAPTURE_PHOTO);
+        } catch (Exception e) {
+            cleanupCaptureFile();
+            finishCameraResultError("CAMERA_ERROR", e.getMessage());
+        }
+    }
+
+    private void cleanupCaptureFile() {
+        if (pendingCaptureFile != null) {
+            try {
+                if (pendingCaptureFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    pendingCaptureFile.delete();
+                }
+            } catch (Exception ignored) {
+            }
+            pendingCaptureFile = null;
+        }
+    }
+
+    private void finishCameraResult(String path) {
+        MethodChannel.Result r = pendingCameraResult;
+        pendingCameraResult = null;
+        if (r != null) {
+            r.success(path);
+        }
+    }
+
+    private void finishCameraResultError(String code, String message) {
+        MethodChannel.Result r = pendingCameraResult;
+        pendingCameraResult = null;
+        if (r != null) {
+            r.error(code, message, null);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA_PERMISSION) {
+            if (grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchCameraCapture();
+            } else {
+                finishCameraResult(null);
+            }
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_CAPTURE_PHOTO) {
+            if (resultCode == Activity.RESULT_OK
+                    && pendingCaptureFile != null
+                    && pendingCaptureFile.exists()
+                    && pendingCaptureFile.length() > 0) {
+                String path = pendingCaptureFile.getAbsolutePath();
+                pendingCaptureFile = null;
+                finishCameraResult(path);
+            } else {
+                cleanupCaptureFile();
+                finishCameraResult(null);
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cleanupCaptureFile();
+        finishCameraResult(null);
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        multicastLock = null;
+        super.onDestroy();
     }
 }

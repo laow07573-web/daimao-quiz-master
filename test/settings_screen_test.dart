@@ -34,7 +34,6 @@ class FakeSettingsState extends AppState {
 
   @override
   Future<double?> fetchAIBalance() async => null;
-  @override
   Future<int> getUntaggedErrorCount() async => 0;
 }
 
@@ -81,6 +80,14 @@ class FailingSync extends ChangeNotifier implements SyncEngine {
   @override
   bool get banksOnly => false;
   @override
+  bool get hasDirectPeer => false;
+  @override
+  String? get directAddressLabel => null;
+  @override
+  SyncErrorCode? get lastErrorCode => null;
+  @override
+  String? setDirectAddress(String raw, {String name = ''}) => null;
+  @override
   void applyPeerCode(String raw) {}
   @override
   void generateTempCode() {}
@@ -107,8 +114,10 @@ class FakeReminderActions extends SettingsReminderActions {
 
 void main() {
   Future<void> showSettings(WidgetTester tester, FakeSettingsState app,
-      FailingSync sync, FakeReminderActions reminder) async {
-    tester.view.physicalSize = const Size(1000, 2200);
+      FailingSync sync, FakeReminderActions reminder,
+      {SettingsGroup group = SettingsGroup.sync,
+      Size size = const Size(1000, 2200)}) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -120,7 +129,7 @@ void main() {
       ],
       child: MaterialApp(
           home: SettingsScreen(
-        group: SettingsGroup.sync,
+        group: group,
         reminderActions: reminder,
       )),
     ));
@@ -192,5 +201,35 @@ void main() {
             .value,
         isFalse);
     expect(find.textContaining('提醒不可用'), findsOneWidget);
+  });
+
+  testWidgets('typing a text field makes back ask before discarding',
+      (tester) async {
+    final app = FakeSettingsState();
+    await showSettings(tester, app, FailingSync(), FakeReminderActions(),
+        group: SettingsGroup.ai);
+    await tester.enterText(find.byType(TextField).first, 'sk-typed-not-saved');
+    await tester.pump();
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('有未保存的设置修改'), findsOneWidget);
+
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
+    expect(find.text('有未保存的设置修改'), findsNothing);
+  });
+
+  testWidgets('wide settings keeps section rail and reading column',
+      (tester) async {
+    final app = FakeSettingsState();
+    await showSettings(tester, app, FailingSync(), FakeReminderActions(),
+        group: SettingsGroup.ai, size: const Size(1920, 1080));
+
+    final scroll = find.byType(SingleChildScrollView).last;
+    expect(find.text('SETTINGS'), findsOneWidget);
+    expect(find.text('AI 接口'), findsWidgets);
+    expect(tester.getSize(scroll).width, greaterThan(700));
+    expect(tester.getCenter(scroll).dx, greaterThan(900));
   });
 }

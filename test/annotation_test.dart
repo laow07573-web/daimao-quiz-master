@@ -185,7 +185,7 @@ void main() {
       expect(cols, contains('device_id'));
       final version = await db.rawQuery('PRAGMA user_version');
       // 版本号随 schema 抬头（v12 题目配图）；本用例钉的是「新装库即当前版本」
-      expect(version.first.values.first, 12);
+      expect(version.first.values.first, 13);
     });
   });
 }

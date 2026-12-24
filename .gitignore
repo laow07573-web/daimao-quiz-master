@@ -80,3 +80,6 @@ docs/ui_new/
 
 # 宣传视频成片是发布产物（同安装包），生成器入库、成片不入库
 site/assets/promo.mp4
+
+# 宣传片 golden 比对失败产物（每次跑都会重新生成）
+marketing/app_shots/failures/

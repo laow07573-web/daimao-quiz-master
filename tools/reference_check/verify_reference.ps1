@@ -7,10 +7,17 @@ $ErrorActionPreference = 'Continue'
 # 项目根 = 本脚本（tools\reference_check\）上三级
 $ROOT = (Resolve-Path (Join-Path (Split-Path -Parent $PSCommandPath) '..\..')).Path
 $REF   = Join-Path $ROOT 'reference'
-$DART  = 'D:\dev\flutter\bin\cache\dart-sdk\bin\dart.exe'
-$JAVA  = 'D:\dev\jdk21\bin\java.exe'
-$SDK   = 'D:\dev\Android\Sdk'
+# 工具链路径统一解析：不再写死本机绝对路径（解析顺序与缺失时的报错见 tools\toolchain_paths.ps1）
+. (Join-Path $PSScriptRoot '..\toolchain_paths.ps1')
+$DART  = Resolve-MaoJuanDart
+$JAVA  = Resolve-MaoJuanJava
+$SDK   = Resolve-MaoJuanAndroidSdk
 $APKANALYZER_JAR = Join-Path $SDK 'cmdline-tools\latest\lib\apkanalyzer-classpath.jar'
+if (-not (Test-Path $APKANALYZER_JAR)) {
+    Write-Output "[ERROR] 找不到 apkanalyzer-classpath.jar：$APKANALYZER_JAR"
+    Write-Output '        需要 Android SDK 的 cmdline-tools（latest）：sdkmanager "cmdline-tools;latest"'
+    exit 1
+}
 $WORK  = Join-Path $env:TEMP ("refcheck_" + [System.IO.Path]::GetRandomFileName())
 
 if ([string]::IsNullOrWhiteSpace($ApkPath)) {

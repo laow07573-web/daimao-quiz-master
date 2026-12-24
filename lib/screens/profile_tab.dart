@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../services/app_state.dart';
+import '../services/database_service.dart';
+import '../services/stats_service.dart';
 import '../services/theme_service.dart';
 import '../utils/app_constants.dart';
 import '../utils/design_tokens.dart';
@@ -12,13 +14,15 @@ import '../widgets/guide/guide_steps.dart';
 import '../widgets/kit/mj_kit.dart';
 import '../widgets/kit/mj_logo.dart';
 import '../widgets/mao_quote_tappable.dart';
+import 'backup_screen.dart';
 import 'developer_options_screen.dart';
+import 'guide_hub_screen.dart';
+import 'notes_hub_screen.dart';
 import 'settings_hub_screen.dart';
 
 /// 我的页（Mao Des 2.0 · 精密暗色）
 ///
-/// 问候卡（平坦面板 + 左侧强调条）+ 入口列表 + 产品定位卡。
-/// 与首页语言一致：层级靠发丝描边与明度差，不用大色块与阴影。
+/// 精简后的单行实用入口 + 右侧实时状态徽标 + 本机数据 + 底部版本号页脚。
 class ProfileTab extends StatefulWidget {
   const ProfileTab({super.key});
 
@@ -27,60 +31,112 @@ class ProfileTab extends StatefulWidget {
 }
 
 class _ProfileTabState extends State<ProfileTab> {
-  // v1.0.2 设计审查修复：问候语逻辑收敛到 format_utils.greetingNow
   String get _greeting => greetingNow();
+  int _noteCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadNoteCount());
+  }
+
+  Future<void> _loadNoteCount() async {
+    if (!mounted) return;
+    try {
+      final count = await context.read<AppState>().getQuestionNoteCount();
+      if (!mounted) return;
+      setState(() => _noteCount = count);
+    } catch (e, st) {
+      if (DatabaseService.isDatabaseClosedError(e)) return;
+      Error.throwWithStackTrace(e, st);
+    }
+  }
+
+  Future<void> _open(Widget page) async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+    if (mounted) _loadNoteCount();
+  }
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final nickname = context.watch<AppState>().settings.nickname;
-    // v1.0.3 宽屏重设计：入口卡片提取为列表，窄屏纵列 / 宽屏三列并排
-    final entries = [
+    final nickname = context.select<AppState, String>((s) => s.settings.nickname);
+    final isAiConfigured =
+        context.select<AppState, bool>((s) => s.settings.isConfigured);
+    final bankCount = context.select<AppState, int>((s) => s.banks.length);
+    final stats = context.select<AppState, HomeStats?>((s) => s.homeStats);
+
+    final entries = <Widget>[
+      _EntryTile(
+        icon: Icons.sticky_note_2_outlined,
+        title: '我的笔记',
+        trailingMeta: _noteCount > 0 ? '$_noteCount 条' : '去记录',
+        highlightMeta: _noteCount > 0,
+        onTap: () => _open(const NotesHubScreen()),
+      ),
       GuideAnchor(
-        // 引导锚点：首启引导末步高亮「设置」
         id: GuideAnchorIds.profileSettings,
         child: _EntryTile(
           icon: Icons.settings_outlined,
           title: '设置',
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(builder: (_) => const SettingsHubScreen()),
-          ),
+          trailingMeta: isAiConfigured ? 'AI 已配' : '未配 Key',
+          onTap: () => _open(const SettingsHubScreen()),
+        ),
+      ),
+      _EntryTile(
+        icon: Icons.backup_outlined,
+        title: '备份与恢复',
+        trailingMeta: 'AES 加密',
+        onTap: () => _open(const BackupScreen()),
+      ),
+      GuideAnchor(
+        id: GuideAnchorIds.profileGuide,
+        child: _EntryTile(
+          icon: Icons.school_outlined,
+          title: '新手引导',
+          trailingMeta: '8 模块',
+          onTap: () async {
+            final guide = GuideScope.maybeOf(context);
+            final targetTab = await Navigator.of(context).push<int>(
+              MaterialPageRoute(
+                builder: (_) => const GuideHubScreen(),
+              ),
+            );
+            if (mounted && targetTab != null) {
+              guide?.requestTab(targetTab);
+            }
+          },
         ),
       ),
       _EntryTile(
         icon: Icons.developer_mode,
         title: '开发者选项',
-        onTap: () => Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const DeveloperOptionsScreen()),
-        ),
-      ),
-      _EntryTile(
-        icon: Icons.info_outline,
-        title: '关于',
-        // v1.0.2 修复：版本号统一（常量 kAppVersion）
-        subtitle: kAppVersion,
-        onTap: () => _showAbout(context),
+        onTap: () => _open(const DeveloperOptionsScreen()),
       ),
     ];
 
     return Scaffold(
       backgroundColor: ac.background,
-      appBar: AppBar(title: const Text('我的')),
-      // 平板适配：内容限宽居中（手机无影响）；宽屏限宽自动提升至 1080
+      appBar: isWideLayout(context) ? null : AppBar(title: const Text('我的')),
       body: ResponsivePage(
+        maxWidth: MaoWorkbench.maxWidth,
         child: ListView(
-          padding: const EdgeInsets.all(MaoSpace.md),
+          padding: EdgeInsets.symmetric(
+            horizontal: workbenchPageGutter(context),
+            vertical: MaoSpace.md,
+          ),
           children: [
-            // ── 问候卡：平坦面板 + 左侧强调条 + 单色 logo 方块 ──
+            if (isWideLayout(context))
+              const MaoPageHeader(
+                index: '04',
+                title: '我的',
+                meta: 'PROFILE / 本机',
+              ),
             MJSurface(
               accentEdge: true,
               padding: const EdgeInsets.all(MaoSpace.md),
               child: Row(
                 children: [
-                  // 品牌位：矢量标记（与首页/启动页同一组件，三处形状与描边一致）
-                  // 2026-10-09 用户需求：点 Logo 出随机语录（首页那处行为一致）
                   const MaoQuoteTappable(
                     box: 42,
                     child: MJLogoBadge(box: 42),
@@ -90,13 +146,18 @@ class _ProfileTabState extends State<ProfileTab> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(_greeting,
-                            style: MaoType.h1Style
-                                .copyWith(color: ac.textPrimary)),
-                        const SizedBox(height: MaoSpace.xxs),
                         Text(
-                          // v1.0.2 对齐里程碑：昵称（设置后首页显示专属问候）
                           nickname.isEmpty ? '猫卷' : nickname,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MaoType.h2Style.copyWith(
+                            color: ac.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _greeting,
                           style: MaoType.captionStyle
                               .copyWith(color: ac.textSecondary),
                         ),
@@ -108,108 +169,147 @@ class _ProfileTabState extends State<ProfileTab> {
             ),
             const SizedBox(height: MaoSpace.lg),
             const MJSectionHeader(
+              index: '01',
               title: '个人空间',
-              subtitle: '设置、数据与使用帮助',
             ),
             const SizedBox(height: MaoSpace.sm),
-            // ── 入口列表：宽屏三列并排，窄屏纵列 ──
-            if (isWideLayout(context))
+            if (isWideLayout(context)) ...[
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(child: entries[0]),
                   const SizedBox(width: MaoSpace.xs),
                   Expanded(child: entries[1]),
-                  const SizedBox(width: MaoSpace.xs),
-                  Expanded(child: entries[2]),
                 ],
-              )
-            else ...[
-              entries[0],
+              ),
               const SizedBox(height: MaoSpace.xs),
-              entries[1],
-              const SizedBox(height: MaoSpace.xs),
-              entries[2],
-            ],
-            const SizedBox(height: MaoSpace.xs),
-            // 第 4 项整行：不挤进上面那排（宽屏三列 / 窄屏纵列都保持可读）
-            // 重看引导 = 请求根节点的引导控制器再播一遍（遮罩盖在 Navigator 之上）
-            _EntryTile(
-              icon: Icons.school_outlined,
-              title: '使用引导',
-              onTap: () => GuideScope.maybeOf(context)?.start(),
-            ),
-            const SizedBox(height: MaoSpace.lg),
-            // ── 产品定位卡（消除下半屏空白） ──
-            MJSurface(
-              tone: MJTone.alt,
-              padding: const EdgeInsets.all(MaoSpace.md),
-              child: Column(
+              Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('猫卷 · 医学备考刷题平台',
-                      style: MaoType.h3Style.copyWith(
-                          fontWeight: FontWeight.w600, color: ac.textPrimary)),
-                  const SizedBox(height: MaoSpace.xs),
+                  Expanded(child: entries[2]),
+                  const SizedBox(width: MaoSpace.xs),
+                  Expanded(child: entries[3]),
+                ],
+              ),
+              const SizedBox(height: MaoSpace.xs),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: entries[4]),
+                  const SizedBox(width: MaoSpace.xs),
+                  const Expanded(child: SizedBox.shrink()),
+                ],
+              ),
+            ] else ...[
+              for (var i = 0; i < entries.length; i++) ...[
+                entries[i],
+                if (i < entries.length - 1) const SizedBox(height: MaoSpace.xs),
+              ],
+            ],
+            const SizedBox(height: MaoSpace.lg),
+            const MJSectionHeader(index: '02', title: '本机数据'),
+            const SizedBox(height: MaoSpace.sm),
+            MJSurface(
+              tone: MJTone.alt,
+              padding: const EdgeInsets.symmetric(vertical: MaoSpace.md),
+              child: Row(
+                children: [
+                  _ProfileMetric(
+                      value: '$bankCount', label: '题库'),
+                  _ProfileMetric(
+                      value: '${stats?.totalQuestions ?? 0}', label: '累计刷题'),
+                  _ProfileMetric(
+                      value: stats?.formattedAccuracy ?? '0%', label: '正确率'),
+                  _ProfileMetric(
+                      value: '${(stats?.totalDurationSeconds ?? 0) ~/ 3600}h',
+                      label: '学习时长'),
+                ],
+              ),
+            ),
+            const SizedBox(height: MaoSpace.xl),
+            Center(
+              child: Column(
+                children: [
                   Text(
-                    '开源免费，无广告无会员\n题库与记录本地存储，数据自有\nAI 讲解使用你的 API Key，请求发往所配置的服务商\n许可：AGPL-3.0（可自由使用 / 修改 / 分发）',
-                    style: MaoType.captionStyle
-                        .copyWith(height: 1.75, color: ac.textSecondary),
+                    '猫卷 $kAppVersion',
+                    style: MaoType.captionStyle.copyWith(
+                      color: ac.textTertiary,
+                      fontFeatures: MaoType.tabular,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '做题有数，学习有度。',
+                    style: MaoType.microStyle.copyWith(
+                      color: ac.textTertiary,
+                    ),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: MaoSpace.lg),
-            Center(
+            const SizedBox(height: MaoSpace.md),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ProfileMetric extends StatelessWidget {
+  const _ProfileMetric({required this.value, required this.label});
+
+  final String value;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Column(
+          children: [
+            FittedBox(
+              fit: BoxFit.scaleDown,
               child: Text(
-                // v1.0.2 对齐里程碑：页脚带版本号
-                '本软件由b站：笨蛋鱼坏蛋猫开发|$kAppVersion',
-                style: MaoType.microStyle.copyWith(color: ac.textTertiary),
+                value,
+                maxLines: 1,
+                style: MaoType.h2Style.copyWith(
+                  color: ac.textPrimary,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: MaoType.tabular,
+                ),
               ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: MaoType.captionStyle.copyWith(color: ac.textTertiary),
             ),
           ],
         ),
       ),
     );
   }
-
-  void _showAbout(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('猫卷'),
-        content: const Text(
-          // v1.0.2 定位：医学生备考（未来拓展通用场景）
-          '医学备考刷题工具\n支持本地题库、AI 解析、FSRS 间隔复习、数据统计。\n\n版本：$kAppVersion',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('好的'),
-          ),
-        ],
-      ),
-    );
-  }
 }
 
-/// 入口行：单色描边小图标 + 标题（副标题另起一行）+ 细箭头。
-///
-/// 2026-10-08 修复：此前副标题与标题同处一个 Row 且副标题不参与伸缩，
-/// 长副标题会把标题的 Expanded 挤到接近 0 宽，中文于是逐字换行变成竖排
-/// （真机截图：我的页「重看使用引导」）。现在标题与副标题纵向排列在
-/// Expanded 内，任何长度的副标题都不会再挤压标题。
+/// 精简单行入口行：图标 + 单行标题 + 可选右侧实时状态 + 细箭头。
 class _EntryTile extends StatelessWidget {
   const _EntryTile({
     required this.icon,
     required this.title,
     required this.onTap,
-    this.subtitle,
+    this.trailingMeta,
+    this.highlightMeta = false,
   });
 
   final IconData icon;
   final String title;
-  final String? subtitle;
+  final String? trailingMeta;
+  final bool highlightMeta;
   final VoidCallback onTap;
 
   @override
@@ -218,7 +318,7 @@ class _EntryTile extends StatelessWidget {
     return MJSurface(
       onTap: onTap,
       padding: const EdgeInsets.symmetric(
-          horizontal: MaoSpace.sm, vertical: MaoSpace.sm),
+          horizontal: MaoSpace.sm, vertical: MaoSpace.sm + 2),
       child: Row(
         children: [
           Container(
@@ -226,34 +326,47 @@ class _EntryTile extends StatelessWidget {
             height: 30,
             decoration: BoxDecoration(
               color: ac.surfaceAlt,
-              borderRadius: MaoRadius.smallBorder,
+              borderRadius: ac.isTelemetry
+                  ? BorderRadius.circular(10)
+                  : MaoRadius.smallBorder,
               border: Border.all(color: ac.border, width: MaoLine.width),
             ),
             child: Icon(icon, size: 16, color: ac.accent),
           ),
           const SizedBox(width: MaoSpace.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: MaoType.h3Style.copyWith(
-                        fontWeight: FontWeight.w600, color: ac.textPrimary)),
-                if (subtitle != null) ...[
-                  const SizedBox(height: 2),
-                  Text(subtitle!,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: MaoType.captionStyle
-                          .copyWith(color: ac.textTertiary)),
-                ],
-              ],
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 160),
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: MaoType.h3Style.copyWith(
+                fontWeight: FontWeight.w600,
+                color: ac.textPrimary,
+              ),
             ),
           ),
+          const SizedBox(width: MaoSpace.sm),
+          Expanded(
+            child: trailingMeta == null
+                ? const SizedBox.shrink()
+                : Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      trailingMeta!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: MaoType.microStyle.copyWith(
+                        color: highlightMeta ? ac.accent : ac.textTertiary,
+                        fontWeight:
+                            highlightMeta ? FontWeight.w600 : FontWeight.w400,
+                        fontFeatures: MaoType.tabular,
+                      ),
+                    ),
+                  ),
+          ),
           const SizedBox(width: MaoSpace.xxs),
-          Icon(Icons.chevron_right_rounded, size: 16, color: ac.textTertiary),
+          Icon(Icons.chevron_right_sharp, size: 16, color: ac.textTertiary),
         ],
       ),
     );

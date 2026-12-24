@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 
 import '../../services/guide_service.dart';
-import 'guide_steps.dart';
+import 'guide_chapter.dart';
+import 'guide_chapters.dart';
 
 /// 引导锚点注册表（整个 App 一份，跨页面共用）
 ///
@@ -91,10 +92,22 @@ class _AnchorEntry {
 /// 引导要**跟着过去继续指**——所以遮罩层要盖在整个 Navigator 之上，
 /// 锚点注册表也要跨页面共用一份，路由一变就重新找目标。
 class GuideController extends ChangeNotifier {
-  GuideController({this.steps = kGuideSteps});
+  GuideController({List<GuideChapter> chapters = kGuideChapters})
+      : assert(chapters.isNotEmpty, '至少要有一章引导'),
+        _chapters = chapters;
 
-  /// 引导步骤（默认 [kGuideSteps]；测试可注入自己的步骤表）
-  final List<GuideStep> steps;
+  /// 全部章节（目录页直接读它）
+  final List<GuideChapter> _chapters;
+  List<GuideChapter> get chapters => _chapters;
+
+  int _chapterIndex = 0;
+
+  /// 当前正在播的章
+  GuideChapter get chapter => _chapters[_chapterIndex];
+  int get chapterIndex => _chapterIndex;
+
+  /// 当前章的步骤表
+  List<GuideStep> get steps => chapter.steps;
 
   /// 跨页面共用的锚点注册表
   final GuideAnchorRegistry registry = GuideAnchorRegistry();
@@ -131,7 +144,7 @@ class GuideController extends ChangeNotifier {
     // 就自动进下一步，不必再让他去找「下一步」按钮
     if (step.autoAdvanceTab == tab) {
       if (isLast) {
-        unawaited(skip());
+        unawaited(_close(completed: true));
         return;
       }
       _index++;
@@ -144,34 +157,63 @@ class GuideController extends ChangeNotifier {
     _tabSwitcher?.call(tab);
   }
 
-  /// 开始 / 重播引导（已在播放时是无操作）
-  void start() {
-    if (_active) return;
-    _active = true;
+  /// 开始 / 重播某一章（已在播放时是重播这一章）
+  ///
+  /// 重播时不清 `_instantMotion` 之类的页面状态——引导只负责高亮与推进，
+  /// 不替用户复位业务状态。
+  void startChapter(String id) {
+    final i = _chapters.indexWhere((c) => c.id == id);
+    if (i < 0) return;
+    _chapterIndex = i;
     _index = 0;
+    _active = true;
     _pendingFollow = false;
     _routeEpoch++;
     notifyListeners();
   }
 
+  /// 按章节下标重播（目录页用）
+  void startChapterAt(int index) {
+    if (index < 0 || index >= _chapters.length) return;
+    startChapter(_chapters[index].id);
+  }
+
+  /// 首启自动播的那一章（没有标 autoPlay 的章就退回第一章）
+  GuideChapter get autoPlayChapter {
+    for (final c in _chapters) {
+      if (c.autoPlay) return c;
+    }
+    return _chapters.first;
+  }
+
+  /// 开始 / 重播首启那一章
+  void start() => startChapter(autoPlayChapter.id);
+
   /// 下一步（末步则收尾）
   void next() {
     if (!_active) return;
     if (isLast) {
-      unawaited(skip());
+      unawaited(_close(completed: true));
       return;
     }
     _index++;
     notifyListeners();
   }
 
-  /// 跳过 / 收尾：先关掉引导，再落「已看过」标记（幂等）
-  Future<void> skip() async {
+  /// 跳过后不再自动播放，目录仍保留该章的原有完成状态。
+  Future<void> skip() => _close(completed: false);
+
+  Future<void> _close({required bool completed}) async {
     if (!_active) return;
     _active = false;
     _pendingFollow = false;
+    final finished = chapter.id;
     notifyListeners();
-    await GuideService.instance.markSeen();
+    if (completed) {
+      await GuideService.instance.markChapterSeen(finished);
+    } else {
+      await GuideService.instance.markSeen();
+    }
   }
 
   /// 路由变化（push / pop / 替换 / 弹窗）：把引导带到用户刚打开的那一页
@@ -180,15 +222,30 @@ class GuideController extends ChangeNotifier {
   /// 新页面把「下一步」的目标呈现出来了，就顺势前进——
   /// 不必猜用户点了什么，也不用给控件套手势监听（那会干扰真实交互）。
   void onRouteChanged(Route<dynamic>? current) {
+    final previous = registry.currentRoute;
     if (current != null) registry.currentRoute = current;
-    if (!_active) return;
+    if (!_active || current == previous) return;
+    final originalStep = step;
+    final originalEpoch = _routeEpoch;
     // didPush 这一刻新页面还没布局，量不到锚点：等这一帧画完再判定
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_active) return;
+      if (_disposed ||
+          !_active ||
+          step != originalStep ||
+          _routeEpoch != originalEpoch) {
+        return;
+      }
+      // 讲解时直接打开真实功能，提示就此收起，让新页面接管交互。
+      if (!step.awaitAction) {
+        if (previous != null && step.anchorId != null) {
+          unawaited(_close(completed: isLast));
+        }
+        return;
+      }
       _routeEpoch++;
       if (isLast) {
         // 最后一步就是「做一次真实操作」：操作带来了页面跳转 = 引导功德圆满
-        unawaited(skip());
+        unawaited(_close(completed: true));
         return;
       }
       if (_nextStepVisible()) {
@@ -209,14 +266,29 @@ class GuideController extends ChangeNotifier {
   /// 且成功一次就清标志——不会「一路跳完所有步骤」。
   void tickPendingFollow() {
     if (!_active || !_pendingFollow) return;
+    if (!step.awaitAction) return;
     if (!_nextStepVisible()) return;
     _pendingFollow = false;
     if (isLast) {
-      unawaited(skip());
+      unawaited(_close(completed: true));
       return;
     }
     _index++;
     notifyListeners();
+  }
+
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 
   bool _nextStepVisible() {

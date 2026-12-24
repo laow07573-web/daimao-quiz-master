@@ -44,6 +44,16 @@ void main() {
           'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
     });
 
+    test('路径中间已带版本段：只补 chat/completions，不再塞 v1', () {
+      // 千帆 Token Plan 个人版：旧规则会拼成 .../personal/v1/chat/completions
+      // → 真机导入第 1 块就 404（2026-10-21 实测）。
+      final u = ApiEndpoint
+          .resolve('https://qianfan.baidubce.com/v2/tokenplan/personal');
+      expect(u.path, '/v2/tokenplan/personal/chat/completions');
+      expect(u.toString(),
+          'https://qianfan.baidubce.com/v2/tokenplan/personal/chat/completions');
+    });
+
     test('无 scheme → 自动补 https', () {
       expect(ApiEndpoint.resolve('api.deepseek.com/v1').toString(),
           'https://api.deepseek.com/v1/chat/completions');
@@ -89,10 +99,17 @@ void main() {
           isFalse);
     });
 
-    test('余额地址只保留 scheme+host', () {
-      final b = ApiEndpoint.balanceUrl(
-          Uri.parse('https://api.deepseek.com/v1/chat/completions'));
-      expect(b.toString(), 'https://api.deepseek.com/user/balance');
+    test('余额地址只替换 path（保留 scheme/host/port）', () {
+      expect(
+          ApiEndpoint.balanceUrl(
+                  Uri.parse('https://api.deepseek.com/v1/chat/completions'))
+              .toString(),
+          'https://api.deepseek.com/user/balance');
+      // P2-3：自建/局域网网关带端口，旧实现手拼 Uri 丢了 port → 永远查不到余额
+      final lan = ApiEndpoint.balanceUrl(
+          Uri.parse('http://192.168.1.10:8000/v1/chat/completions'));
+      expect(lan.port, 8000);
+      expect(lan.toString(), 'http://192.168.1.10:8000/user/balance');
     });
 
     test('状态码解释：401 / 404 / 429 有可读文案', () {

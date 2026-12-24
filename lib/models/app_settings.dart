@@ -38,6 +38,41 @@ const List<ApiPreset> kApiPresets = [
   ApiPreset('自定义', '', '', '手动填写接口地址', isCustom: true),
 ];
 
+/// 常见多模态视觉模型预设（支持图片转写 / 拍草稿判步骤）。
+const List<ApiPreset> kVisionPresets = [
+  ApiPreset('通义 Qwen-VL', 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      'qwen-vl-plus', '阿里云百炼，中文公式识别稳定'),
+  ApiPreset('智谱 GLM-4V', 'https://open.bigmodel.cn/api/paas/v4',
+      'glm-4v-flash', '有免费额度，轻量快速'),
+  ApiPreset('硅基流动', 'https://api.siliconflow.cn/v1',
+      'Qwen/Qwen2.5-VL-72B-Instruct', '开源视觉旗舰，手写公式强'),
+  ApiPreset('OpenRouter', 'https://openrouter.ai/api/v1',
+      'google/gemini-2.0-flash-001', '聚合全球多模态模型'),
+  ApiPreset('OpenAI 官方', 'https://api.openai.com/v1', 'gpt-4o-mini', '需自备网络环境'),
+  ApiPreset(
+      '本地 Ollama', 'http://localhost:11434/v1', 'qwen2.5vl', '本地部署，无需联网'),
+  ApiPreset('自定义', '', '', '手动填写视觉接口地址', isCustom: true),
+];
+
+/// 多模态判分时机
+enum MultimodalGradeTiming {
+  /// 提交作答图片/草稿后立刻调用 AI 判分
+  instant,
+
+  /// 刷题时先暂存作答图并切下一题，进入结算页后统一批量判分
+  onSummary;
+
+  String get label => switch (this) {
+        MultimodalGradeTiming.instant => '即时判分',
+        MultimodalGradeTiming.onSummary => '结算统一判分',
+      };
+
+  String get hint => switch (this) {
+        MultimodalGradeTiming.instant => '提交作答图后立即识图并给出评分与错因',
+        MultimodalGradeTiming.onSummary => '刷题时不打断节奏，结束本轮后在小结页批量判分',
+      };
+}
+
 /// AI 解析/追问的回答详细程度（v1.28）
 enum AnalysisDetail {
   /// 简洁：总字数 ≤150，每项 ≤2 句（默认）
@@ -80,6 +115,39 @@ class AppSettings {
   /// 老吴模式：点 Logo 不弹语录、改放一段音频（2026-10-09 用户需求）
   bool laoWuMode;
 
+  /// F2 导入校对：导入完成后 AI 自动检查可疑题，默认关闭
+  bool importProofread;
+
+  /// F6 在线解析：使用 DeepSeek 官方文件 API 进行 OCR + 解析，默认关闭
+  bool onlineOcrEnabled;
+
+  /// F6 DeepSeek 官方 API Key（专用于在线文件解析，与主 AI Key 独立）
+  String deepseekOfficialKey;
+
+  /// 刷题交互：答对后自动跳下一题（默认开启；关闭后停留当前题方便看解析）
+  bool autoAdvanceOnCorrect;
+
+  /// 刷题交互：答题后自动展示题库自带的本地解析（默认关闭；独立展示，不被 AI 解析遮盖）
+  bool autoShowLocalAnalysis;
+
+  /// AI 解析自定义提示词（留空时使用官方默认权威教辅解析提示词）
+  String customAnalysisPrompt;
+
+  /// 多模态判分时机（默认即时判分；可选结算页统一批量判分）
+  MultimodalGradeTiming multimodalGradeTiming;
+
+  /// 是否启用独立视觉模型（开启后：图片先由独立视觉模型纯视觉转写，再交主模型判分）
+  bool useIndependentVisionModel;
+
+  /// 独立视觉模型接口地址（留空时复用主接口地址）
+  String visionApiEndpoint;
+
+  /// 独立视觉模型 API Key（留空时复用主 API Key；单独安全存储）
+  String visionApiKey;
+
+  /// 独立视觉模型名称（留空时复用主模型名）
+  String visionModel;
+
   AppSettings({
     this.apiKey = '',
     this.apiEndpoint = defaultApiEndpoint,
@@ -91,9 +159,34 @@ class AppSettings {
     this.analysisDetail = AnalysisDetail.brief,
     this.keywordHighlight = true,
     this.laoWuMode = false,
+    this.importProofread = false,
+    this.onlineOcrEnabled = false,
+    this.deepseekOfficialKey = '',
+    this.autoAdvanceOnCorrect = true,
+    this.autoShowLocalAnalysis = false,
+    this.customAnalysisPrompt = '',
+    this.multimodalGradeTiming = MultimodalGradeTiming.instant,
+    this.useIndependentVisionModel = false,
+    this.visionApiEndpoint = '',
+    this.visionApiKey = '',
+    this.visionModel = '',
   });
 
   bool get isConfigured => apiKey.isNotEmpty;
+
+  String get effectiveVisionEndpoint =>
+      visionApiEndpoint.trim().isNotEmpty ? visionApiEndpoint.trim() : apiEndpoint;
+
+  String get effectiveVisionApiKey =>
+      visionApiKey.trim().isNotEmpty ? visionApiKey.trim() : apiKey;
+
+  String get effectiveVisionModel =>
+      visionModel.trim().isNotEmpty ? visionModel.trim() : model;
+
+  bool get isVisionConfigured => useIndependentVisionModel
+      ? (effectiveVisionApiKey.isNotEmpty &&
+          effectiveVisionModel.trim().isNotEmpty)
+      : isConfigured;
 
   Map<String, String> toMap() {
     return {
@@ -102,11 +195,22 @@ class AppSettings {
       'model': model,
       'sound_enabled': soundEnabled ? '1' : '0',
       'lao_wu_mode': laoWuMode ? '1' : '0',
+      'import_proofread': importProofread ? '1' : '0',
+      'online_ocr_enabled': onlineOcrEnabled ? '1' : '0',
+      'deepseek_official_key': KeyCrypto.encrypt(deepseekOfficialKey),
       'nickname': nickname,
       'auto_sync': autoSync ? '1' : '0',
       'device_name': deviceName,
       'analysis_detail': analysisDetail.name,
       'keyword_highlight': keywordHighlight ? '1' : '0',
+      'auto_advance_on_correct': autoAdvanceOnCorrect ? '1' : '0',
+      'auto_show_local_analysis': autoShowLocalAnalysis ? '1' : '0',
+      'custom_analysis_prompt': customAnalysisPrompt,
+      'multimodal_grade_timing': multimodalGradeTiming.name,
+      'use_independent_vision_model': useIndependentVisionModel ? '1' : '0',
+      'vision_api_endpoint': visionApiEndpoint,
+      'vision_api_key': KeyCrypto.encrypt(visionApiKey),
+      'vision_model': visionModel,
     };
   }
 
@@ -125,6 +229,21 @@ class AppSettings {
               .firstOrNull ??
           AnalysisDetail.brief,
       keywordHighlight: map['keyword_highlight'] != '0',
+      laoWuMode: map['lao_wu_mode'] == '1',
+      importProofread: map['import_proofread'] == '1',
+      onlineOcrEnabled: map['online_ocr_enabled'] == '1',
+      deepseekOfficialKey: KeyCrypto.decrypt(map['deepseek_official_key'] ?? ''),
+      autoAdvanceOnCorrect: map['auto_advance_on_correct'] != '0',
+      autoShowLocalAnalysis: map['auto_show_local_analysis'] == '1',
+      customAnalysisPrompt: map['custom_analysis_prompt'] ?? '',
+      multimodalGradeTiming: MultimodalGradeTiming.values
+              .where((m) => m.name == (map['multimodal_grade_timing'] ?? ''))
+              .firstOrNull ??
+          MultimodalGradeTiming.instant,
+      useIndependentVisionModel: map['use_independent_vision_model'] == '1',
+      visionApiEndpoint: map['vision_api_endpoint'] ?? '',
+      visionApiKey: KeyCrypto.decrypt(map['vision_api_key'] ?? ''),
+      visionModel: map['vision_model'] ?? '',
     );
   }
 
@@ -139,6 +258,17 @@ class AppSettings {
     AnalysisDetail? analysisDetail,
     bool? keywordHighlight,
     bool? laoWuMode,
+    bool? importProofread,
+    bool? onlineOcrEnabled,
+    String? deepseekOfficialKey,
+    bool? autoAdvanceOnCorrect,
+    bool? autoShowLocalAnalysis,
+    String? customAnalysisPrompt,
+    MultimodalGradeTiming? multimodalGradeTiming,
+    bool? useIndependentVisionModel,
+    String? visionApiEndpoint,
+    String? visionApiKey,
+    String? visionModel,
   }) {
     return AppSettings(
       apiKey: apiKey ?? this.apiKey,
@@ -151,6 +281,20 @@ class AppSettings {
       analysisDetail: analysisDetail ?? this.analysisDetail,
       keywordHighlight: keywordHighlight ?? this.keywordHighlight,
       laoWuMode: laoWuMode ?? this.laoWuMode,
+      importProofread: importProofread ?? this.importProofread,
+      onlineOcrEnabled: onlineOcrEnabled ?? this.onlineOcrEnabled,
+      deepseekOfficialKey: deepseekOfficialKey ?? this.deepseekOfficialKey,
+      autoAdvanceOnCorrect: autoAdvanceOnCorrect ?? this.autoAdvanceOnCorrect,
+      autoShowLocalAnalysis:
+          autoShowLocalAnalysis ?? this.autoShowLocalAnalysis,
+      customAnalysisPrompt: customAnalysisPrompt ?? this.customAnalysisPrompt,
+      multimodalGradeTiming:
+          multimodalGradeTiming ?? this.multimodalGradeTiming,
+      useIndependentVisionModel:
+          useIndependentVisionModel ?? this.useIndependentVisionModel,
+      visionApiEndpoint: visionApiEndpoint ?? this.visionApiEndpoint,
+      visionApiKey: visionApiKey ?? this.visionApiKey,
+      visionModel: visionModel ?? this.visionModel,
     );
   }
 }

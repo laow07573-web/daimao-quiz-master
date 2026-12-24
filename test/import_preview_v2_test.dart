@@ -18,12 +18,17 @@ class _RetryImportState extends AppState {
   final selections = <Set<int>>[];
 
   @override
-  Future<void> confirmImport({Set<int> excludedIndices = const {}}) async {
+  Future<int> confirmImport({Set<int> excludedIndices = const {}}) async {
     attempts++;
     selections.add(Set.of(excludedIndices));
     if (attempts == 1) throw StateError('模拟写入失败');
     clearPreview();
+    return 1;
   }
+
+  // F5 章节弹窗依赖此方法；mock 场景无章节，直接返回空。
+  @override
+  Future<List<String>> getBankChapters(int bankId) async => [];
 }
 
 void main() {
@@ -94,10 +99,28 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byIcon(Icons.delete_outline).last);
     await settle(tester);
+    // 删除会弹「已删除 · 撤销」SnackBar（约 4 秒），它浮在底栏上方，
+    // 正好盖住编辑卡底部的「保存」。等它自己消失，否则点击会被它接走。
+    await tester.pump(const Duration(seconds: 5));
+    await settle(tester);
     await tester.tap(find.byIcon(Icons.edit_outlined).first);
     await settle(tester);
     await tester.enterText(find.byType(TextField).first, '已编辑题干');
+    // v1.30：预览页多了「列表 / 文档」分段条，编辑卡的保存按钮被推到底栏下沿，
+    // 先滚一段再点，避免点击落在底栏上。瑞士版页边距变大（48），
+    // 这里滚到按钮真正露出来为止，而不是赌一个固定位移。
+    await tester.scrollUntilVisible(
+      find.text('保存'),
+      140,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await settle(tester);
     await tester.ensureVisible(find.text('保存'));
+    await settle(tester);
+    // ensureVisible 只保证「露出来」，贴边时按钮中心可能正好落在底栏上沿。
+    // 再往上滚一点，把它推进视区中部再点（已到顶部时这条 drag 无副作用）。
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, -120));
+    await settle(tester);
     await tester.tap(find.text('保存'));
     await settle(tester);
     await tester.tap(find.text('确认导入 1 道题目'));
@@ -209,7 +232,8 @@ void main() {
       mk('正常题 1', options: ['甲', '乙'], answer: 'A'),
       mk('正常题 2', options: ['甲', '乙'], answer: 'B'),
       mk('需检查题（答案含非法字符）', options: ['甲', '乙'], answer: 'A!'),
-      mk('有问题题（缺答案）', options: ['甲', '乙'], answer: ''),
+      // v1.32 起「缺答案」降为警告（需检查），真正阻断导入的「有问题」为缺题干
+      mk('', options: ['甲', '乙'], answer: 'A'),
     ]);
     await tester.pumpWidget(host(appState));
     await settle(tester);
@@ -218,10 +242,10 @@ void main() {
     expect(find.text('1 需检查'), findsOneWidget);
     expect(find.text('1 有问题'), findsOneWidget);
 
-    // 点「有问题」→ 只剩缺答案那道题
+    // 点「有问题」→ 只剩缺题干那道题
     await tester.tap(find.text('1 有问题'));
     await settle(tester);
-    expect(find.textContaining('有问题题'), findsOneWidget);
+    expect(find.text('缺少题干'), findsOneWidget);
     expect(find.textContaining('正常题 1'), findsNothing);
     expect(find.textContaining('需检查题'), findsNothing);
     expect(find.text('已筛出 1 题 · 再点徽章可取消'), findsOneWidget);
@@ -237,5 +261,20 @@ void main() {
     await settle(tester);
     expect(find.text('答案格式异常'), findsOneWidget);
     expect(find.textContaining('正常题 2'), findsNothing);
+  });
+
+  testWidgets('单选缺选项：预览页标「需检查」并提示缺选项（P2-5）', (tester) async {
+    final appState = AppState();
+    await tester.runAsync(() => appState.init());
+    appState.setPreviewQuestionsForTest([
+      mk('缺选项题', answer: 'A'),
+      mk('正常题', options: ['甲', '乙'], answer: 'A'),
+    ]);
+    await tester.pumpWidget(host(appState));
+    await settle(tester);
+
+    // 无选项的单选在刷题页是无从作答的死题，预览阶段先给警告徽章与说明
+    expect(find.text('1 需检查'), findsOneWidget);
+    expect(find.text('缺少选项（原文可能没解析出选项）'), findsOneWidget);
   });
 }

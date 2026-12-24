@@ -8,6 +8,7 @@ import 'package:flashcard_app/models/question_bank.dart';
 import 'package:flashcard_app/services/bank_file_service.dart';
 import 'package:flashcard_app/services/database_service.dart';
 import 'package:flashcard_app/services/doc_parser_service.dart';
+import 'package:flashcard_app/services/quiz_service.dart';
 
 /// 导入相关测试（v1.0.2）：
 /// - JSON 分组建库
@@ -85,6 +86,28 @@ void main() {
       expect(q.options.length, 4, reason: '一行多选项应拆为 4 个选项');
       expect(q.options.first, '氨基酸');
       expect(q.correctAnswer, 'A');
+    });
+
+    test('无选项、答案 A/B 的判断题：翻成对/错，能正常判分', () async {
+      // 代码审查修复：原来这类题被判成 true_false 但答案留着 A/B，
+      // 判断题 UI 只提交对/错 → 无论怎么答都判错
+      final pathA = await writeDocx([
+        '1. 血液凝固需要钙离子参与。',
+        '答案：A',
+      ]);
+      final qA = (await DocParserService.parseFileInIsolate(pathA, 1)).single;
+      expect(qA.questionType, 'true_false');
+      expect(qA.correctAnswer, '对');
+      expect(QuizService.judgeAnswer(qA, '对'), isTrue);
+
+      final pathB = await writeDocx([
+        '2. 血液凝固不需要钙离子参与。',
+        '答案：B',
+      ]);
+      final qB = (await DocParserService.parseFileInIsolate(pathB, 1)).single;
+      expect(qB.questionType, 'true_false');
+      expect(qB.correctAnswer, '错');
+      expect(QuizService.judgeAnswer(qB, '错'), isTrue);
     });
 
     test('普通换行选项不受影响', () async {

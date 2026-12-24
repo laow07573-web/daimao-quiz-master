@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import '../utils/design_tokens.dart';
 import 'package:flutter/material.dart';
+
 import '../services/theme_service.dart';
 import '../utils/app_constants.dart';
 import 'kit/mj_kit.dart';
@@ -27,6 +28,7 @@ class WeeklyStatsBoard extends StatefulWidget {
     this.vacationDays = const {},
     this.onHistoryReport,
     this.maxHeight,
+    this.cellHeightCap,
   });
 
   final Map<String, int> dailyTotals;
@@ -35,6 +37,10 @@ class WeeklyStatsBoard extends StatefulWidget {
   final double weekAccuracy;
   final Set<String> vacationDays;
   final VoidCallback? onHistoryReport;
+
+  /// 日历格子高度的上限覆盖值（桌面端放大到 56，让卡片能吃掉竖屏余量，
+  /// 手机/平板仍用默认 44 防止过度膨胀）。
+  final double? cellHeightCap;
 
   /// 可用高度预算（首页一屏布局下传入）。有值时卡片会据此选择日历行数，
   /// 优先保证「完整可见」；为 null（如统计页复用）时按月份实际行数渲染。
@@ -51,8 +57,6 @@ class WeeklyStatsBoard extends StatefulWidget {
   static const double maxCellHeight = 44;
 
   /// 卡片内「除日历外」的固定部分高度（标题 + 数据块 + 连续打卡 + 内边距）。
-  /// 取保守上界：估算偏大只会让卡片略高（多滚动几像素），偏小则会溢出。
-  /// 卡片内「除日历外」的固定部分高度（标题 + 数据块 + 连续打卡 + 内边距）。
   /// 仅用于计算「最小可读高度」下限；精确布局由 Expanded 承担，
   /// 因此这个估算即使偏差也不会造成 overflow。
   static const double _fixedPartHeight = 150;
@@ -65,8 +69,8 @@ class WeeklyStatsBoard extends StatefulWidget {
   ///
   /// 超过这个高度，多出来的空间日历也用不上（格子已到上限），
   /// 只会让卡片在宽屏/平板上被拉成一大块空白 —— 故选高度时以此封顶。
-  static double maxUsefulHeightFor(int rows) =>
-      _fixedPartHeight + MonthCalendar.chromeHeight + rows * maxCellHeight;
+  static double maxUsefulHeightFor(int rows, {double cap = maxCellHeight}) =>
+      _fixedPartHeight + MonthCalendar.chromeHeight + rows * cap;
 }
 
 class _WeeklyStatsBoardState extends State<WeeklyStatsBoard> {
@@ -105,7 +109,9 @@ class _WeeklyStatsBoardState extends State<WeeklyStatsBoard> {
     final rows = MonthCalendar.rowCountFor(now.year, now.month);
     final needRows = _visibleRows > rows ? _visibleRows : rows;
     final minH = WeeklyStatsBoard.minHeightFor(needRows);
-    final maxUseful = WeeklyStatsBoard.maxUsefulHeightFor(needRows);
+    final maxUseful =
+        WeeklyStatsBoard.maxUsefulHeightFor(needRows,
+            cap: widget.cellHeightCap ?? WeeklyStatsBoard.maxCellHeight);
     final avail = widget.maxHeight;
     // 高度选择：够用就填满（首页一屏），但不超过「日历能用上的最大高度」，
     // 否则宽屏/平板上卡片会被拉出大片空白（实测平板下曾撑到 1000px）。
@@ -239,8 +245,9 @@ class _WeeklyStatsBoardState extends State<WeeklyStatsBoard> {
         // 万一触到（外层约束异常小），仍用 min 兜底避免超出 → 不产生 overflow。
         final maxH = constraints.maxHeight;
         final availH = maxH - MonthCalendar.chromeHeight;
-        final cellH = (availH / _visibleRows)
-            .clamp(WeeklyStatsBoard.minCellHeight, WeeklyStatsBoard.maxCellHeight);
+        final cellH = (availH / _visibleRows).clamp(
+            WeeklyStatsBoard.minCellHeight,
+            widget.cellHeightCap ?? WeeklyStatsBoard.maxCellHeight);
         final wantH = _visibleRows * cellH + MonthCalendar.chromeHeight;
         return SizedBox(
           height: wantH > maxH ? maxH : wantH,
@@ -265,6 +272,8 @@ class _WeeklyStatsBoardState extends State<WeeklyStatsBoard> {
                 todayKey: todayKey,
                 cellHeight: cellH,
                 rows: _visibleRows,
+                showEmptyCells: widget.cellHeightCap != null,
+                // EF 皮肤下热度用墨色阶（图表不用强调色），瑞士版仍是强调色。
                 heatColors: [
                   Colors.transparent, // 空：不铺底（精密化的关键）
                   levelShade(ac.accent, ac.surface, 0.22), // 少 <50
@@ -279,51 +288,6 @@ class _WeeklyStatsBoardState extends State<WeeklyStatsBoard> {
     );
   }
 }
-
-class _StatBlock extends StatelessWidget {
-  const _StatBlock({
-    required this.label,
-    required this.value,
-    required this.suffix,
-    required this.ac,
-  });
-
-  final String label;
-  final num value;
-  final String suffix;
-  final AppThemeColors ac;
-
-  @override
-  Widget build(BuildContext context) {
-    final ac = AppThemeColors.of(context);
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-            horizontal: MaoSpace.sm, vertical: MaoSpace.sm),
-        decoration: BoxDecoration(
-          color: ac.surfaceAlt,
-          borderRadius: MaoRadius.controlBorder,
-          border: Border.all(color: ac.border, width: MaoLine.width),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // 读数滚动落位（等宽数字，滚动期间宽度不跳）
-            MaoAnimatedNumber(value,
-                size: MaoType.display,
-                weight: FontWeight.w700,
-                color: ac.textPrimary,
-                suffix: suffix),
-            const SizedBox(height: MaoSpace.xxs),
-            Text(label,
-                style: MaoType.captionStyle.copyWith(color: ac.textSecondary)),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 
 /// 紧凑指标：数值（等宽）+ 单位 + 灰色标签同排，高度远小于独立数据块。
 class _InlineMetric extends StatelessWidget {

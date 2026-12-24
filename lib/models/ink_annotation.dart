@@ -17,14 +17,22 @@ const String kFramePage = 'page';
 class InkStroke {
   final List<double> pts;
   final int color;
-  final double width; // 逻辑像素基准宽度（已含压感均值，重放时直接使用）
+  final double width; // 逻辑像素基准宽度（整条统一宽度；有 [widths] 时作缺省）
   final PenType penType;
   final String frame; // 坐标基准：'question'（存量/窄屏）/ 'page'（宽屏扩区）
+
+  /// 逐点宽度（逻辑像素，长度 = [pointCount]）。
+  ///
+  /// v1.29 起支持真实压感/速度模拟的粗细变化：
+  /// - null = 整条统一用 [width]（存量数据、鼠标稳定笔迹、荧光笔）
+  /// - 非 null = 每个点各自宽度，渲染时逐段插值
+  final List<double>? widths;
 
   const InkStroke({
     required this.pts,
     required this.color,
     required this.width,
+    this.widths,
     this.penType = PenType.normal,
     this.frame = kFrameQuestion,
   });
@@ -33,6 +41,13 @@ class InkStroke {
 
   /// 第 i 个点的归一化坐标
   Offset pointAt(int i) => Offset(pts[i * 2], pts[i * 2 + 1]);
+
+  /// 第 i 个点的绘制宽度：有逐点宽度用逐点，否则回退整条 [width]
+  double widthAt(int i) {
+    final ws = widths;
+    if (ws != null && i >= 0 && i < ws.length) return ws[i];
+    return width;
+  }
 
   bool get isEmpty => pts.length < 2; // 无点不算笔迹（单点 = 点一下，有效）
 
@@ -80,12 +95,22 @@ class InkStroke {
       moved[i + 1] = (moved[i + 1] + dy).clamp(0.0, 1.0).toDouble();
     }
     return InkStroke(
-        pts: moved, color: color, width: width, penType: penType, frame: frame);
+        pts: moved,
+        color: color,
+        width: width,
+        widths: widths,
+        penType: penType,
+        frame: frame);
   }
 
   /// 仅替换坐标基准（其他属性不变）
-  InkStroke withFrame(String f) =>
-      InkStroke(pts: pts, color: color, width: width, penType: penType, frame: f);
+  InkStroke withFrame(String f) => InkStroke(
+      pts: pts,
+      color: color,
+      width: width,
+      widths: widths,
+      penType: penType,
+      frame: f);
 
   /// 笔迹包围盒（归一化）
   Rect bounds() {
@@ -106,23 +131,50 @@ class InkStroke {
         'c': color,
         'w': width,
         'p': penType.index,
+        // 逐点宽度：保留 1 位小数（压感笔迹的点数多，全精度会让存储翻倍）
+        if (widths != null && widths!.length == pointCount)
+          'ws': [for (final w in widths!) double.parse(w.toStringAsFixed(1))],
         // 'question' 为存量缺省，省略以减小存储；'page' 显式写入
         if (frame != kFrameQuestion) 'f': frame,
       };
 
   factory InkStroke.fromJson(Map<String, dynamic> json) {
     final raw = json['pts'];
-    List<double> pts = const [];
+    var pts = const <double>[];
     if (raw is List) {
-      pts = raw.map((e) => (e as num).toDouble()).toList();
+      final parsed = <double>[];
+      for (final e in raw) {
+        if (e is num && e.isFinite) parsed.add(e.toDouble());
+      }
+      // 坐标必须成对出现，奇数尾部直接截断防越界
+      if (parsed.length.isOdd) parsed.removeLast();
+      pts = parsed;
     }
+    final rawPen = (json['p'] as num?)?.toInt() ?? PenType.normal.index;
+    final penType = (rawPen >= 0 && rawPen < PenType.values.length)
+        ? PenType.values[rawPen]
+        : PenType.normal;
     return InkStroke(
       pts: pts,
       color: (json['c'] as num?)?.toInt() ?? 0xFF212121,
       width: (json['w'] as num?)?.toDouble() ?? 3.0,
-      penType: PenType.values[(json['p'] as num?)?.toInt() ?? 1],
+      widths: _parseWidths(json['ws'], pts.length ~/ 2),
+      penType: penType,
       frame: (json['f'] as String?) ?? kFrameQuestion, // 存量数据缺省 'question'
     );
+  }
+
+  /// 解析逐点宽度：缺失/格式不对/长度与点数不符 → null（回退统一宽度）
+  static List<double>? _parseWidths(dynamic raw, int pointCount) {
+    if (raw is! List || pointCount == 0 || raw.length != pointCount) {
+      return null;
+    }
+    final ws = <double>[];
+    for (final e in raw) {
+      if (e is! num || !e.isFinite) return null;
+      ws.add(e.toDouble());
+    }
+    return ws;
   }
 
   /// 整组批注序列化（DB data 列格式：{"v":1,"strokes":[...]}）
@@ -134,13 +186,21 @@ class InkStroke {
   static List<InkStroke> decodeList(String? data) {
     if (data == null || data.isEmpty) return const [];
     try {
-      final map = jsonDecode(data) as Map<String, dynamic>;
+      final map = jsonDecode(data);
+      if (map is! Map<String, dynamic>) return const [];
       final list = map['strokes'];
       if (list is! List) return const [];
-      return list
-          .map((e) => InkStroke.fromJson(e as Map<String, dynamic>))
-          .where((s) => !s.isEmpty)
-          .toList();
+      final out = <InkStroke>[];
+      for (final e in list) {
+        if (e is! Map) continue;
+        try {
+          final stroke = InkStroke.fromJson(Map<String, dynamic>.from(e));
+          if (!stroke.isEmpty) out.add(stroke);
+        } catch (_) {
+          // 单条损坏笔迹跳过，避免连累整题其余正常批注全部丢失
+        }
+      }
+      return out;
     } catch (_) {
       return const []; // 损坏数据按无批注处理，不阻塞刷题
     }

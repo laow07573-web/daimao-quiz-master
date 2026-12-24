@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as im;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:flashcard_app/models/question.dart';
 import 'package:flashcard_app/models/question_bank.dart';
@@ -112,6 +113,39 @@ void main() {
         [8],
       ]);
     });
+
+    test('事务内 mergeQuestionImages(txn:) 写入同事务；事务失败整批回滚', () async {
+      // P0-1 回归：同步导入在 db.transaction 里合并配图。若这里改用全局
+      // `database` 提交 batch，写入会排在自己所在事务之后——同一事务里读不到、
+      // 回滚也带不走（sqflite 下还会自等自）。
+      final db = DatabaseService.instance;
+      final bankId = await seedBank();
+      final ids = await db.insertQuestions([
+        Question(bankId: bankId, title: '{{img:0}}', correctAnswer: 'A', createdAt: now),
+      ]);
+      final id = ids.first;
+      final raw = await db.database;
+
+      await expectLater(
+        raw.transaction((txn) async {
+          await db.mergeQuestionImages(id, [img(0, [42])], txn: txn);
+          final visible = await txn.query('question_images',
+              where: 'question_id = ?', whereArgs: [id]);
+          expect(visible, hasLength(1),
+              reason: '同一事务里必须立刻可见 → 写入走的是 txn，不是全局连接');
+          throw StateError('模拟同步中途失败');
+        }),
+        throwsA(isA<StateError>()),
+      );
+
+      // 回滚证明：图必须随事务一起消失（写在事务外时这里会残留 1 张）
+      expect(await db.getImagesForQuestions([id]), isEmpty);
+
+      // 向后兼容：不传 txn 的老调用方式行为不变
+      await db.mergeQuestionImages(id, [img(0, [7])]);
+      final map = await db.getImagesForQuestions([id]);
+      expect(map[id]!.single.content, [7]);
+    });
   });
 
   group('备份版本闸门（硬回归）', () {
@@ -132,11 +166,13 @@ void main() {
       expect(await db.exportBackup(dest), isNull);
       expect(await db.validateBackupFile(dest), isNull);
 
-      // 伪造「未来 schema」备份（user_version = 13）：必须拒绝而不是导入后踩坑
+      // 伪造「未来 schema」备份（user_version = schemaVersion + 1）：
+      // 必须拒绝而不是导入后踩坑
       final futurePath = '${tmp.path}/future.db';
       File(dest).copySync(futurePath);
       final raw = await databaseFactory.openDatabase(futurePath);
-      await raw.execute('PRAGMA user_version = 13');
+      await raw.execute(
+          'PRAGMA user_version = ${DatabaseService.schemaVersion + 1}');
       await raw.close();
       expect(await db.validateBackupFile(futurePath), isNotNull);
     });
@@ -162,13 +198,15 @@ void main() {
     test('导出带 images 键，解析回来图不丢', () async {
       final db = DatabaseService.instance;
       final bankId = await seedBank();
+      final validPng = Uint8List.fromList(
+          im.encodePng(im.Image(width: 2, height: 2)));
       await db.insertQuestions([
         Question(
           bankId: bankId,
           title: '带图{{img:0}}',
           correctAnswer: 'A',
           createdAt: now,
-          images: [img(0, [5, 6])],
+          images: [img(0, validPng)],
         ),
       ]);
 
@@ -179,7 +217,7 @@ void main() {
       final got = groups.values.first.single;
       expect(got.title, '带图{{img:0}}');
       expect(got.images, hasLength(1));
-      expect(got.images.single.content, [5, 6]);
+      expect(got.images.single.content, validPng);
     });
   });
 }

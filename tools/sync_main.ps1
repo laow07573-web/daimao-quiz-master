@@ -19,6 +19,9 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $gitDir = Join-Path $root '.git'
 
+# 工具链路径统一解析（见 tools\toolchain_paths.ps1）
+. (Join-Path $PSScriptRoot 'toolchain_paths.ps1')
+
 Set-Location $root
 
 # ---- git over HTTPS：失效代理自动改直连 ------------------------------------------
@@ -65,10 +68,17 @@ try {
 & git branch -f main $commit | Out-Null
 Write-Host ("commit     : {0}" -f $commit)
 
-Invoke-GitProxyAware @(
-    '-c', 'credential.helper=',
-    '-c', 'credential.helper=D:/dev/git/mingw64/bin/git-credential-manager.exe',
-    'push', 'origin', 'main', '--force-with-lease')
+# 凭据助手不再写死本机路径（原先是一个 mingw64\bin 下的 git-credential-manager.exe 绝对路径）：
+# 先看环境变量 / PATH，再从 git 安装目录推导；一个都没有时退回 git 自带 manager 并如实提示。
+$gcm = Resolve-MaoJuanGitCredentialManager
+$credArgs = @('-c', 'credential.helper=')
+if ($gcm) {
+    $credArgs += @('-c', ('credential.helper=' + ($gcm -replace '\\', '/')))
+} else {
+    Write-Host '  未找到 git-credential-manager：回退到 git 默认凭据助手（可能需要交互输入）' -ForegroundColor Yellow
+    $credArgs += @('-c', 'credential.helper=manager')
+}
+Invoke-GitProxyAware ($credArgs + @('push', 'origin', 'main', '--force-with-lease'))
 
 Write-Host ''
 Write-Host 'main synced. https://github.com/laow07573-web/daimao-quiz-master' -ForegroundColor Green

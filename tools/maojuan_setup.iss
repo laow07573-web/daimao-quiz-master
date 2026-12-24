@@ -1,4 +1,4 @@
-﻿; 猫卷 Windows 安装包脚本（Inno Setup 6）
+; 猫卷 Windows 安装包脚本（Inno Setup 6）
 ;
 ; 编译（推荐 —— 版本号与源目录都由发布脚本传入）：
 ;   ISCC.exe /DMyAppVersion=1.28.1 /DSrcDir="...\dist\猫卷-Windows-20260914" tools\maojuan_setup.iss
@@ -13,7 +13,7 @@
   #define MyAppVersion "0.0.0"
 #endif
 ; 项目根目录 = 本文件所在目录的上级。用 SourcePath 推导而不是写死绝对路径，
-; 这样本地（D:\dev\flashcard_app）与 CI（windows-latest 的检出目录）都能编译。
+; 这样本地检出与 CI（windows-latest 的检出目录）都能编译。
 #define ProjectRoot SourcePath + ".."
 #ifndef SrcDir
   #define SrcDir ProjectRoot + "\dist\猫卷-Windows-未指定"

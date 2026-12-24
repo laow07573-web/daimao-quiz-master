@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import '../../models/question_image.dart';
 import '../../services/theme_service.dart';
 import '../../utils/design_tokens.dart';
+import '../../utils/math_text_renderer.dart';
 import '../../utils/question_image_tokens.dart';
+import '../../utils/text_direction_helper.dart';
 
 /// 题目图文混排文本：把含 `{{img:N}}` 占位符的题目文本渲染为
 /// 「文字段 ↔ 图片」交替的内容流。
@@ -43,13 +45,19 @@ class MjRichQuestionText extends StatelessWidget {
   Widget build(BuildContext context) {
     final segments = splitByImageTokens(text);
     final hasImage = segments.any((s) => s is QuestionImageSlot);
-    if (!hasImage) return _buildText(context, text);
+    final dir = detectTextDirection(text);
+    if (!hasImage) {
+      return Directionality(
+        textDirection: dir,
+        child: _buildText(context, text, dir),
+      );
+    }
 
     final children = <Widget>[];
     for (final seg in segments) {
       if (seg is QuestionTextRun) {
         if (seg.text.trim().isNotEmpty) {
-          children.add(_buildText(context, seg.text));
+          children.add(_buildText(context, seg.text, dir));
           children.add(const SizedBox(height: MaoSpace.xs));
         }
       } else if (seg is QuestionImageSlot) {
@@ -58,15 +66,19 @@ class MjRichQuestionText extends StatelessWidget {
         children.add(const SizedBox(height: MaoSpace.xs));
       }
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: children,
+    return Directionality(
+      textDirection: dir,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: children,
+      ),
     );
   }
 
-  Widget _buildText(BuildContext context, String value) =>
-      textBuilder?.call(context, value) ?? Text(value, style: style);
+  Widget _buildText(BuildContext context, String value, TextDirection dir) =>
+      textBuilder?.call(context, value) ??
+      MathTextRenderer.buildText(value, style: style, textDirection: dir);
 }
 
 class _QuestionImageBlock extends StatelessWidget {
@@ -98,16 +110,16 @@ class _QuestionImageBlock extends StatelessWidget {
         // 进 MaoMotion.slow / 出 MaoMotion.exit，曲线统一 standard
         transitionDuration: MaoMotion.effective(context, MaoMotion.slow),
         reverseTransitionDuration: MaoMotion.effective(context, MaoMotion.exit),
-        transitionsBuilder: (context, animation, secondary, child) =>
-            FadeTransition(
-          // fade 在窗口前段落定（先稳住黑场），Hero 飞行走满窗口
-          opacity: CurvedAnimation(
-            parent: animation,
-            curve: const Interval(0, 0.6, curve: MaoMotion.standard),
-            reverseCurve: MaoMotion.standard,
-          ),
-          child: child,
-        ),
+        transitionsBuilder: (context, animation, secondary, child) {
+          final isReverse = animation.status == AnimationStatus.reverse;
+          final curve = isReverse
+              ? MaoMotion.standard.flipped
+              : const Interval(0, 0.6, curve: MaoMotion.standard);
+          return FadeTransition(
+            opacity: animation.drive(CurveTween(curve: curve)),
+            child: child,
+          );
+        },
         pageBuilder: (_, __, ___) =>
             _ImageViewerPage(image: img!, heroTag: _tag),
       )),

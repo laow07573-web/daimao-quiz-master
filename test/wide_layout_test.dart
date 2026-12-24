@@ -7,13 +7,15 @@ import 'package:flashcard_app/models/question.dart';
 import 'package:flashcard_app/models/question_bank.dart';
 import 'package:flashcard_app/screens/main_shell.dart';
 import 'package:flashcard_app/screens/quiz_screen.dart';
+import 'package:flashcard_app/widgets/home_workbench.dart';
+import 'package:flashcard_app/widgets/mao_top_bar.dart';
 import 'package:flashcard_app/widgets/annotation_canvas.dart';
 import 'package:flashcard_app/services/app_state.dart';
 import 'package:flashcard_app/services/database_service.dart';
 import 'package:flashcard_app/services/theme_service.dart';
 
-/// v1.0.3 宽屏重设计验证：
-/// 1. 宽屏（≥840dp，PC/平板横屏）主壳用左侧 NavigationRail，无底部导航栏；
+/// v1.31 宽屏书架工作台验证：
+/// 1. 宽屏（≥840dp，PC/平板横屏）主壳用 64px 顶部导航，无底部导航栏；
 /// 2. 窄屏（手机）保持底部 NavigationBar，无侧边导航（防回归）;
 /// 3. 宽屏刷题页选项双列排布，且手写批注全流程在新布局下可用。
 ///
@@ -59,8 +61,8 @@ void main() {
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 30)));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
     for (var i = 0; i < 3; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
@@ -86,26 +88,27 @@ void main() {
     return appState;
   }
 
-  testWidgets('宽屏（1280×800）：主壳用左侧导航，无底部导航栏', (tester) async {
+  testWidgets('宽屏（1280×800）：主壳用顶部导航，无底部导航栏', (tester) async {
     setSurface(tester, 1280, 800);
     final appState = await initAppState(tester);
     await tester.pumpWidget(host(appState, const MainShell()));
     await settleFrames(tester);
 
-    expect(find.byType(NavigationRail), findsOneWidget);
+    // v1.31 书架工作台：64px 顶部导航，首页左侧是业务书架而非全局 rail
+    expect(find.byType(MaoTopBar), findsOneWidget);
+    expect(find.byType(HomeWorkbenchView), findsOneWidget);
+    expect(find.byType(NavigationRail), findsNothing);
     expect(find.byType(NavigationBar), findsNothing);
-    // 侧边导航底部设置入口
     expect(find.byTooltip('设置'), findsOneWidget);
-    // 三目的地齐全
-    expect(find.text('首页'), findsOneWidget);
+    // 一级导航齐全（「书架」在顶部与首页书架标题各出现一次）
+    expect(find.text('书架'), findsWidgets);
     expect(find.text('统计'), findsOneWidget);
     expect(find.text('我的'), findsOneWidget);
 
     await teardownTree(tester);
   });
 
-  testWidgets('窄屏（420×800 手机）：保持底部导航，无侧边导航（防回归）',
-      (tester) async {
+  testWidgets('窄屏（420×800 手机）：保持底部导航，无侧边导航（防回归）', (tester) async {
     setSurface(tester, 420, 800);
     final appState = await initAppState(tester);
     await tester.pumpWidget(host(appState, const MainShell()));
@@ -156,8 +159,7 @@ void main() {
     final canvasFinder = find.byType(AnnotationCanvas);
     expect(canvasFinder, findsOneWidget);
     final center = tester.getCenter(canvasFinder);
-    await tester.dragFrom(
-        center - const Offset(80, 20), const Offset(160, 40));
+    await tester.dragFrom(center - const Offset(80, 20), const Offset(160, 40));
     await settleFrames(tester);
 
     await tester.tap(find.text('完成 (Esc)'));

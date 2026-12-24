@@ -53,6 +53,21 @@ void main() {
     expect(calls, 1, reason: '402 是终态错误，不该浪费重试');
   }, timeout: const Timeout(Duration(minutes: 1)));
 
+  test('404 地址不存在：人话提示完整路径 + 终态不重试', () async {
+    var calls = 0;
+    final client = MockClient((req) async {
+      calls++;
+      return chat(404, rawBody: '{"error":{"message":"Not Found"}}');
+    });
+    final res = await AIService(settings(), client: client)
+        .parseQuestionsFromRawText('1．测试题干\nA．甲', 0, null);
+    expect(res.errors.single, contains('404'));
+    expect(res.errors.single, contains('API 地址'));
+    expect(res.errors.single, isNot(contains('未知错误')));
+    expect(res.errors.single, isNot(contains('PERMANENT')));
+    expect(calls, 1, reason: '404 是终态错误，重试无益');
+  }, timeout: const Timeout(Duration(minutes: 1)));
+
   test('空响应：重试 3 次后报「空响应」，绝不抛 FormatException 堆栈', () async {
     var calls = 0;
     final client = MockClient((req) async {
@@ -102,4 +117,62 @@ void main() {
     expect(AIService.isAiError('AI服务返回错误 (402)：账户余额不足'), isTrue);
     expect(AIService.isAiError('肽键是蛋白质的基本结构单位'), isFalse);
   });
+
+  // 2026-10-21 真机反馈：PDF 导入「多块内容返回空响应」「选择题被判成填空题」。
+  // 下面三条把新增的救回策略钉住：关 json 模式重试 / 整块拆半重试 / 只救回一半。
+  const oneQuestion =
+      '{"questions":[{"title":"肽键是","options":["甲","乙"],"correct_answer":"A",'
+      '"question_type":"single_choice"}]}';
+
+  test('空响应后关掉 json 模式重试：第二次就成，题目照常入库', () async {
+    var calls = 0;
+    final client = MockClient((req) async {
+      calls++;
+      final usesJson = req.body.contains('response_format');
+      return usesJson ? chat(200, content: '') : chat(200, content: oneQuestion);
+    });
+    final res = await AIService(settings(), client: client)
+        .parseQuestionsFromRawText('1．肽键是\nA．甲\nB．乙', 0, null);
+    expect(calls, 2, reason: '第一次 json 模式空响应，第二次关掉就该成');
+    expect(res.questions, hasLength(1));
+    expect(res.questions.single.questionType, 'single_choice');
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('整块空响应：对半拆开后两半都救回，合并成 2 题', () async {
+    var calls = 0;
+    final client = MockClient((req) async {
+      calls++;
+      // 前 3 次是整块（含两段标记），之后是拆开的半块：各自只含一段标记。
+      final body = req.body;
+      final both = body.contains('AAA') && body.contains('BBB');
+      if (both) return chat(200, content: '');
+      final title = body.contains('AAA') ? '前半题' : '后半题';
+      return chat(200,
+          content:
+              '{"questions":[{"title":"$title","options":["甲","乙"],"correct_answer":"A",'
+              '"question_type":"single_choice"}]}');
+    });
+    final long = '1．AAA ${'甲' * 200}\nA．甲\nB．乙\n\n2．BBB ${'乙' * 200}\nA．丙\nB．丁';
+    final res = await AIService(settings(), client: client)
+        .parseQuestionsFromRawText(long, 0, null);
+    expect(res.questions, hasLength(2), reason: '两半都救回');
+    expect(res.questions.map((q) => q.title), containsAll(['前半题', '后半题']));
+    expect(calls, 5, reason: '整块 3 次 + 两半各 1 次');
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  test('只救回一半：成功的一半入库，失败的半块进 errors', () async {
+    final client = MockClient((req) async {
+      final body = req.body;
+      final both = body.contains('AAA') && body.contains('BBB');
+      if (both) return chat(200, content: '');
+      if (body.contains('AAA')) return chat(200, content: oneQuestion);
+      return chat(200, content: '');
+    });
+    final long = '1．AAA ${'甲' * 200}\nA．甲\nB．乙\n\n2．BBB ${'乙' * 200}\nA．丙\nB．丁';
+    final res = await AIService(settings(), client: client)
+        .parseQuestionsFromRawText(long, 0, null);
+    expect(res.questions, hasLength(1));
+    expect(res.errors, isNotEmpty);
+    expect(res.errors.join(), contains('空响应'));
+  }, timeout: const Timeout(Duration(minutes: 3)));
 }

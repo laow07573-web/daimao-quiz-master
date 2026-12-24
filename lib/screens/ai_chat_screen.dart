@@ -5,7 +5,9 @@ import '../models/question.dart';
 import '../services/app_state.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import '../utils/responsive.dart';
 import '../widgets/ai_response_widget.dart';
+import '../widgets/kit/mj_kit.dart';
 
 /// AI 对话页（Mao Des · v1.28 重做）
 ///
@@ -130,7 +132,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Text('AI 助手'),
+            Text(
+              'AI 助手',
+              style: MaoType.h3Style.copyWith(
+                color: ac.textPrimary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
             if (q != null)
               Text(
                 '第 ${app.currentQuestionIndex + 1} 题 · ${q.typeLabel}',
@@ -157,48 +165,51 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     strokeWidth: 2.5, color: ac.accent),
               ),
             )
-          : Column(
-              children: [
-                Expanded(
-                  child: ListView(
-                    controller: _scroll,
-                    padding: const EdgeInsets.fromLTRB(
-                        MaoSpace.md, MaoSpace.sm, MaoSpace.md, MaoSpace.sm),
-                    children: [
-                      if (q != null) _QuestionContextCard(question: q, ac: ac),
-                      const SizedBox(height: MaoSpace.md),
-                      if (history.isEmpty && !app.followUpLoading)
-                        _EmptyState(
+          : ResponsivePage(
+              maxWidth: 880,
+              child: Column(
+                children: [
+                  Expanded(
+                    child: ListView(
+                      controller: _scroll,
+                      padding: const EdgeInsets.fromLTRB(
+                          MaoSpace.md, MaoSpace.sm, MaoSpace.md, MaoSpace.sm),
+                      children: [
+                        if (q != null) _QuestionContextCard(question: q, ac: ac),
+                        const SizedBox(height: MaoSpace.md),
+                        if (history.isEmpty && !app.followUpLoading)
+                          _EmptyState(
+                              ac: ac,
+                              onPick: (t) {
+                                _input.text = t;
+                                _focus.requestFocus();
+                              })
+                        else
+                          for (final m in history)
+                            _ChatBubble(message: m, ac: ac),
+                        // 流式输出：已经有内容就渲染进行中的气泡（边生成边显示），
+                        // 还没有首个 chunk 时仍用三点等待指示。
+                        // 气泡组件复用 _ChatBubble（它渲染的是传入文本，文本变长即重绘）。
+                        if (app.followUpLoading && app.streamingReply.isNotEmpty)
+                          _ChatBubble(
+                            message: FollowUpMessage(
+                                role: 'assistant', content: app.streamingReply),
                             ac: ac,
-                            onPick: (t) {
-                              _input.text = t;
-                              _focus.requestFocus();
-                            })
-                      else
-                        for (final m in history)
-                          _ChatBubble(message: m, ac: ac),
-                      // 流式输出：已经有内容就渲染进行中的气泡（边生成边显示），
-                      // 还没有首个 chunk 时仍用三点等待指示。
-                      // 气泡组件复用 _ChatBubble（它渲染的是传入文本，文本变长即重绘）。
-                      if (app.followUpLoading && app.streamingReply.isNotEmpty)
-                        _ChatBubble(
-                          message: FollowUpMessage(
-                              role: 'assistant', content: app.streamingReply),
-                          ac: ac,
-                        )
-                      else if (app.followUpLoading)
-                        _TypingBubble(ac: ac),
-                    ],
+                          )
+                        else if (app.followUpLoading)
+                          _TypingBubble(ac: ac),
+                      ],
+                    ),
                   ),
-                ),
-                _InputBar(
-                  controller: _input,
-                  focus: _focus,
-                  enabled: app.settings.isConfigured && !app.followUpLoading,
-                  ac: ac,
-                  onSend: _send,
-                ),
-              ],
+                  _InputBar(
+                    controller: _input,
+                    focus: _focus,
+                    enabled: app.settings.isConfigured && !app.followUpLoading,
+                    ac: ac,
+                    onSend: _send,
+                  ),
+                ],
+              ),
             ),
     );
   }
@@ -245,12 +256,15 @@ class _QuestionContextCardState extends State<_QuestionContextCard> {
                 child: Padding(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  child: Icon(
-                    _expanded
-                        ? Icons.keyboard_arrow_up_rounded
-                        : Icons.keyboard_arrow_down_rounded,
-                    size: 18,
-                    color: ac.textTertiary,
+                  child: AnimatedRotation(
+                    turns: _expanded ? 0.5 : 0.0,
+                    duration: MaoMotion.effective(context, MaoMotion.tap),
+                    curve: MaoMotion.standard,
+                    child: Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 18,
+                      color: ac.textTertiary,
+                    ),
                   ),
                 ),
               ),
@@ -264,24 +278,39 @@ class _QuestionContextCardState extends State<_QuestionContextCard> {
             style: MaoType.captionStyle
                 .copyWith(color: ac.textPrimary, height: 1.55),
           ),
-          if (_expanded && q.options.isNotEmpty) ...[
-            const SizedBox(height: MaoSpace.xs - 2),
-            for (var i = 0; i < q.options.length; i++)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: Text(
-                  '${String.fromCharCode(65 + i)}. ${q.options[i]}',
-                  style: MaoType.captionStyle.copyWith(color: ac.textSecondary),
-                ),
-              ),
-          ],
+          MJCollapse(
+            expanded: _expanded && q.options.isNotEmpty,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: MaoSpace.xs - 2),
+                for (var i = 0; i < q.options.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Text(
+                      '${String.fromCharCode(65 + i)}. ${q.options[i]}',
+                      style: MaoType.captionStyle
+                          .copyWith(color: ac.textSecondary),
+                    ),
+                  ),
+              ],
+            ),
+          ),
           const SizedBox(height: MaoSpace.xxs + 2),
           Row(
             children: [
               Icon(Icons.check_circle_outline, size: 14, color: ac.success),
               const SizedBox(width: 4),
-              Text('答案 ${q.correctAnswer}',
-                  style: MaoType.microStyle.copyWith(color: ac.success)),
+              Expanded(
+                child: Text(
+                  '答案 ${q.correctAnswer}',
+                  maxLines: _expanded ? null : 2,
+                  overflow: _expanded
+                      ? TextOverflow.visible
+                      : TextOverflow.ellipsis,
+                  style: MaoType.microStyle.copyWith(color: ac.success),
+                ),
+              ),
             ],
           ),
         ],
@@ -434,6 +463,30 @@ class _TypingBubbleState extends State<_TypingBubble>
     with SingleTickerProviderStateMixin {
   late final AnimationController _c;
 
+  /// 三个点的透明动画：各自在 controller 上取一段错开的窗口做「暗→亮→暗」，
+  /// 由 FadeTransition 直接驱动（只改图层不重建 widget）。
+  ///
+  /// 原实现用 AnimatedBuilder + Opacity，等于每帧重建整行并让三个点各自
+  /// 重新布局——一个"正在输入"的装饰不值得每帧跑一次 build。
+  late final List<Animation<double>> _dots = List.generate(3, (i) {
+    final start = i * 0.12;
+    return TweenSequence<double>([
+      TweenSequenceItem(
+        tween: Tween(begin: 0.35, end: 1.0)
+            .chain(CurveTween(curve: Curves.easeOut)),
+        weight: 1,
+      ),
+      TweenSequenceItem(
+        tween: Tween(begin: 1.0, end: 0.35)
+            .chain(CurveTween(curve: Curves.easeIn)),
+        weight: 1,
+      ),
+    ]).animate(CurvedAnimation(
+      parent: _c,
+      curve: Interval(start, (start + 0.45).clamp(0.0, 1.0)),
+    ));
+  });
+
   @override
   void initState() {
     super.initState();
@@ -488,31 +541,25 @@ class _TypingBubbleState extends State<_TypingBubble>
               ),
               border: Border.all(color: ac.border, width: MaoShadow.hairline),
             ),
-            child: AnimatedBuilder(
-              animation: _c,
-              builder: (_, __) => Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < 3; i++)
-                    Padding(
-                      padding: EdgeInsets.only(right: i < 2 ? 4 : 0),
-                      child: Opacity(
-                        opacity: 0.35 +
-                            0.65 *
-                                ((1 - ((_c.value - i * 0.18).abs() % 0.5) / 0.5)
-                                    .clamp(0.0, 1.0)),
-                        child: Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            color: ac.accent,
-                            shape: BoxShape.circle,
-                          ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < 3; i++)
+                  Padding(
+                    padding: EdgeInsets.only(right: i < 2 ? 4 : 0),
+                    child: FadeTransition(
+                      opacity: _dots[i],
+                      child: Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: ac.accent,
+                          shape: BoxShape.circle,
                         ),
                       ),
                     ),
-                ],
-              ),
+                  ),
+              ],
             ),
           ),
         ],

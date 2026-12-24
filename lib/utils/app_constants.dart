@@ -1,7 +1,7 @@
 /// v1.0.2 设计审查修复：魔法数集中管理（此前散落各页面，改一处漏一处）。
 library;
 
-/// 版本号（首页页脚 / 我的页入口 / 关于弹窗共用）。
+/// 版本号（首页页脚 / 我的页底部共用）。
 ///
 /// **唯一来源是 `pubspec.yaml` 的 `version:` 字段**（形如 `1.28.1+20`）：
 /// 构建脚本与 CI 会传 `--dart-define=APP_VERSION=v<版本名>.<构建号>` 覆盖它，
@@ -12,7 +12,7 @@ library;
 /// 把关——改了 pubspec 却忘了同步这里，测试会红。这正是「APK versionName 误标」
 /// 那类事故的根因，所以用测试锁住，而不是靠记性。
 const String kAppVersion =
-    String.fromEnvironment('APP_VERSION', defaultValue: 'v1.29.0.21');
+    String.fromEnvironment('APP_VERSION', defaultValue: 'v2.0.0.22');
 
 /// 刷题数量「全部」哨兵值（9999）
 const int kQuestionCountAll = 9999;

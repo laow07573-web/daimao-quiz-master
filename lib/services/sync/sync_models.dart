@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 /// 局域网同步：信标与设备模型（纯 `dart:io`，无第三方网络插件）
 
@@ -102,44 +103,95 @@ class SyncBankConflict {
       '本机 $localCount 题 / 对端 $peerCount 题，其中对端多出 $additionCount 题';
 }
 
+/// UDP 广播信标（设备发现用）。
+///
+/// **2026-10-14 P1-5 加固**：信标是纯明文广播，同网段任何人都能嗅到，
+/// 所以它不再携带 `device_id` —— 否则任何人嗅到一个信标就能用
+/// `HMAC(固定盐, device_id)` 算出本机识别码、直接拉走或推入整库。
+///
+/// 线上只留四样：应用标识、设备名、同步端口，以及一个**一次性对端标识**
+/// [token]（进程内随机生成，只用于「同一台设备重复信标去重」，
+/// 与识别码没有任何推导关系——拿到它也换不到数据）。
+///
+/// 真实 device_id 绝不出现在广播里；它只在 HTTP 交换阶段（过了识别码
+/// 闸门与请求签名之后）才可能出现。
 class SyncBeacon {
   /// 协议魔数：过滤局域网内其他应用的 UDP 包
   static const String appTag = 'flashcard_sync';
-  static const int protocolVersion = 1;
+  static const int protocolVersion = 2;
 
-  final String deviceId;
+  /// 线上对端标识字段名（刻意不叫 device_id，避免被当成设备身份复用）
+  static const String tokenField = 'peer_token';
+
   final String deviceName;
   final int port;
 
+  /// 一次性对端标识：同一进程内稳定（便于去重），不可反推 device_id。
+  final String token;
+
+  /// 本机自身的 device_id，**仅供发现层忽略自己的回环**（[encode] 绝不写它）。
+  /// 由 [decode] 产生时，这里放的是报文里的**匿名对端标识**（不是真 device_id）。
+  final String deviceId;
+
   const SyncBeacon({
-    required this.deviceId,
     required this.deviceName,
     required this.port,
+    this.token = '',
+    this.deviceId = '',
   });
 
-  String encode() => jsonEncode({
-        'app': appTag,
-        'v': protocolVersion,
-        'device_id': deviceId,
-        'device_name': deviceName,
-        'port': port,
-      });
+  /// 生成一个不可反推的一次性对端标识（16 字节随机 → 32 位十六进制）
+  static String newToken([Random? random]) {
+    final r = random ?? Random.secure();
+    return List<int>.generate(16, (_) => r.nextInt(256))
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+  }
 
-  /// 解码信标；非法/他应用数据返回 null
+  /// 线上报文：**不含 device_id**。
+  ///
+  /// 必须先在构造时给出 [token] —— 信标是明文广播，绝不能把 device_id
+  /// 或任何能推导识别码的值写出去。调错时**在 debug 下立刻抛错**，
+  /// 而不是静默退回 device_id 把真实身份漏出去。
+  String encode() {
+    assert(token.isNotEmpty,
+        'SyncBeacon.token 不能为空：信标不得广播 device_id（P1-5）');
+    return jsonEncode({
+      'app': appTag,
+      'v': protocolVersion,
+      'device_name': deviceName,
+      'port': port,
+      tokenField: token,
+    });
+  }
+
+  /// 解码信标；非法/他应用数据返回 null。
+  ///
+  /// 兼容 v1 旧报文（老对端），但一律**只**取 [tokenField]/`device_id` 作为
+  /// 匿名对端标识写回 [deviceId]（发现层用它去重与忽略自己的回环）：
+  /// - 新报文：取 `peer_token`；
+  /// - 旧报文：取其中 `device_id`，但它已经暴露过，只当匿名标识用，
+  ///   绝不再作为派生识别码的输入（本机校验已改成白名单 + 签名）。
   static SyncBeacon? decode(String raw) {
     try {
       final dynamic parsed = jsonDecode(raw);
       if (parsed is! Map<String, dynamic>) return null;
       if (parsed['app'] != appTag) return null;
-      final deviceId = parsed['device_id'];
       final port = parsed['port'];
-      if (deviceId is! String || deviceId.isEmpty) return null;
       if (port is! int || port <= 0) return null;
       final name = parsed['device_name'];
+      final token = parsed[tokenField];
+      final legacyId = parsed['device_id'];
+      final identity = token is String && token.isNotEmpty
+          ? token
+          : (legacyId is String ? legacyId : '');
+      if (identity.isEmpty) return null;
       return SyncBeacon(
-        deviceId: deviceId,
         deviceName: name is String ? name : '',
         port: port,
+        token: token is String ? token : '',
+        // 匿名对端标识（不是真 device_id：新报文里根本没有这个值）
+        deviceId: identity,
       );
     } catch (_) {
       return null;

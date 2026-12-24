@@ -3,8 +3,11 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-$src = 'd:\dev\flashcard_app\assets\app_logo.png'
-$dst = 'd:\dev\flashcard_app\windows\runner\resources\app_icon.ico'
+# 路径相对本脚本推导（tools\ 的上一级 = 仓库根），换机器不再失效
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$src = Join-Path $root 'assets\app_logo.png'
+$dst = Join-Path $root 'windows\runner\resources\app_icon.ico'
+if (-not (Test-Path $src)) { throw "找不到源图：$src" }
 
 function Get-BmpEntry([System.Drawing.Bitmap]$bmp, [int]$size) {
     $resized = New-Object System.Drawing.Bitmap($bmp, $size, $size)

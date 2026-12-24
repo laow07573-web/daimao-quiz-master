@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import 'services/app_state.dart';
 import 'services/perf_probe.dart';
 import 'services/database_service.dart';
 import 'services/debug_log_service.dart';
+import 'services/pen_channel.dart';
 import 'services/theme_service.dart';
 import 'services/tamper_check.dart';
 import 'services/reminder_service.dart';
@@ -99,6 +101,7 @@ RandomAccessFile? _appLockRaf;
 
 Future<bool> _acquireSingleInstanceLock() async {
   if (Platform.isAndroid) return true; // 移动端系统已保证单实例前台，无需锁
+  RandomAccessFile? raf;
   try {
     final dir = p.join(
         Platform.environment['LOCALAPPDATA'] ??
@@ -106,14 +109,69 @@ Future<bool> _acquireSingleInstanceLock() async {
             '.',
         'flashcard_app');
     await Directory(dir).create(recursive: true);
-    final raf = await File(p.join(dir, 'app.lock')).open(mode: FileMode.write);
+    raf = await File(p.join(dir, 'app.lock')).open(mode: FileMode.write);
     // 非阻塞语义：拿不到锁（另一实例持有）2 秒即放弃，避免启动卡死
     await raf.lock(FileLock.exclusive).timeout(const Duration(seconds: 2));
     _appLockRaf = raf; // 持有到进程退出，防 GC 提前释放锁
     return true;
   } catch (_) {
+    try {
+      await raf?.close();
+    } catch (_) {}
     return false;
   }
+}
+
+/// 统一装配主应用依赖（SyncEngine、提醒补发、笔压通道），供正常启动与 DB 重置恢复共用。
+Future<void> _launchMainApp(
+  AppState appState,
+  ThemeService themeService, {
+  Future<void> Function()? initApp,
+}) async {
+  runApp(
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: appState),
+        ChangeNotifierProvider.value(value: themeService),
+        ChangeNotifierProvider.value(value: SyncEngine.instance),
+      ],
+      child: FlashcardApp(
+        initApp: initApp,
+        onInitError: (e) => runApp(_DbErrorApp(error: '$e')),
+      ),
+    ),
+  );
+
+  // 非首帧关键依赖放到首帧渲染后再异步启动，避免卡在系统冷启动黑屏/图标页
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    PenChannel.install();
+    unawaited(() async {
+      try {
+        await ReminderService.instance.init();
+        await ReminderService.instance.syncSchedule();
+      } catch (e) {
+        DebugLogService.instance.log('REMINDER', '提醒服务初始化失败: $e');
+      }
+      unawaited(
+          ReminderService.instance.catchUpReminderIfMissed().catchError((_) {}));
+    }());
+  });
+}
+
+Future<void> _initAppServices(
+  AppState appState,
+  ThemeService themeService,
+) async {
+  await appState.init();
+  final syncEngine = SyncEngine.instance;
+  syncEngine.onSyncApplied = () {
+    appState.refreshAfterSync();
+  };
+  unawaited(
+    syncEngine.start(autoSync: appState.settings.autoSync).catchError((e) {
+      DebugLogService.instance.log('SYNC', '同步服务启动失败: $e');
+    }),
+  );
 }
 
 void main() async {
@@ -137,52 +195,16 @@ void main() async {
   }
 
   final appState = AppState();
-  try {
-    await appState.init();
-  } catch (e) {
-    // v1.0.2 修复：数据库损坏/半替换导致初始化失败时不再黑屏，
-    // 展示恢复页（可重置数据库或退出）
-    runApp(_DbErrorApp(error: '$e'));
-    return;
-  }
   final themeService = ThemeService();
-  await themeService.init(); // v1.0.2 修复：恢复上次选择的主题
-
-  // v1.0.2: 每日提醒（前台服务 + AlarmManager 双保险）；
-  // 通知服务初始化异常不阻塞进入主界面
+  // 先快速恢复主题避免首帧主题闪烁；其余 DB/同步初始化放到 SplashScreen 播放期并行完成
   try {
-    await ReminderService.instance.init();
-    await ReminderService.instance.syncSchedule();
-  } catch (e) {
-    // v1.0.2 设计审查修复：初始化失败至少留日志，不再完全静默
-    DebugLogService.instance.log('REMINDER', '提醒服务初始化失败: $e');
-  }
-  try {
-    ReminderService.instance.catchUpReminderIfMissed();
+    await themeService.init();
   } catch (_) {}
 
-  // 局域网同步（v11）：同步服务端与设备发现启动。
-  // 失败（如端口被占尽/系统限制）不阻塞进入主界面，设置页可手动重试同步。
-  final syncEngine = SyncEngine.instance;
-  syncEngine.onSyncApplied = () {
-    // 落库后刷新题库/统计（防 dispose 竞态，异步回调内部自保）
-    appState.refreshAfterSync();
-  };
-  try {
-    await syncEngine.start(autoSync: appState.settings.autoSync);
-  } catch (e) {
-    DebugLogService.instance.log('SYNC', '同步服务启动失败: $e');
-  }
-
-  runApp(
-    MultiProvider(
-      providers: [
-        ChangeNotifierProvider.value(value: appState),
-        ChangeNotifierProvider.value(value: themeService),
-        ChangeNotifierProvider.value(value: syncEngine),
-      ],
-      child: const FlashcardApp(),
-    ),
+  await _launchMainApp(
+    appState,
+    themeService,
+    initApp: () => _initAppServices(appState, themeService),
   );
 }
 
@@ -239,36 +261,29 @@ class _DbErrorApp extends StatefulWidget {
 
 class _DbErrorAppState extends State<_DbErrorApp> {
   bool _resetting = false;
+  String? _resetError;
 
   Future<void> _resetAndRetry() async {
-    setState(() => _resetting = true);
+    setState(() {
+      _resetting = true;
+      _resetError = null;
+    });
     try {
       await DatabaseService.instance.resetDatabase();
       final appState = AppState();
       await appState.init();
       final themeService = ThemeService();
       await themeService.init();
-      try {
-        await ReminderService.instance.init();
-        await ReminderService.instance.syncSchedule();
-      } catch (_) {}
       if (!mounted) return;
-      runApp(
-        MultiProvider(
-          providers: [
-            ChangeNotifierProvider.value(value: appState),
-            ChangeNotifierProvider.value(value: themeService),
-            ChangeNotifierProvider.value(value: SyncEngine.instance),
-          ],
-          child: const FlashcardApp(),
-        ),
-      );
+      await _launchMainApp(appState, themeService);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _resetting = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('重置失败：$e')),
-      );
+      // _FallbackScaffold 的 MaterialApp 在本 State 下方，不能越级调 ScaffoldMessenger.of(context)；
+      // 直接在页面正文展示重置失败详情。
+      setState(() {
+        _resetting = false;
+        _resetError = '重置失败：$e';
+      });
     }
   }
 
@@ -278,7 +293,8 @@ class _DbErrorAppState extends State<_DbErrorApp> {
         iconColor: _Fallback.warn,
         title: '数据初始化失败',
         message: '本地数据文件可能已损坏。可以重置数据后重新开始（将清空全部题库与记录），'
-            '\n或退出应用。\n\n错误详情：${widget.error}',
+            '\n或退出应用。\n\n错误详情：${widget.error}'
+            '${_resetError == null ? '' : '\n\n$_resetError'}',
         actions: [
           FilledButton.icon(
             onPressed: _resetting ? null : _resetAndRetry,
@@ -300,7 +316,14 @@ class _DbErrorAppState extends State<_DbErrorApp> {
 }
 
 class FlashcardApp extends StatefulWidget {
-  const FlashcardApp({super.key});
+  const FlashcardApp({
+    super.key,
+    this.initApp,
+    this.onInitError,
+  });
+
+  final Future<void> Function()? initApp;
+  final void Function(Object error)? onInitError;
 
   @override
   State<FlashcardApp> createState() => _FlashcardAppState();
@@ -363,7 +386,10 @@ class _FlashcardAppState extends State<FlashcardApp> {
           statusBarColor: Colors.transparent,
           statusBarIconBrightness: statusBarIconBrightness,
         ),
-        child: const SplashScreen(),
+        child: SplashScreen(
+          initApp: widget.initApp,
+          onInitError: widget.onInitError,
+        ),
       ),
     );
   }

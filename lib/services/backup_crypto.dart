@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -30,6 +31,13 @@ import 'package:pointycastle/export.dart';
 ///
 /// **口令错误与文件损坏无法区分**：GCM 的 MAC 校验失败一律返回 null，
 /// 由调用方提示「口令错误或文件已损坏」——这是刻意的，不泄露额外信息。
+///
+/// **口令编码**：密钥派生时口令按 UTF-8 取字节（1.29.0 及更早是 UTF-16 码元，
+/// 见 [deriveKey]）。既有备份仍然打得开：[decrypt] 在 UTF-8 试不通、且口令含
+/// 非 ASCII 字符时，会再用旧版派生方式试一次。格式版本号刻意**不**提升——
+/// 容器格式没变，而且纯 ASCII 口令的新备份仍能被旧版本 App 读回，提升版本号
+/// 会把这条前向兼容路径一并断掉（非 ASCII 口令的新备份旧版本读不了，这是
+/// 改用 UTF-8 的固有代价，无法避免）。
 class BackupCrypto {
   BackupCrypto._();
 
@@ -64,10 +72,38 @@ class BackupCrypto {
   }
 
   /// 派生密钥：PBKDF2-HMAC-SHA256(password, salt, iterations) → 32 字节
-  static Uint8List deriveKey(String password, Uint8List salt, int iterations) {
+  ///
+  /// 口令按 **UTF-8** 取字节。1.29.0 及更早取的是 `password.codeUnits`
+  /// （UTF-16 码元，见 [deriveKeyLegacy]）：纯 ASCII 口令两者完全一致，
+  /// 只有中文等非 ASCII 口令会派生出不同的密钥——而「UTF-16 码元」在 Dart
+  /// 之外没有对应概念，同一口令在不同实现/平台下会得到不同密钥，所以改用
+  /// UTF-8（PBKDF2 文档推荐的字符串编码方式）。
+  ///
+  /// **兼容**：读既有备份不受影响——[decrypt] 先按本方式试，失败再按
+  /// [deriveKeyLegacy] 试一次（纯 ASCII 口令不必重试，两种派生本来就相同）。
+  /// 回归测试见 test/backup_crypto_legacy_test.dart。
+  static Uint8List deriveKey(String password, Uint8List salt, int iterations) =>
+      _pbkdf2(utf8.encode(password), salt, iterations);
+
+  /// 旧版（≤1.29.0）的密钥派生：口令按 UTF-16 码元取字节，超出 0xFF 的码元
+  /// 被截断成一个字节。**只用于解开既有备份**，新加密一律走 [deriveKey]。
+  static Uint8List deriveKeyLegacy(
+          String password, Uint8List salt, int iterations) =>
+      _pbkdf2(password.codeUnits, salt, iterations);
+
+  static Uint8List _pbkdf2(
+      List<int> passwordBytes, Uint8List salt, int iterations) {
     final derivator = PBKDF2KeyDerivator(HMac(SHA256Digest(), 64))
       ..init(Pbkdf2Parameters(salt, iterations, 32));
-    return derivator.process(Uint8List.fromList(password.codeUnits));
+    return derivator.process(Uint8List.fromList(passwordBytes));
+  }
+
+  /// 口令里是否含非 ASCII 字符（决定解密时要不要再按旧版方式试一次）。
+  static bool _hasNonAscii(String password) {
+    for (final unit in password.codeUnits) {
+      if (unit > 0x7F) return true;
+    }
+    return false;
   }
 
   /// 加密整个 [plain]，返回容器字节。
@@ -88,18 +124,21 @@ class BackupCrypto {
     final nonce = _randomBytes(_nonceLen);
     final key = deriveKey(password, salt, iterations);
 
+    final header = Uint8List(headerLength);
+    header.setRange(0, 5, magic);
+    header[5] = formatVersion;
+    header[6] = iterCode;
+    header.setRange(7, 7 + _saltLen, salt);
+    header.setRange(7 + _saltLen, headerLength, nonce);
+
     final cipher = GCMBlockCipher(AESEngine())
-      ..init(true, AEADParameters(KeyParameter(key), _tagLen * 8, nonce, Uint8List(0)));
+      ..init(true, AEADParameters(KeyParameter(key), _tagLen * 8, nonce, header));
     final out = Uint8List(cipher.getOutputSize(data.length));
     final len1 = cipher.processBytes(data, 0, data.length, out, 0);
     final len2 = cipher.doFinal(out, len1);
 
     final result = Uint8List(headerLength + len1 + len2);
-    result.setRange(0, 5, magic);
-    result[5] = formatVersion;
-    result[6] = iterCode;
-    result.setRange(7, 7 + _saltLen, salt);
-    result.setRange(7 + _saltLen, headerLength, nonce);
+    result.setRange(0, headerLength, header);
     result.setRange(headerLength, headerLength + len1 + len2, out);
     return result;
   }
@@ -119,20 +158,45 @@ class BackupCrypto {
     final iterations = iterationsByCode[iterCode];
     if (iterations == null) return null;
 
+    final header = Uint8List.sublistView(data, 0, headerLength);
     final salt = Uint8List.sublistView(data, 7, 7 + _saltLen);
     final nonce = Uint8List.sublistView(data, 7 + _saltLen, headerLength);
     final body = Uint8List.sublistView(data, headerLength);
 
-    final key = deriveKey(password, salt, iterations);
+    // 1. 新版：header 作为 GCM AAD 绑定防篡改；
+    // 2. 兼容既有容器：AAD 为空后再试（含 <=1.29.0 的非 ASCII codeUnits 派生）。
+    final utf8Key = deriveKey(password, salt, iterations);
+    final withAad = _decryptBody(utf8Key, nonce, body, aad: header);
+    if (withAad != null) return withAad;
+
+    final plain = _decryptBody(utf8Key, nonce, body, aad: Uint8List(0));
+    if (plain != null) return plain;
+
+    if (_hasNonAscii(password)) {
+      final legacyKey = deriveKeyLegacy(password, salt, iterations);
+      final legacyPlain =
+          _decryptBody(legacyKey, nonce, body, aad: Uint8List(0));
+      if (legacyPlain != null) return legacyPlain;
+    }
+    return null; // 全部尝试都失败：口令错误或数据被改动
+  }
+
+  /// 用给定密钥解开 AEAD 密文体。MAC 校验失败（口令不对 / 数据被改）返回 null。
+  static Uint8List? _decryptBody(
+    Uint8List key,
+    Uint8List nonce,
+    Uint8List body, {
+    required Uint8List aad,
+  }) {
     try {
       final cipher = GCMBlockCipher(AESEngine())
-        ..init(false, AEADParameters(KeyParameter(key), _tagLen * 8, nonce, Uint8List(0)));
+        ..init(false, AEADParameters(KeyParameter(key), _tagLen * 8, nonce, aad));
       final out = Uint8List(cipher.getOutputSize(body.length));
       final len1 = cipher.processBytes(body, 0, body.length, out, 0);
       final len2 = cipher.doFinal(out, len1);
       return Uint8List.sublistView(out, 0, len1 + len2);
     } catch (_) {
-      return null; // MAC 校验失败：口令错误或数据被改动
+      return null;
     }
   }
 

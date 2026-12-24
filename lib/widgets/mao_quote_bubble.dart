@@ -18,10 +18,11 @@ import '../utils/design_tokens.dart';
 class MaoQuoteBubble {
   MaoQuoteBubble._();
 
-  /// 气泡总存活时长：淡入 140ms + 停留 1500ms + 淡出 220ms
-  static const Duration fadeIn = Duration(milliseconds: 140);
-  static const Duration hold = Duration(milliseconds: 1500);
-  static const Duration fadeOut = Duration(milliseconds: 220);
+  /// 气泡总存活时长：淡入 140ms + 停留 1500ms + 淡出 140ms
+  /// 出场必须快于进场（原 fadeOut 220ms 比 fadeIn 还慢，违反了这条）。
+  static const Duration fadeIn = MaoMotion.exit;
+  static const Duration hold = MaoMotion.toast;
+  static const Duration fadeOut = MaoMotion.exit;
   static Duration get total => fadeIn + hold + fadeOut;
 
   static OverlayEntry? _entry;

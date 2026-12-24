@@ -103,6 +103,17 @@ class HitokotoService {
     }
   }
 
+  /// 清洗并校验外站返回的一言：剥离控制字符/换行，超长（>80 字符）或为空拒绝。
+  static String? sanitizeQuote(dynamic raw) {
+    if (raw is! String) return null;
+    final cleaned = raw
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty || cleaned.length > 80) return null;
+    return cleaned;
+  }
+
   static Future<String?> _doFetch() async {
     try {
       final resp = await http
@@ -111,9 +122,8 @@ class HitokotoService {
       }).timeout(const Duration(seconds: 5));
       if (resp.statusCode != 200) return null;
       final data = jsonDecode(utf8.decode(resp.bodyBytes));
-      final text = data['hitokoto'] as String?;
-      if (text == null || text.trim().isEmpty) return null;
-      return text.trim();
+      if (data is! Map) return null;
+      return sanitizeQuote(data['hitokoto']);
     } catch (_) {
       return null;
     }

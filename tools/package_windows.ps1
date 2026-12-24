@@ -37,7 +37,7 @@ Copy-Item (Join-Path $root 'LICENSE') "$pkgDir\LICENSE.txt"
 
 # 使用说明
 @'
-猫卷 · Windows 桌面版
+猫卷 2.0 · Windows 桌面版
 ====================
 
 运行：双击 猫卷.exe（或 flashcard_app.exe）即可，无需安装。
@@ -46,6 +46,8 @@ Copy-Item (Join-Path $root 'LICENSE') "$pkgDir\LICENSE.txt"
 - 数据保存在 %LOCALAPPDATA%\flashcard_app\flashcard.db（SQLite 数据库）
 - 首次启动若被 SmartScreen 提示"未识别的应用"，点「更多信息 → 仍要运行」即可（未做代码签名）
 - 手写批注：刷题页右上角画笔按钮进入；鼠标按住左键即可书写
+- 桌面快捷操作：答题页按 N 键可滑出 Markdown 笔记本（支持加粗、高亮、彩色文字、5 星评级）；计算题支持物理键盘与数学公式键盘双输入
+- 笔记管理：在「我的 → 我的笔记」按学科与题型整理、合并相近学科，并可直接写入本地文件夹导出为 Obsidian 仓库
 '@ | Out-File "$pkgDir\使用说明.txt" -Encoding UTF8
 
 $zipPath = Join-Path $distRoot "$(Split-Path $pkgDir -Leaf).zip"

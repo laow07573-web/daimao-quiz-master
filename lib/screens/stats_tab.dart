@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../utils/design_tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -7,6 +9,8 @@ import '../services/theme_service.dart';
 import '../widgets/guide/guide_anchor.dart';
 import '../widgets/guide/guide_steps.dart';
 import '../widgets/kit/mj_kit.dart';
+import '../widgets/kit/telemetry_kit.dart';
+import '../utils/accuracy_ranking.dart';
 import '../utils/format_utils.dart';
 import '../utils/responsive.dart';
 import '../widgets/monthly_calendar.dart';
@@ -72,6 +76,7 @@ class StatsTabState extends State<StatsTab>
     // 注意：排行/错题统计/历史记录的数据由 _AccuracyRanking 自己在首次
     // 构建时按需触发（见其 didChangeDependencies → onLoaded），不要再在这里
     // 额外调用 _loadRankings，否则进页面会重复查两遍库。
+    _loadedStatsRevision = context.read<AppState>().statsRevision;
     _loadAll();
   }
 
@@ -130,9 +135,6 @@ class StatsTabState extends State<StatsTab>
 
   Future<void> _switchPeriod(String period) async {
     if (_period == period) return;
-    // 只有周期切换这一条路径触发概览数字滚动；其余刷新/滚动重挂载都不演。
-    _overviewCtrl.duration = MaoMotion.effective(context, MaoMotion.slow);
-    _overviewCtrl.forward(from: 0);
     setState(() => _period = period);
     try {
       final appState = context.read<AppState>();
@@ -146,6 +148,9 @@ class StatsTabState extends State<StatsTab>
         _periodDuration = periodStats.totalDurationSeconds;
         _longestStreak = longestStreak;
       });
+      // 数据到达后再从 0 滚动到新值，避免旧数据闪动或动画中途被覆盖
+      _overviewCtrl.duration = MaoMotion.effective(context, MaoMotion.slow);
+      _overviewCtrl.forward(from: 0);
     } catch (_) {
       // 静默
     }
@@ -200,9 +205,12 @@ class StatsTabState extends State<StatsTab>
 
   @override
   Widget build(BuildContext context) {
-    // 统计口径变化时自动重载（答题结束 / 导入 / 改判 / 模拟数据…）
+    // 统计口径变化时自动重载（答题结束 / 导入 / 改判 / 模拟数据…）；
+    // 仅在统计页处于前台可见时执行，避免 IndexedStack 后台 Tab 在刷题结算转场时抢跑 SQLite + 热力图重建
+    final visible =
+        (ModalRoute.of(context)?.isCurrent ?? true) && TickerMode.of(context);
     final rev = context.select<AppState, int>((s) => s.statsRevision);
-    if (rev != _loadedStatsRevision) {
+    if (visible && rev != _loadedStatsRevision) {
       _loadedStatsRevision = rev;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) refresh();
@@ -210,109 +218,119 @@ class StatsTabState extends State<StatsTab>
     }
     final ac = AppThemeColors.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('统计'),
-        // v1.0.2 UI 设计稿：右侧刷新图标（预留刷新数据方法）
-        actions: [
-          IconButton(
-            tooltip: '刷新',
-            icon: const Icon(Icons.refresh),
-            onPressed: () async {
-              await _loadAll();
-              await _loadRankings();
-            },
-          ),
-        ],
-      ),
+      // 宽屏见 [MaoPageHeader]：导航已在左侧，不再重复一条 AppBar
+      appBar: isWideLayout(context)
+          ? null
+          : AppBar(
+              title: const Text('统计'),
+              actions: [
+                IconButton(
+                  tooltip: '刷新',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: () async {
+                    await _loadAll();
+                    await _loadRankings();
+                  },
+                ),
+              ],
+            ),
       // 平板适配：内容限宽居中（手机无影响）；
       // v1.0.3 宽屏重设计：宽屏限宽自动提升至 1080 + 区块双列并排
       body: ResponsivePage(
-        child: AnimatedSwitcher(
-          // 统计页包含热力图和图表，避免重内容与淡入动画叠加造成闪屏。
-          duration: Duration.zero,
-          switchInCurve: MaoMotion.standard,
-          child: _loading
-              ? const _StatsSkeleton(key: ValueKey('stats-loading'))
-              : _error != null
-                  ? _ErrorView(
-                      key: const ValueKey('stats-error'),
-                      error: _error!,
-                      onRetry: _loadAll)
-                  : RefreshIndicator(
-                      key: const ValueKey('stats-body'),
-                      onRefresh: _loadAll,
-                      child: ListView(
-                        padding: const EdgeInsets.all(14),
-                        children: isWideLayout(context)
-                            ? _buildWideSections(ac)
-                            : [
-                                // 统计口径包含模拟数据时明确提示，避免把模拟数字当成真实成绩
-                                ..._simulatedNotice(ac),
-                                // 区块进场：fade + 6px 上移错落（仅前几个演，见 _StaggerEnter）
-                                _StaggerEnter(
-                                  index: 0,
-                                  child: GuideAnchor(
-                                    id: GuideAnchorIds.statsOverview,
-                                    child: _buildOverview(context),
-                                  ),
-                                ),
-                                const SizedBox(height: 14),
-                                // 2026-10-08 性能：热力图与趋势图是全页最重的两块，
-                                // ① 不做进场错落动画（对整块做大范围 Opacity 正是进页面
-                                //    那一下卡顿的来源）② 各自加 RepaintBoundary，滚动时
-                                //    不会带着它们一起重绘。
-                                _SectionCard(
-                                  title: '年度坚持',
-                                  child: RepaintBoundary(
-                                      child: _buildYearHeatmap(ac)),
-                                ),
-                                const SizedBox(height: 14),
-                                _SectionCard(
-                                  title: '近一年趋势',
-                                  child: RepaintBoundary(
-                                      child: TrendChart(
-                                          days: _trendData,
-                                          onDaySelected: _showTrendDayDetail)),
-                                ),
-                                const SizedBox(height: 14),
-                                _StaggerEnter(
-                                  index: 3,
-                                  child: _SectionCard(
-                                    title: '正确率排行',
-                                    child: _AccuracyRanking(
-                                      banks: _bankAccuracy,
-                                      kps: _kpAccuracy,
-                                      onLoaded: _loadRankings,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 14),
-                                _StaggerEnter(
-                                  index: 4,
-                                  child: _SectionCard(
-                                    title: '错题统计',
-                                    child: _ErrorStatsSection(
-                                      stats: _errorStats,
-                                      onLoaded: _loadRankings,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 14),
-                                // v1.0.2 七项改进：隐藏/恢复今日记录入口已移入开发者模式
-                                _StaggerEnter(
-                                  index: 5,
-                                  child: _SectionCard(
-                                    title: '历史记录',
-                                    child: _HistorySection(
-                                        sessions: _recentSessions,
-                                        bankNames: _sessionBankNames),
-                                  ),
-                                ),
-                                const SizedBox(height: 20),
-                              ],
+        maxWidth: MaoWorkbench.maxWidth,
+        // 这里原本是 duration: Duration.zero 的 AnimatedSwitcher——零时长的切换器
+        // 是死代码（评审记为「该删」），而且它暗示"这里会动"却什么也不做。
+        child: _loading
+            ? const _StatsSkeleton(key: ValueKey('stats-loading'))
+            : _error != null
+                ? _ErrorView(
+                    key: const ValueKey('stats-error'),
+                    error: _error!,
+                    onRetry: _loadAll)
+                : RefreshIndicator(
+                    key: const ValueKey('stats-body'),
+                    onRefresh: () async {
+                      await _loadAll();
+                      await _loadRankings();
+                    },
+                    child: ListView(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: workbenchPageGutter(context),
+                        vertical: 14,
                       ),
+                      children: isWideLayout(context)
+                          ? _buildWideSections(ac)
+                          : [
+                              // 统计口径包含模拟数据时明确提示，避免把模拟数字当成真实成绩
+                              ..._simulatedNotice(ac),
+                              // 区块进场：fade + 6px 上移错落（仅前几个演，见 _StaggerEnter）
+                              _StaggerEnter(
+                                index: 0,
+                                child: GuideAnchor(
+                                  id: GuideAnchorIds.statsOverview,
+                                  child: _buildOverview(context),
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              // 2026-10-08 性能：热力图与趋势图是全页最重的两块，
+                              // ① 不做进场错落动画（对整块做大范围 Opacity 正是进页面
+                              //    那一下卡顿的来源）② 各自加 RepaintBoundary，滚动时
+                              //    不会带着它们一起重绘。
+                              _SectionCard(
+                                anchorId: GuideAnchorIds.statsHeatmap,
+                                title: '年度坚持',
+                                child: RepaintBoundary(
+                                    child: _buildYearHeatmap(ac)),
+                              ),
+                              const SizedBox(height: 14),
+                              _SectionCard(
+                                anchorId: GuideAnchorIds.statsTrend,
+                                title: '近一年趋势',
+                                child: RepaintBoundary(
+                                    child: TrendChart(
+                                        days: _trendData,
+                                        onDaySelected: _showTrendDayDetail)),
+                              ),
+                              const SizedBox(height: 14),
+                              _StaggerEnter(
+                                index: 3,
+                                child: _SectionCard(
+                                  anchorId: GuideAnchorIds.statsRank,
+                                  title: '正确率排行',
+                                  child: _AccuracyRanking(
+                                    banks: _bankAccuracy,
+                                    kps: _kpAccuracy,
+                                    onLoaded: _loadRankings,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              _StaggerEnter(
+                                index: 4,
+                                child: _SectionCard(
+                                  title: '到期与复习',
+                                  child: _ErrorStatsSection(
+                                    stats: _errorStats,
+                                    onLoaded: _loadRankings,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              // v1.0.2 七项改进：隐藏/恢复今日记录入口已移入开发者模式
+                              _StaggerEnter(
+                                index: 5,
+                                child: _SectionCard(
+                                  anchorId: GuideAnchorIds.statsHistory,
+                                  title: '历史记录',
+                                  child: _HistorySection(
+                                      sessions: _recentSessions,
+                                      bankNames: _sessionBankNames),
+                                ),
+                              ),
+                              const SizedBox(height: 20),
+                            ],
                     ),
-        ),
+                  ),
       ),
     );
   }
@@ -327,6 +345,21 @@ class StatsTabState extends State<StatsTab>
   /// v1.0.3 窗口自适应：并排区块改用 AdaptivePair，窗口拖窄时自动上下堆叠。
   List<Widget> _buildWideSections(AppThemeColors ac) {
     return [
+      MaoPageHeader(
+        index: '03',
+        title: '统计',
+        meta: 'STATS / 学习记录',
+        actions: [
+          IconButton(
+            tooltip: '刷新',
+            icon: Icon(Icons.refresh, color: ac.textSecondary),
+            onPressed: () async {
+              await _loadAll();
+              await _loadRankings();
+            },
+          ),
+        ],
+      ),
       // 提示条在宽屏同样置顶
       ..._simulatedNotice(ac),
       // 区块进场：fade + 6px 上移错落（仅前几个演，见 _StaggerEnter）
@@ -345,11 +378,13 @@ class StatsTabState extends State<StatsTab>
         equalHeight: true,
         targetHeight: _quarterCardHeight,
         first: _SectionCard(
+          anchorId: GuideAnchorIds.statsHeatmap,
           title: '年度坚持',
           fillHeight: true,
           child: RepaintBoundary(child: _buildYearHeatmap(ac)),
         ),
         second: _SectionCard(
+          anchorId: GuideAnchorIds.statsTrend,
           title: '近一年趋势',
           fillHeight: true,
           child: RepaintBoundary(
@@ -362,6 +397,7 @@ class StatsTabState extends State<StatsTab>
         first: _StaggerEnter(
           index: 3,
           child: _SectionCard(
+            anchorId: GuideAnchorIds.statsRank,
             title: '正确率排行',
             child: _AccuracyRanking(
               banks: _bankAccuracy,
@@ -373,7 +409,7 @@ class StatsTabState extends State<StatsTab>
         second: _StaggerEnter(
           index: 4,
           child: _SectionCard(
-            title: '错题统计',
+            title: '到期与复习',
             child: _ErrorStatsSection(
               stats: _errorStats,
               onLoaded: _loadRankings,
@@ -385,6 +421,7 @@ class StatsTabState extends State<StatsTab>
       _StaggerEnter(
         index: 5,
         child: _SectionCard(
+          anchorId: GuideAnchorIds.statsHistory,
           title: '历史记录',
           child: _HistorySection(
               sessions: _recentSessions, bankNames: _sessionBankNames),
@@ -437,11 +474,12 @@ class StatsTabState extends State<StatsTab>
             Row(mainAxisSize: MainAxisSize.min, children: [
               // 「今天」保持 accent 强调环，不参与热力色阶
               Container(
-                width: 13,
-                height: 13,
+                width: ac.isTelemetry ? 11 : 13,
+                height: ac.isTelemetry ? 11 : 13,
                 decoration: BoxDecoration(
+                  shape: ac.isTelemetry ? BoxShape.circle : BoxShape.rectangle,
                   border: Border.all(color: ac.accent, width: MaoLine.width),
-                  borderRadius: MaoRadius.chipBorder,
+                  borderRadius: ac.isTelemetry ? null : MaoRadius.chipBorder,
                 ),
               ),
               const SizedBox(width: MaoSpace.xxs),
@@ -509,13 +547,13 @@ class StatsTabState extends State<StatsTab>
                     label: '刷题量',
                     value: '$total',
                     suffix: '题',
-                    color: TrendPalette.up),
+                    color: ac.textPrimary),
                 const SizedBox(width: MaoSpace.lg),
                 _TrendDetailItem(
                     label: '正确率',
                     value: accuracy.toStringAsFixed(1),
                     suffix: '%',
-                    color: TrendPalette.accuracy),
+                    color: ac.accent),
               ],
             ),
             if (delta != null) ...[
@@ -526,8 +564,8 @@ class StatsTabState extends State<StatsTab>
                     : delta > 0
                         ? '比前一天多 $delta 题'
                         : '比前一天少 ${delta.abs()} 题',
-                style: MaoType.captionStyle.copyWith(
-                    color: delta >= 0 ? TrendPalette.up : TrendPalette.down),
+                style: MaoType.captionStyle
+                    .copyWith(color: delta >= 0 ? ac.textPrimary : ac.accent),
               ),
             ],
           ],
@@ -622,6 +660,9 @@ class StatsTabState extends State<StatsTab>
 
   Widget _buildOverview(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    if (ac.isTelemetry) {
+      return _buildTelemetryOverview(context, ac);
+    }
     // 2026-10-08 真机反馈：四项指标挤在一行时，「学习时长」这类复合读数
     // （如 2天11时）会被 FittedBox 压小、并与相邻读数几乎贴在一起。
     // 窄屏改为 2×2：每格可用宽度翻倍，读数不再被压缩；宽屏空间充足仍走一行四格。
@@ -633,10 +674,12 @@ class StatsTabState extends State<StatsTab>
       builder: (context, _) {
         final progress = _overviewCtrl.value;
         final stats = <Widget>[
+          // 瑞士版式：四个指标一律墨色数字，红只留给「当前周期」与热力块，
+          // 否则一屏四色数字会失去层级（旧版用 success/danger 标语义）。
           _OverviewStat(
             label: '刷题量',
             value: _periodQuestions,
-            color: ac.accent,
+            color: ac.textPrimary,
             progress: progress,
           ),
           _OverviewStat(
@@ -644,7 +687,7 @@ class StatsTabState extends State<StatsTab>
             value: _periodAccuracy,
             decimals: 1,
             suffix: '%',
-            color: ac.accent,
+            color: ac.textPrimary,
             progress: progress,
           ),
           _OverviewStat(
@@ -652,14 +695,14 @@ class StatsTabState extends State<StatsTab>
             value: _periodDuration,
             // 复合读数（'4天23时'）没有裸数值形态，按数值滚动再交给 format
             format: (v) => _formatDuration(v.round()),
-            color: ac.textSecondary,
+            color: ac.textPrimary,
             progress: progress,
           ),
           _OverviewStat(
             label: '最长连击',
             value: _longestStreak,
             suffix: ' 天',
-            color: ac.danger,
+            color: ac.textPrimary,
             progress: progress,
           ),
         ];
@@ -692,6 +735,142 @@ class StatsTabState extends State<StatsTab>
     );
   }
 
+  /// 精密仪表风格（Nothing OS 启发）的统计总览：
+  /// 反白圆形正确率主仪表盘 + 三张 1px 细线几何微图表 Bento 卡。
+  Widget _buildTelemetryOverview(BuildContext context, AppThemeColors ac) {
+    final periodCaption = switch (_period) {
+      'week' => '本周',
+      'month' => '本月',
+      _ => '全部',
+    };
+    final qTarget = switch (_period) {
+      'week' => 350.0,
+      'month' => 1500.0,
+      _ => 5000.0,
+    };
+    final durTarget = switch (_period) {
+      'week' => 7 * 1800.0,
+      'month' => 30 * 1800.0,
+      _ => 120 * 3600.0,
+    };
+
+    return AnimatedBuilder(
+      animation: _overviewCtrl,
+      builder: (context, _) {
+        final progress = _overviewCtrl.value;
+        final shownQ = overviewReadoutValue(_periodQuestions, progress).round();
+        final shownAcc = overviewReadoutValue(_periodAccuracy, progress);
+        final shownDur = overviewReadoutValue(_periodDuration, progress).round();
+        final shownStreak =
+            overviewReadoutValue(_longestStreak, progress).round();
+
+        final wide = isWideLayout(context);
+        final discTile = SizedBox(
+          height: 174,
+          child: TelemetryFocalDisc(
+            label: '正确率',
+            value: '${shownAcc.toStringAsFixed(1)}%',
+            caption: periodCaption,
+          ),
+        );
+
+        final qTile = _TelemetryMetricTile(
+          title: '刷题量',
+          value: '$shownQ',
+          subtitle: '$periodCaption累计',
+          gauge: TelemetryArcGauge(
+            ratio: qTarget > 0 ? (shownQ / qTarget).clamp(0.0, 1.0) : 0,
+            height: 62,
+          ),
+        );
+
+        final durTile = _TelemetryMetricTile(
+          title: '学习时长',
+          value: _formatDuration(shownDur),
+          subtitle: '专注记录',
+          gauge: TelemetryDotMatrixGrid(
+            ratio: durTarget > 0 ? (shownDur / durTarget).clamp(0.0, 1.0) : 0,
+            height: 62,
+          ),
+        );
+
+        final streakTile = _TelemetryMetricTile(
+          title: '最长连击',
+          value: '$shownStreak',
+          suffix: '天',
+          subtitle: '连续达标',
+          gauge: TelemetryOrbitGauge(
+            ratio: (shownStreak / 30.0).clamp(0.0, 1.0),
+            height: 62,
+          ),
+        );
+
+        final grid = wide
+            ? Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(child: discTile),
+                  const SizedBox(width: MaoSpace.sm),
+                  Expanded(child: qTile),
+                  const SizedBox(width: MaoSpace.sm),
+                  Expanded(child: durTile),
+                  const SizedBox(width: MaoSpace.sm),
+                  Expanded(child: streakTile),
+                ],
+              )
+            : Column(
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(child: discTile),
+                      const SizedBox(width: MaoSpace.sm),
+                      Expanded(child: qTile),
+                    ],
+                  ),
+                  const SizedBox(height: MaoSpace.sm),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(child: durTile),
+                      const SizedBox(width: MaoSpace.sm),
+                      Expanded(child: streakTile),
+                    ],
+                  ),
+                ],
+              );
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: ac.accent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: MaoSpace.xs),
+                Expanded(
+                  child: Text(
+                    '统计概览',
+                    style: MaoType.h2Style.copyWith(color: ac.textPrimary),
+                  ),
+                ),
+                _PeriodChips(current: _period, onChanged: _switchPeriod),
+              ],
+            ),
+            const SizedBox(height: MaoSpace.sm),
+            grid,
+          ],
+        );
+      },
+    );
+  }
+
   /// 模拟数据相关的提示条。
   ///
   /// 两种情况都要说清楚，否则模拟数据会「凭空消失」：
@@ -699,23 +878,24 @@ class StatsTabState extends State<StatsTab>
   /// · 库里有模拟数据但未纳入（开关被关掉）→ 明确告知 + 一键纳入。
   ///   此前这种情况一个字都不提示，用户看到的是「模拟数据没法显示出来」。
   List<Widget> _simulatedNotice(AppThemeColors ac) {
-    final appState = context.watch<AppState>();
-    final included = appState.includeSimulatedStats;
-    if (!included && !appState.hasSimulatedData) return const [];
+    final (included, hasSim) = context.select<AppState, (bool, bool)>(
+      (s) => (s.includeSimulatedStats, s.hasSimulatedData),
+    );
+    if (!included && !hasSim) return const [];
     return [
       Container(
         padding: const EdgeInsets.symmetric(
             horizontal: MaoSpace.sm, vertical: MaoSpace.xs),
         decoration: BoxDecoration(
-          // 提示条是轻量横幅（非卡片）：底色用次级面、描边用 warning 语义色，
-          // 不再手调透明度（组件库暂无 warning 软底，属最小令牌化实现）
-          color: ac.surfaceAlt,
-          borderRadius: MaoRadius.controlBorder,
-          border: Border.all(color: ac.warning, width: MaoLine.width),
+          // 提示条是轻量横幅（非卡片）：瑞士版只留一条强调红细线，
+          // 平涂无底色、直角无圆角。
+          color: Colors.transparent,
+          borderRadius: BorderRadius.zero,
+          border: Border.all(color: ac.accent, width: MaoLine.width),
         ),
         child: Row(
           children: [
-            Icon(Icons.science_outlined, size: 15, color: ac.warning),
+            Icon(Icons.science_outlined, size: 15, color: ac.accent),
             const SizedBox(width: MaoSpace.xs),
             Expanded(
               child: Text(
@@ -892,15 +1072,23 @@ class _OverviewStat extends StatelessWidget {
 /// 区块进场：fade + 6px 上移，按 [MaoMotion.stagger] 节拍错落。
 /// 只演前 [MaoMotion.staggerMax] 个，超出直接显示——长列表不做开幕典礼。
 /// 本页私有：错落是统计页的编排需求，不做成全站组件。
+///
+/// 2026-10-10 动效评审：错落**每次进统计页都重播**，而统计页是底部导航的一级
+/// 页面、一天要进出几十次——重复的开场编排会从"精致"变成"拖沓"。改为每次启动
+/// 只演一遍（[_staggerPlayed] 是进程级标志），之后各区块直接呈现。
 class _StaggerEnter extends StatelessWidget {
   const _StaggerEnter({required this.index, required this.child});
+
+  static bool _staggerPlayed = false;
 
   final int index;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    if (index >= MaoMotion.staggerMax) return child;
+    if (index >= MaoMotion.staggerMax || _staggerPlayed) {
+      return child;
+    }
     final delay = MaoMotion.stagger * index;
     final total = MaoMotion.normal + delay;
     // 错拍段先保持 t=0（不可见），到点后在剩余时长内落位
@@ -909,6 +1097,9 @@ class _StaggerEnter extends StatelessWidget {
       tween: Tween<double>(begin: 0, end: 1),
       duration: MaoMotion.effective(context, total),
       curve: Interval(delayFrac, 1.0, curve: MaoMotion.standard),
+      onEnd: () {
+        if (index == 0) _staggerPlayed = true;
+      },
       child: child,
       builder: (context, t, child) => Opacity(
         opacity: t,
@@ -970,11 +1161,13 @@ class _LegendItem extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Container(
-          width: 14,
-          height: 14,
+          width: ac.isTelemetry ? 11 : 14,
+          height: ac.isTelemetry ? 11 : 14,
           decoration: BoxDecoration(
             color: color,
-            borderRadius: BorderRadius.circular(MaoRadius.chip),
+            shape: ac.isTelemetry ? BoxShape.circle : BoxShape.rectangle,
+            borderRadius:
+                ac.isTelemetry ? null : BorderRadius.circular(MaoRadius.chip),
           ),
         ),
         const SizedBox(width: 3),
@@ -987,12 +1180,86 @@ class _LegendItem extends StatelessWidget {
   }
 }
 
+/// 精密仪表风格单格指标卡：标题 + 点阵大数 + 1px 细线几何微图表。
+class _TelemetryMetricTile extends StatelessWidget {
+  const _TelemetryMetricTile({
+    required this.title,
+    required this.value,
+    required this.subtitle,
+    required this.gauge,
+    this.suffix,
+  });
+
+  final String title;
+  final String value;
+  final String subtitle;
+  final Widget gauge;
+  final String? suffix;
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    return MJSurface(
+      radius: 22,
+      padding: const EdgeInsets.fromLTRB(
+          MaoSpace.md, MaoSpace.sm + 2, MaoSpace.md, MaoSpace.sm + 2),
+      child: SizedBox(
+        height: 144,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: MaoType.h3Style.copyWith(
+                      fontSize: 13,
+                      color: ac.textPrimary,
+                    ),
+                  ),
+                ),
+                Text(
+                  subtitle,
+                  style: MaoType.microStyle.copyWith(
+                    color: ac.textTertiary,
+                    fontSize: 9.5,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: DotMatrixText(
+                value,
+                dotSize: 3.1,
+                dotGap: 1.1,
+                charGap: 3.6,
+                color: ac.textPrimary,
+                suffix: suffix,
+                suffixColor: ac.textSecondary,
+              ),
+            ),
+            const Spacer(),
+            gauge,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SectionCard extends StatelessWidget {
   const _SectionCard({
     required this.title,
     required this.child,
     this.trailing,
     this.fillHeight = false,
+    this.anchorId,
   });
 
   final String title;
@@ -1004,24 +1271,36 @@ class _SectionCard extends StatelessWidget {
   /// 单列场景保持 false（高度由内容决定，避免无界高度下 Expanded 报错）。
   final bool fillHeight;
 
+  /// 引导锚点：窄/宽两套布局都会构造 _SectionCard，
+  /// 锚点在这里统一挂，省得两边各写一遍（写漏一边就等于平板丢引导）。
+  final String? anchorId;
+
   @override
   Widget build(BuildContext context) {
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: fillHeight ? MainAxisSize.max : MainAxisSize.min,
-      children: [
-        MJSectionHeader(title: title, trailing: trailing),
-        const SizedBox(height: MaoSpace.sm),
-        // v1.28：不用 flex（单列/堆叠时高度无界会报错）。
-        // 等高通过 AdaptivePair 给两侧统一的固定高度实现。
-        child,
-      ],
-    );
+    Column body({required bool bounded}) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: bounded ? MainAxisSize.max : MainAxisSize.min,
+          children: [
+            MJSectionHeader(title: title, trailing: trailing),
+            const SizedBox(height: MaoSpace.sm),
+            // 2026-10-19 桌面版式：等高时有固定高度，内容若仍顶对齐就会在卡片
+            // 底部留一大片空白（年度坚持尤其明显）。有界高度时占满 + 垂直居中，
+            // 空白均分到上下；**无界高度（单列堆叠）时绝不能加 flex**，
+            // 否则 RenderFlex 直接抛「非零 flex 但高度无界」。
+            if (bounded) Expanded(child: Center(child: child)) else child,
+          ],
+        );
+    final content = fillHeight
+        ? LayoutBuilder(
+            builder: (context, c) => body(bounded: c.maxHeight.isFinite))
+        : body(bounded: false);
     // 精密暗色：区块容器统一为发丝描边面板
-    return MJSurface(
+    final card = MJSurface(
       padding: const EdgeInsets.all(MaoSpace.sm + 2),
       child: content,
     );
+    final id = anchorId;
+    return id == null ? card : GuideAnchor(id: id, child: card);
   }
 }
 
@@ -1057,7 +1336,9 @@ class _AccuracyRankingState extends State<_AccuracyRanking> {
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final data = _byBank ? widget.banks : widget.kps;
+    // 排行按正确率降序（同率时作答多的在前）——查询层顺序另有用途，见
+    // lib/utils/accuracy_ranking.dart。
+    final data = rankAccuracyRows(_byBank ? widget.banks : widget.kps);
     return Column(
       children: [
         // 维度切换收敛到组件库 MJSegmentedControl（凹槽+滑块，取代手搓按钮对）
@@ -1080,50 +1361,188 @@ class _AccuracyRankingState extends State<_AccuracyRanking> {
                       style: TextStyle(
                           color: ac.textSecondary, fontSize: MaoType.caption)),
                 )
-              : Column(
-                  children: [
-                    for (final item in data.take(8))
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 3),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '${item['name']}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: MaoType.body,
-                                    color: ac.textPrimary),
-                              ),
+              : ClipRect(
+                  child: Column(
+                    children: [
+                      for (final (i, item) in data.take(8).indexed)
+                        _RankingSlideIn(
+                          key: ValueKey('ranking-$_byBank-$i-${item['name']}'),
+                          replayKey: 'ranking-$_byBank-$i-${item['name']}',
+                          index: i,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 3),
+                            child: Column(
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '${item['name']}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                            fontSize: MaoType.body,
+                                            color: ac.textPrimary),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Container(
+                                      width: 8,
+                                      height: 8,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: accuracyTierColor(
+                                            (item['accuracy'] as num?)
+                                                    ?.toDouble() ??
+                                                0,
+                                            ac),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    MaoNumber(
+                                      (item['accuracy'] as num?)
+                                              ?.toStringAsFixed(1) ??
+                                          '0.0',
+                                      size: MaoType.body,
+                                      weight: FontWeight.w600,
+                                      color: ac.textPrimary,
+                                      suffix: '%',
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 5),
+                                SizedBox(
+                                  height: 3,
+                                  child: Stack(
+                                    children: [
+                                      Positioned.fill(
+                                        child: ColoredBox(color: ac.border),
+                                      ),
+                                      FractionallySizedBox(
+                                        alignment: Alignment.centerLeft,
+                                        widthFactor:
+                                            (((item['accuracy'] as num?)
+                                                            ?.toDouble() ??
+                                                        0) /
+                                                    100)
+                                                .clamp(0.0, 1.0)
+                                                .toDouble(),
+                                        child: ColoredBox(
+                                          color: accuracyTierColor(
+                                              (item['accuracy'] as num?)
+                                                      ?.toDouble() ??
+                                                  0,
+                                              ac),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 8),
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: accuracyTierColor(
-                                    (item['accuracy'] as num?)?.toDouble() ?? 0,
-                                    ac),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            MaoNumber(
-                              (item['accuracy'] as num?)?.toStringAsFixed(1) ??
-                                  '0.0',
-                              size: MaoType.body,
-                              weight: FontWeight.w600,
-                              color: ac.textPrimary,
-                              suffix: '%',
-                            ),
-                          ],
+                          ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
         ),
       ],
+    );
+  }
+}
+
+/// 正确率排行的一行：从右侧滑入，前一行开始后下一行再进。
+/// 50ms 行距 + 240ms easeOutCubic；reduce-motion 时直接显示终态。
+class _RankingSlideIn extends StatefulWidget {
+  const _RankingSlideIn({
+    super.key,
+    required this.index,
+    required this.replayKey,
+    required this.child,
+  });
+
+  final int index;
+  final String replayKey;
+  final Widget child;
+
+  @override
+  State<_RankingSlideIn> createState() => _RankingSlideInState();
+}
+
+class _RankingSlideInState extends State<_RankingSlideIn>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  Timer? _delay;
+  bool _scheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: MaoMotion.inkWipe,
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduled) return;
+    _scheduled = true;
+    if (MaoMotion.reduced(context)) {
+      _controller.value = 1;
+    } else {
+      _delay = Timer(
+        Duration(milliseconds: 28 * widget.index.clamp(0, MaoMotion.staggerMax)),
+        () {
+          if (mounted) _controller.forward();
+        },
+      );
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _RankingSlideIn oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.replayKey != widget.replayKey) {
+      _delay?.cancel();
+      _controller.reset();
+      if (MaoMotion.reduced(context)) {
+        _controller.value = 1;
+      } else {
+        _delay = Timer(
+          Duration(milliseconds: 28 * widget.index.clamp(0, MaoMotion.staggerMax)),
+          () {
+            if (mounted) _controller.forward();
+          },
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _delay?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, child) {
+        final t = MaoMotion.lively.transform(_controller.value);
+        return Opacity(
+          opacity: 0.10 + 0.90 * t,
+          child: Transform.translate(
+            // 文字从右侧滑入；只做水平位移，避免整行倾斜后正文发虚。
+            offset: Offset(18.0 * (1 - t), 0),
+            child: child,
+          ),
+        );
+      },
+      child: widget.child,
     );
   }
 }
@@ -1150,7 +1569,7 @@ class _ErrorStatsSection extends StatelessWidget {
           children: [
             Expanded(
               child: _ErrorCard(
-                label: '错题总数',
+                label: '到期/收藏',
                 value: '$totalCount',
                 color: ac.danger,
                 onTap: () => Navigator.push(
@@ -1164,7 +1583,7 @@ class _ErrorStatsSection extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: _ErrorCard(
-                label: '待复习',
+                label: '已到期',
                 value: '$dueCount',
                 color: ac.accent,
                 onTap: () => Navigator.push(
@@ -1178,13 +1597,18 @@ class _ErrorStatsSection extends StatelessWidget {
             ),
           ],
         ),
+        const SizedBox(height: 8),
+        // P3-⑥：这两个数只统计 FSRS 到期卡与收藏，不是「全部历史错题」。
+        // 不改查询口径，至少把标题/说明改成与实际口径一致，避免误导。
+        Text('统计口径：到期待复习（FSRS 到期 ∪ 收藏），不含全部历史错题',
+            style: TextStyle(fontSize: MaoType.micro, color: ac.textTertiary)),
         const SizedBox(height: 12),
         Text('按题库分布',
             style: TextStyle(fontSize: MaoType.body, color: ac.textSecondary)),
         const SizedBox(height: 6),
         if (stats.isEmpty)
-          // 空状态：还没有错题记录（措辞修正，原文"0题错题总数"难以理解）
-          Text('还没有错题，答错的题会汇总在这里',
+          // 空状态：还没有到期/收藏的错题（与上面的口径保持一致）
+          Text('还没有到期或收藏的错题',
               style: TextStyle(fontSize: MaoType.body, color: ac.textSecondary))
         else
           for (final s in stats.take(5))
@@ -1201,29 +1625,37 @@ class _ErrorStatsSection extends StatelessWidget {
                           fontSize: MaoType.body, color: ac.textPrimary),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   // 数字等宽 + 「数字+空格+汉字」间距（到期/收藏是实义数据）
-                  Text.rich(
-                    TextSpan(
-                      style: TextStyle(
-                          fontSize: MaoType.caption, color: ac.textSecondary),
-                      children: [
-                        const TextSpan(text: '到期 '),
-                        TextSpan(
-                            text: '${s['due_count'] ?? 0}',
-                            style: MaoType.number(MaoType.caption,
-                                weight: FontWeight.w400)),
-                        const TextSpan(text: ' · 收藏 '),
-                        TextSpan(
-                            text: '${s['bookmark_count'] ?? 0}',
-                            style: MaoType.number(MaoType.caption,
-                                weight: FontWeight.w400)),
-                        // v1.0.2 FSRS 可见化：该题库最早到期的卡（SQL 只取 <= now 的卡，
-                        // 只可能是「已到期/今天」，写「下次到期」语义自相矛盾）
-                        if (s['next_due_at'] != null)
+                  Flexible(
+                    child: Text.rich(
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                      TextSpan(
+                        style: TextStyle(
+                            fontSize: MaoType.caption, color: ac.textSecondary),
+                        children: [
+                          const TextSpan(text: '到期 '),
                           TextSpan(
-                              text:
-                                  ' · 最早到期：${relativeDayLabel(DateTime.parse(s['next_due_at'] as String))}'),
-                      ],
+                              text: '${s['due_count'] ?? 0}',
+                              style: MaoType.number(MaoType.caption,
+                                  weight: FontWeight.w400)),
+                          const TextSpan(text: ' · 收藏 '),
+                          TextSpan(
+                              text: '${s['bookmark_count'] ?? 0}',
+                              style: MaoType.number(MaoType.caption,
+                                  weight: FontWeight.w400)),
+                          // v1.0.2 FSRS 可见化：该题库最早到期的卡（SQL 只取 <= now 的卡，
+                          // 只可能是「已到期/今天」，写「下次到期」语义自相矛盾）
+                          if (s['next_due_at'] is String &&
+                              DateTime.tryParse(s['next_due_at'] as String) !=
+                                  null)
+                            TextSpan(
+                                text:
+                                    ' · 最早到期：${relativeDayLabel(DateTime.parse(s['next_due_at'] as String))}'),
+                        ],
+                      ),
                     ),
                   ),
                 ],
@@ -1295,6 +1727,10 @@ class _HistorySection extends StatelessWidget {
         return '知识点复习';
       case 'error_review':
         return '错题重刷';
+      case 'recent_24h_review':
+        return '近 24h 错题速刷';
+      case 'sequential':
+        return '循序渐进';
       case 'mixed':
         return '混合题库';
       case 'single':

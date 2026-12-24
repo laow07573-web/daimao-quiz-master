@@ -9,7 +9,7 @@ import 'package:flashcard_app/services/theme_service.dart';
 import 'package:flashcard_app/widgets/kit/mj_kit.dart';
 
 /// 2026-10-08 真机反馈的三条回归：
-///   ① 我的页「使用引导」被长副标题挤成竖排（每字一行）
+///   ① 我的页「新手引导」被长副标题挤成竖排（每字一行）
 ///   ② 弹层顶部有一条能看见下层的透明带（框架拖拽手柄画在透明背景上）
 ///   ③ 连点「定向爆破」叠出多条提示
 void main() {
@@ -24,16 +24,16 @@ void main() {
         ),
       );
 
-  testWidgets('我的页「使用引导」：标题单行横向显示，长副标题不再把它挤成竖排', (tester) async {
+  testWidgets('我的页「新手引导」：标题单行横向显示，长副标题不再把它挤成竖排', (tester) async {
     await tester.pumpWidget(harness(const ProfileTab()));
     await tester.pump();
 
-    expect(find.text('使用引导'), findsOneWidget);
+    expect(find.text('新手引导'), findsOneWidget);
     // 旧文案（含长副标题）应当已经去掉
-    expect(find.text('重看使用引导'), findsNothing);
+    expect(find.text('重看新手引导'), findsNothing);
     expect(find.text('导入 → 刷题 → 统计，一步步带你走一遍'), findsNothing);
 
-    final size = tester.getSize(find.text('使用引导'));
+    final size = tester.getSize(find.text('新手引导'));
     expect(size.width, greaterThan(size.height),
         reason: '标题被挤成竖排时每字一行，高度会明显大于宽度');
     expect(size.height, lessThan(30), reason: '标题应当只占一行');

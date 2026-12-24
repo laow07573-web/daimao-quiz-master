@@ -52,24 +52,24 @@ List<PdfTextLine> groupTextLines(List<PdfTextItem> items,
     });
 
   final groups = <List<PdfTextItem>>[];
+  final groupBoxes = <PdfBox>[];
   for (final it in sorted) {
-    List<PdfTextItem>? target;
-    for (final g in groups) {
-      var box = g.first.bounds;
-      for (final o in g) {
-        box = mergeBox(box, o.bounds);
-      }
+    int? targetIdx;
+    for (var gi = 0; gi < groups.length; gi++) {
+      final box = groupBoxes[gi];
       final ov = vOverlap(box, it.bounds);
       if (ov >= 0.5 * boxHeight(it.bounds) ||
-          (g.length == 1 && ov >= 0.5 * boxHeight(g.first.bounds))) {
-        target = g;
+          (groups[gi].length == 1 && ov >= 0.5 * boxHeight(box))) {
+        targetIdx = gi;
         break;
       }
     }
-    if (target != null) {
-      target.add(it);
+    if (targetIdx != null) {
+      groups[targetIdx].add(it);
+      groupBoxes[targetIdx] = mergeBox(groupBoxes[targetIdx], it.bounds);
     } else {
       groups.add([it]);
+      groupBoxes.add(it.bounds);
     }
   }
 
@@ -167,8 +167,13 @@ List<PdfGap> findGapCandidates({
   required int fullWidth,
   required int fullHeight,
 }) {
-  final sx = fullWidth / boxWidth(page);
-  final sy = fullHeight / boxHeight(page);
+  final pw = boxWidth(page);
+  final ph = boxHeight(page);
+  if (pw <= 0 || ph <= 0 || fullWidth <= 0 || fullHeight <= 0) {
+    return (x: 0, y: 0, width: 0, height: 0);
+  }
+  final sx = fullWidth / pw;
+  final sy = fullHeight / ph;
   final x = (box.left - page.left) * sx;
   final y = (page.top - box.top) * sy; // y 翻转
   final w = boxWidth(box) * sx;
@@ -186,6 +191,9 @@ PdfBox pixelsToPdfBox(
   required int fullWidth,
   required int fullHeight,
 }) {
+  if (fullWidth <= 0 || fullHeight <= 0) {
+    return (left: page.left, top: page.top, right: page.left, bottom: page.top);
+  }
   final sx = boxWidth(page) / fullWidth;
   final sy = boxHeight(page) / fullHeight;
   return (

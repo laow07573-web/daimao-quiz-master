@@ -124,4 +124,36 @@ void main() {
       expect(chunks[3].contains('答案：C'), isTrue);
     });
   });
+
+  group('题数校验（v1.34 漏题护栏）', () {
+    test('marker 格式按【题型】计数', () {
+      const text = '【题型】单选题\n【题干】第一题？\nA. 甲\nB. 乙\n【答案】A\n'
+          '【题型】单选题\n【题干】第二题？\nA. 甲\nB. 乙\n【答案】B\n'
+          '【题型】判断题\n【题干】第三题。\n【答案】对';
+      expect(AIService.countQuestionBlocks(text), 3);
+    });
+
+    test('无 marker 的题号格式同样计数', () {
+      const text = '1. 第一题？\nA. 甲\nB. 乙\n答案：A\n'
+          '2. 第二题？\n答案：B';
+      expect(AIService.countQuestionBlocks(text), 2);
+    });
+
+    test('文档头与大题说明不计入题数', () {
+      const text = '医学基础模拟卷\n三、单选题（每题 1 分）\n'
+          '1. 第一题？\nA. 甲\nB. 乙\n答案：A\n'
+          '2. 第二题？\n答案：B';
+      expect(AIService.countQuestionBlocks(text), 2);
+    });
+
+    test('各块题数之和与全文题数一致', () {
+      final text = List.generate(6, (i) => buildQuestion(i + 1)).join('\n');
+      final chunks = AIService.splitTextIntoQuestionChunks(text, maxChars: 300);
+      var total = 0;
+      for (final c in chunks) {
+        total += AIService.countQuestionBlocks(c);
+      }
+      expect(total, 6);
+    });
+  });
 }

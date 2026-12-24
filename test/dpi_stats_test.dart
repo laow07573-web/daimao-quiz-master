@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:flashcard_app/screens/main_shell.dart';
 import 'package:flashcard_app/screens/session_detail_screen.dart';
 import 'package:flashcard_app/screens/stats_tab.dart';
+import 'package:flashcard_app/widgets/mao_top_bar.dart';
 import 'package:flashcard_app/services/app_state.dart';
 import 'package:flashcard_app/services/database_service.dart';
 import 'package:flashcard_app/services/theme_service.dart';
@@ -61,8 +62,8 @@ void main() {
     }
     expect(tester.takeException(), isNull);
 
-    // 宽屏应为侧边导航（逻辑宽 1280 ≥ 840）
-    expect(find.byType(NavigationRail), findsOneWidget);
+    // 宽屏应为顶部导航（逻辑宽 1280 ≥ 840）；v1.31 起是 MaoTopBar
+    expect(find.byType(MaoTopBar), findsOneWidget);
     await tester.tap(find.text('统计'));
     for (var i = 0; i < 6; i++) {
       await tester.pump(const Duration(milliseconds: 100));

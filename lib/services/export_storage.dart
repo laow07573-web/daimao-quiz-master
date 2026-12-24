@@ -61,4 +61,30 @@ class ExportStorage {
   /// 从导出的文件路径里取出文件名
   static String fileNameOf(String filePath) =>
       filePath.split(RegExp(r'[\\/]')).last;
+
+  /// 当前平台能不能「打开所在文件夹」：桌面端有资源管理器/访达，移动端没有。
+  static bool get canReveal =>
+      Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+
+  /// 在系统文件管理器里定位到该文件（Windows 与 macOS 会直接选中它）。
+  ///
+  /// 只负责把用户带到目录，不改动文件；失败返回 false，调用方据此降级为
+  /// 「复制路径」之类的出口。注意 `explorer.exe` 即使成功也可能回非零退出码，
+  /// 所以这里不校验退出码。
+  static Future<bool> revealInFileManager(String filePath) async {
+    if (!canReveal) return false;
+    try {
+      if (Platform.isWindows) {
+        // /select, 与路径必须分成两个参数，否则 explorer 会把它们当一条路径
+        await Process.run('explorer.exe', ['/select,', filePath]);
+      } else if (Platform.isMacOS) {
+        await Process.run('open', ['-R', filePath]);
+      } else {
+        await Process.run('xdg-open', [folderOf(filePath)]);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 }

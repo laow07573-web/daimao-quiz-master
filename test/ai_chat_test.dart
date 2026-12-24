@@ -55,11 +55,15 @@ void main() {
   test('对话页引用的设计令牌可用（防重构悬空）', () {
     expect(MaoType.body, greaterThan(0));
     expect(MaoType.h3, greaterThan(0));
-    expect(MaoRadius.control, greaterThan(0));
-    expect(MaoRadius.chip, greaterThan(0));
     expect(MaoSpace.md, greaterThan(0));
     expect(MaoSpace.sm, greaterThan(0));
-    expect(MaoShadow.hairline, greaterThan(0));
+    // 瑞士国际主义：全局直角（圆角 0）、无投影。这里断言的是
+    // 「令牌仍然存在且被定义为 0」，避免有人误以为漏配而塞回圆角/阴影。
+    expect(MaoRadius.control, 0);
+    expect(MaoRadius.chip, 0);
+    expect(MaoShadow.level1, isEmpty);
+    expect(MaoShadow.level2, isEmpty);
+    expect(MaoShadow.level3, isEmpty);
   });
 
   testWidgets('用户气泡（强调色底 + onAccent 文字）渲染正确且对比度达标',
@@ -190,7 +194,7 @@ void main() {
     return collectSpans(rt.text);
   }
 
-  testWidgets('结构色：答案=success、题眼=accent、避坑指南=danger', (tester) async {
+  testWidgets('结构色：答案=success、题眼=info(钴蓝)、避坑指南=danger', (tester) async {
     final spans = await renderSpans(
         tester, '**答案：** B\n**题眼：** 看到 PaCO₂ 升高\n**避坑指南：** 别把代偿当合并');
     final ac = AppThemeColors.of(tester.element(find.byType(Scaffold)));
@@ -198,7 +202,7 @@ void main() {
 
     final expected = {
       ac.success, // 答案
-      ac.accent, // 题眼
+      ac.info, // 题眼（钴墨蓝，避免与瑞士红避坑撞色）
       ac.danger, // 避坑指南
     };
     for (final c in expected) {

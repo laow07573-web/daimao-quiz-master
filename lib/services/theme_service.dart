@@ -2,7 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../utils/design_tokens.dart';
 
-/// 主题枚举（v1.28 全新设计语言：5 套精简为 3 套）
+/// 界面气质风格（设置 → 外观 → 界面风格）
+///
+/// - [swiss]：默认瑞士精密（克制、高辨识度红块品牌标识、极简线性图标）
+/// - [warmPaper]：温暖纸品（保留 0 圆角网格，融入猫耳顶栏标志与手绘纸品空态细节）
+/// - [telemetry]：精密仪表（Nothing 风点阵大数、1px 细线微图表与圆角暗房卡片）
+enum AppUiStyle {
+  swiss,
+  warmPaper,
+  telemetry,
+}
+
+/// 主题枚举（v1.28 全新设计语言：5 套精简为 3 套，各自独立纸面与墨色性格）
 enum AppTheme {
   /// 清蓝（默认）：清爽专业
   clear,
@@ -23,12 +34,24 @@ enum AppTheme {
 class ThemeService extends ChangeNotifier {
   static const _prefsKey = 'app_theme';
   static const _modePrefsKey = 'app_theme_mode';
+  static const _stylePrefsKey = 'app_ui_style';
 
   AppTheme _current = AppTheme.clear;
   AppTheme get current => _current;
 
   ThemeMode _mode = ThemeMode.system;
   ThemeMode get themeMode => _mode;
+
+  AppUiStyle _uiStyle = AppUiStyle.swiss;
+  AppUiStyle get uiStyle => _uiStyle;
+
+  ThemeData? _cachedLightTheme;
+  ThemeData? _cachedDarkTheme;
+
+  void _invalidateThemeCache() {
+    _cachedLightTheme = null;
+    _cachedDarkTheme = null;
+  }
 
   /// 启动时恢复上次选择。旧版本存档 5 套主题名 → 平滑映射到新 3 套，
   /// 老用户升级不会丢失主题偏好。
@@ -45,6 +68,12 @@ class ThemeService extends ChangeNotifier {
         _mode = ThemeMode.values.firstWhere((m) => m.name == modeName,
             orElse: () => ThemeMode.system);
       }
+      final styleName = prefs.getString(_stylePrefsKey);
+      if (styleName != null) {
+        _uiStyle = AppUiStyle.values.firstWhere((s) => s.name == styleName,
+            orElse: () => AppUiStyle.swiss);
+      }
+      _invalidateThemeCache();
     } catch (_) {}
   }
 
@@ -56,17 +85,55 @@ class ThemeService extends ChangeNotifier {
         _ => AppTheme.clear,
       };
 
-  ThemeData get themeData => _buildFor(dark: false);
-  ThemeData get darkThemeData => _buildFor(dark: true);
+  ThemeData get themeData => _cachedLightTheme ??= _buildFor(dark: false);
+  ThemeData get darkThemeData => _cachedDarkTheme ??= _buildFor(dark: true);
 
   ThemeData _buildFor({required bool dark}) {
-    final colors = dark ? _darkOf(_current) : _lightOf(_current);
+    final base = dark ? _darkOf(_current) : _lightOf(_current);
+    final colors = _uiStyle == AppUiStyle.telemetry
+        ? _applyTelemetrySurface(base, dark: dark)
+        : base.copyWith(uiStyle: _uiStyle);
     return _buildTheme(colors, dark: dark);
+  }
+
+  /// 精密仪表风格的表层调校：保留当前主题的强调色与语义色，
+  /// 将画布/卡片/边线收拢到 Nothing OS 式纯黑暗房（深色）或浅灰硬件面板（浅色）。
+  static AppThemeColors _applyTelemetrySurface(
+    AppThemeColors base, {
+    required bool dark,
+  }) {
+    if (dark) {
+      return base.copyWith(
+        background: const Color(0xFF000000),
+        surface: const Color(0xFF141414),
+        surfaceAlt: const Color(0xFF1F1F1F),
+        border: const Color(0xFF282828),
+        textPrimary: const Color(0xFFF5F5F5),
+        textSecondary: const Color(0xFF9A9A9A),
+        textTertiary: const Color(0xFF5E5E5E),
+        navBackground: const Color(0xFF000000),
+        navForeground: const Color(0xFFF5F5F5),
+        uiStyle: AppUiStyle.telemetry,
+      );
+    }
+    return base.copyWith(
+      background: const Color(0xFFEFEFEF),
+      surface: const Color(0xFFFFFFFF),
+      surfaceAlt: const Color(0xFFE5E5E5),
+      border: const Color(0xFFD8D8D8),
+      textPrimary: const Color(0xFF111111),
+      textSecondary: const Color(0xFF606060),
+      textTertiary: const Color(0xFF969696),
+      navBackground: const Color(0xFFEFEFEF),
+      navForeground: const Color(0xFF111111),
+      uiStyle: AppUiStyle.telemetry,
+    );
   }
 
   Future<void> switchTo(AppTheme theme) async {
     if (_current == theme) return;
     _current = theme;
+    _invalidateThemeCache();
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -84,16 +151,39 @@ class ThemeService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> switchUiStyle(AppUiStyle style) async {
+    if (_uiStyle == style) return;
+    _uiStyle = style;
+    _invalidateThemeCache();
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_stylePrefsKey, style.name);
+    } catch (_) {}
+  }
+
   static String labelOf(AppTheme t) => switch (t) {
-        AppTheme.clear => '清蓝',
-        AppTheme.sage => '松绿',
-        AppTheme.ink => '墨黑',
+        AppTheme.clear => '朱砂纸白',
+        AppTheme.sage => '松烟蓝墨',
+        AppTheme.ink => '宣纸纯白',
       };
 
   static String descOf(AppTheme t) => switch (t) {
-        AppTheme.clear => '清爽专业',
-        AppTheme.sage => '护眼低疲劳',
-        AppTheme.ink => '深色优先',
+        AppTheme.clear => '温润米白 · 经典瑞士朱红',
+        AppTheme.sage => '冷灰书页 · 钴墨蓝长读护眼',
+        AppTheme.ink => '高反差纯白 · 利落黑红',
+      };
+
+  static String styleLabelOf(AppUiStyle s) => switch (s) {
+        AppUiStyle.swiss => '瑞士精密',
+        AppUiStyle.warmPaper => '温暖纸品',
+        AppUiStyle.telemetry => '精密仪表',
+      };
+
+  static String styleDescOf(AppUiStyle s) => switch (s) {
+        AppUiStyle.swiss => '极简方正、克制冷静的工程仪表质感',
+        AppUiStyle.warmPaper => '保留清晰网格，融入猫耳标志与纸面手绘细节',
+        AppUiStyle.telemetry => '点阵大数、细线几何微图表与圆角暗房仪表质感',
       };
 
   /// 主题选择行的色板预览（背景 / 卡片 / 强调色）
@@ -111,134 +201,146 @@ class ThemeService extends ChangeNotifier {
   //   4. 语义色（success/danger/warning）跨主题保持认知一致，只换深浅
 
   static AppThemeColors _lightOf(AppTheme t) => switch (t) {
-        // 清蓝-浅：白底 + 精密靛蓝（Linear 亮色）
+        // 朱砂纸白（默认）：温润米白纸面 + 黑墨 + 瑞士朱红 + 钴蓝知识点色
         AppTheme.clear => const AppThemeColors(
-            background: Color(0xFFFAFAFA),
-            surface: Color(0xFFFFFFFF),
-            surfaceAlt: Color(0xFFF4F4F5),
-            border: Color(0xFFE4E4E7),
-            textPrimary: Color(0xFF18181B),
-            textSecondary: Color(0xFF71717A),
-            textTertiary: Color(0xFFA1A1AA),
-            accent: Color(0xFF5E6AD2),
-            accentSoft: Color(0xFFEEF0FB),
-            onAccent: Color(0xFFFFFFFF),
-            navBackground: Color(0xFFFFFFFF),
-            navForeground: Color(0xFF18181B),
-            success: Color(0xFF1A7F37),
-            successSoft: Color(0xFFDAFBE1),
-            danger: Color(0xFFCF222E),
-            dangerSoft: Color(0xFFFFEBE9),
-            warning: Color(0xFF9A6700),
-            warningSoft: Color(0xFFFFF8C5),
+            background: Color(0xFFF2EFE9),
+            surface: Color(0xFFF2EFE9),
+            surfaceAlt: Color(0xFFE8E4D9),
+            border: Color(0xFFCFC8B8),
+            textPrimary: Color(0xFF121211),
+            textSecondary: Color(0xFF56534C),
+            textTertiary: Color(0xFF8B8579),
+            accent: Color(0xFFDA291C),
+            accentSoft: Color(0xFFF3DBD7),
+            onAccent: Color(0xFFF7F4EE),
+            navBackground: Color(0xFFF2EFE9),
+            navForeground: Color(0xFF121211),
+            success: Color(0xFF1B6E3A),
+            successSoft: Color(0xFFDDE9DE),
+            danger: Color(0xFFC21B10),
+            dangerSoft: Color(0xFFF6DCD8),
+            warning: Color(0xFF8A5300),
+            warningSoft: Color(0xFFF1E4C8),
+            info: Color(0xFF1A4B8C),
+            infoSoft: Color(0xFFDCE6F2),
           ),
-        // 松绿-浅：白底 + 精密青绿
+        // 松烟蓝墨：冷灰书页 + 深墨 + 钴墨蓝强调色（长时间阅读更柔和）
         AppTheme.sage => const AppThemeColors(
-            background: Color(0xFFFAFBFB),
-            surface: Color(0xFFFFFFFF),
-            surfaceAlt: Color(0xFFF2F5F3),
-            border: Color(0xFFE3E8E4),
-            textPrimary: Color(0xFF161B18),
-            textSecondary: Color(0xFF5F6B64),
-            textTertiary: Color(0xFF98A29C),
-            accent: Color(0xFF1F8A63),
-            accentSoft: Color(0xFFE7F4EF),
-            onAccent: Color(0xFFFFFFFF),
-            navBackground: Color(0xFFFFFFFF),
-            navForeground: Color(0xFF161B18),
-            success: Color(0xFF1A7F37),
-            successSoft: Color(0xFFDAFBE1),
-            danger: Color(0xFFCF222E),
-            dangerSoft: Color(0xFFFFEBE9),
-            warning: Color(0xFF9A6700),
-            warningSoft: Color(0xFFFFF8C5),
+            background: Color(0xFFEAECE8),
+            surface: Color(0xFFEAECE8),
+            surfaceAlt: Color(0xFFDFE3DD),
+            border: Color(0xFFC2C9BF),
+            textPrimary: Color(0xFF121614),
+            textSecondary: Color(0xFF4F5752),
+            textTertiary: Color(0xFF7D8680),
+            accent: Color(0xFF1B4F8A),
+            accentSoft: Color(0xFFD8E4F0),
+            onAccent: Color(0xFFF6F8FA),
+            navBackground: Color(0xFFEAECE8),
+            navForeground: Color(0xFF121614),
+            success: Color(0xFF1B6E3A),
+            successSoft: Color(0xFFD9E6DA),
+            danger: Color(0xFFC21B10),
+            dangerSoft: Color(0xFFF4D8D4),
+            warning: Color(0xFF8A5300),
+            warningSoft: Color(0xFFEEE0C4),
+            info: Color(0xFF1B4F8A),
+            infoSoft: Color(0xFFD8E4F0),
           ),
-        // 墨黑-浅：Vercel 亮色（黑按钮 + 中性灰阶）
+        // 宣纸纯白：白纸 + 黑墨 + 朱红（最高对比）
         AppTheme.ink => const AppThemeColors(
-            background: Color(0xFFFAFAFA),
+            background: Color(0xFFFFFFFF),
             surface: Color(0xFFFFFFFF),
-            surfaceAlt: Color(0xFFF4F4F5),
-            border: Color(0xFFE4E4E7),
-            textPrimary: Color(0xFF18181B),
-            textSecondary: Color(0xFF71717A),
-            textTertiary: Color(0xFFA1A1AA),
-            accent: Color(0xFF18181B),
-            accentSoft: Color(0xFFF4F4F5),
+            surfaceAlt: Color(0xFFF0EDE5),
+            border: Color(0xFFD2CCBF),
+            textPrimary: Color(0xFF101010),
+            textSecondary: Color(0xFF56534C),
+            textTertiary: Color(0xFF8B8579),
+            accent: Color(0xFFDA291C),
+            accentSoft: Color(0xFFF7E1DE),
             onAccent: Color(0xFFFFFFFF),
             navBackground: Color(0xFFFFFFFF),
-            navForeground: Color(0xFF18181B),
-            success: Color(0xFF1A7F37),
-            successSoft: Color(0xFFDAFBE1),
-            danger: Color(0xFFCF222E),
-            dangerSoft: Color(0xFFFFEBE9),
-            warning: Color(0xFF9A6700),
-            warningSoft: Color(0xFFFFF8C5),
+            navForeground: Color(0xFF101010),
+            success: Color(0xFF1B6E3A),
+            successSoft: Color(0xFFDDE9DE),
+            danger: Color(0xFFC21B10),
+            dangerSoft: Color(0xFFF6DCD8),
+            warning: Color(0xFF8A5300),
+            warningSoft: Color(0xFFF1E4C8),
+            info: Color(0xFF1A4B8C),
+            infoSoft: Color(0xFFE0EAF7),
           ),
       };
 
   static AppThemeColors _darkOf(AppTheme t) => switch (t) {
-        // 清蓝-深：近黑画布 + 精密靛蓝（默认主态，最 Linear）
+        // 朱砂夜：近黑纸面 + 米白字 + 瑞士朱红 + 亮钴蓝知识点色
         AppTheme.clear => const AppThemeColors(
-            background: Color(0xFF08090A),
-            surface: Color(0xFF101113),
-            surfaceAlt: Color(0xFF16171A),
-            border: Color(0xFF23252A),
-            textPrimary: Color(0xFFF7F8F8),
-            textSecondary: Color(0xFF8A8F98),
-            textTertiary: Color(0xFF5C6069),
-            accent: Color(0xFF5E6AD2),
-            accentSoft: Color(0xFF1C1F3A),
-            onAccent: Color(0xFFFFFFFF),
-            navBackground: Color(0xFF0B0C0E),
-            navForeground: Color(0xFFF7F8F8),
-            success: Color(0xFF3FB950),
-            successSoft: Color(0xFF0D2818),
-            danger: Color(0xFFF85149),
-            dangerSoft: Color(0xFF2D1214),
-            warning: Color(0xFFD29922),
+            background: Color(0xFF0E0E0D),
+            surface: Color(0xFF0E0E0D),
+            surfaceAlt: Color(0xFF191917),
+            border: Color(0xFF2E2D29),
+            textPrimary: Color(0xFFF2EFE9),
+            textSecondary: Color(0xFFB3ADA1),
+            textTertiary: Color(0xFF7B756A),
+            accent: Color(0xFFDA291C),
+            accentSoft: Color(0xFF2C1512),
+            onAccent: Color(0xFFF7F4EE),
+            navBackground: Color(0xFF0E0E0D),
+            navForeground: Color(0xFFF2EFE9),
+            success: Color(0xFF4FB36B),
+            successSoft: Color(0xFF122418),
+            danger: Color(0xFFF05A4A),
+            dangerSoft: Color(0xFF2C1512),
+            warning: Color(0xFFD6A64A),
             warningSoft: Color(0xFF272115),
+            info: Color(0xFF6BA6FF),
+            infoSoft: Color(0xFF132238),
           ),
-        // 松绿-深：近黑画布 + 精密青绿
+        // 松烟夜墨：冷炭灰 + 钴蓝强调色（护眼夜读）
         AppTheme.sage => const AppThemeColors(
-            background: Color(0xFF080A09),
+            background: Color(0xFF101312),
             surface: Color(0xFF101312),
-            surfaceAlt: Color(0xFF161A18),
-            border: Color(0xFF232825),
-            textPrimary: Color(0xFFF6F8F7),
-            textSecondary: Color(0xFF8A948E),
-            textTertiary: Color(0xFF5C665F),
-            accent: Color(0xFF2FA37A),
-            accentSoft: Color(0xFF10251D),
-            onAccent: Color(0xFFFFFFFF),
-            navBackground: Color(0xFF0A0C0B),
-            navForeground: Color(0xFFF6F8F7),
-            success: Color(0xFF3FB950),
-            successSoft: Color(0xFF0D2818),
-            danger: Color(0xFFF85149),
-            dangerSoft: Color(0xFF2D1214),
-            warning: Color(0xFFD29922),
+            surfaceAlt: Color(0xFF191F1D),
+            border: Color(0xFF2C3532),
+            textPrimary: Color(0xFFEDF1EE),
+            textSecondary: Color(0xFFAAB4AE),
+            textTertiary: Color(0xFF727D77),
+            accent: Color(0xFF6BA6FF),
+            accentSoft: Color(0xFF14253D),
+            onAccent: Color(0xFF0B121D),
+            navBackground: Color(0xFF101312),
+            navForeground: Color(0xFFEDF1EE),
+            success: Color(0xFF4FB36B),
+            successSoft: Color(0xFF122418),
+            danger: Color(0xFFF05A4A),
+            dangerSoft: Color(0xFF2C1712),
+            warning: Color(0xFFD6A64A),
             warningSoft: Color(0xFF272115),
+            info: Color(0xFF6BA6FF),
+            infoSoft: Color(0xFF14253D),
           ),
-        // 墨黑-深：中性石墨 + 单色强调（最 Vercel：白按钮 + 灰阶）
+        // 宣纸纯黑：OLED 级纯黑 + 瑞士朱红
         AppTheme.ink => const AppThemeColors(
-            background: Color(0xFF08090A),
-            surface: Color(0xFF0F1011),
-            surfaceAlt: Color(0xFF16181A),
-            border: Color(0xFF242628),
-            textPrimary: Color(0xFFF7F8F8),
-            textSecondary: Color(0xFF8A8F98),
-            textTertiary: Color(0xFF5C6069),
-            accent: Color(0xFFE8E8EA),
-            accentSoft: Color(0xFF1F2124),
-            onAccent: Color(0xFF0A0A0B),
-            navBackground: Color(0xFF0B0C0D),
-            navForeground: Color(0xFFF7F8F8),
-            success: Color(0xFF3FB950),
-            successSoft: Color(0xFF0D2818),
-            danger: Color(0xFFF85149),
-            dangerSoft: Color(0xFF2D1214),
-            warning: Color(0xFFD29922),
+            background: Color(0xFF000000),
+            surface: Color(0xFF000000),
+            surfaceAlt: Color(0xFF141413),
+            border: Color(0xFF2A2A27),
+            textPrimary: Color(0xFFF7F4EE),
+            textSecondary: Color(0xFFB3ADA1),
+            textTertiary: Color(0xFF7B756A),
+            accent: Color(0xFFDA291C),
+            accentSoft: Color(0xFF2C1210),
+            onAccent: Color(0xFFF7F4EE),
+            navBackground: Color(0xFF000000),
+            navForeground: Color(0xFFF7F4EE),
+            success: Color(0xFF4FB36B),
+            successSoft: Color(0xFF122418),
+            danger: Color(0xFFF05A4A),
+            dangerSoft: Color(0xFF2C1210),
+            warning: Color(0xFFD6A64A),
             warningSoft: Color(0xFF272115),
+            info: Color(0xFF6BA6FF),
+            infoSoft: Color(0xFF102038),
           ),
       };
 
@@ -283,10 +385,25 @@ class ThemeService extends ChangeNotifier {
 
     // 统一字体 + 字阶
     final textTheme = _buildTextTheme(c.textPrimary, c.textSecondary);
+    final cardRadius =
+        c.isTelemetry ? BorderRadius.circular(20) : MaoRadius.cardBorder;
+    final controlRadius =
+        c.isTelemetry ? BorderRadius.circular(14) : MaoRadius.controlBorder;
+    final buttonRadius =
+        c.isTelemetry ? BorderRadius.circular(999) : MaoRadius.controlBorder;
+    final dialogRadius =
+        c.isTelemetry ? BorderRadius.circular(24) : MaoRadius.largeBorder;
+    final sheetRadius = c.isTelemetry
+        ? const BorderRadius.vertical(top: Radius.circular(24))
+        : const BorderRadius.vertical(top: Radius.circular(MaoRadius.large));
+    final chipRadius = c.isTelemetry
+        ? BorderRadius.circular(999)
+        : BorderRadius.circular(MaoRadius.chip);
 
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
+      fontFamily: 'MiSans',
       colorScheme: scheme,
       scaffoldBackgroundColor: c.background,
       textTheme: textTheme,
@@ -311,18 +428,18 @@ class ThemeService extends ChangeNotifier {
             Border(bottom: BorderSide(color: c.border, width: MaoLine.width)),
       ),
 
-      // ---- 卡片：10 圆角 + 实色 hairline，无阴影（层级靠描边与明度差） ----
+      // ---- 卡片：默认直角细线；精密仪表态为 20px 圆角暗房面板 ----
       cardTheme: CardTheme(
         elevation: 0,
         color: c.surface,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: MaoRadius.cardBorder,
+          borderRadius: cardRadius,
           side: BorderSide(color: c.border, width: MaoShadow.hairline),
         ),
       ),
 
-      // ---- 按钮：统一 14 圆角，三级层次 ----
+      // ---- 按钮：三级层次（精密仪表态走胶囊圆角） ----
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: c.accent,
@@ -331,35 +448,33 @@ class ThemeService extends ChangeNotifier {
           disabledForegroundColor: c.textTertiary,
           minimumSize: const Size(0, 44),
           padding: const EdgeInsets.symmetric(horizontal: MaoSpace.lg),
-          shape: const RoundedRectangleBorder(
-              borderRadius: MaoRadius.controlBorder),
+          shape: RoundedRectangleBorder(borderRadius: buttonRadius),
           textStyle: MaoType.h3Style.copyWith(color: c.onAccent),
           elevation: 0,
         ),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
-          backgroundColor: c.accent,
-          foregroundColor: c.onAccent,
+          backgroundColor: c.textPrimary,
+          foregroundColor: c.background,
           disabledBackgroundColor: c.surfaceAlt,
+          disabledForegroundColor: c.textTertiary,
           minimumSize: const Size(0, 44),
           padding: const EdgeInsets.symmetric(horizontal: MaoSpace.lg),
-          shape: const RoundedRectangleBorder(
-              borderRadius: MaoRadius.controlBorder),
-          textStyle: MaoType.h3Style.copyWith(color: c.onAccent),
+          shape: RoundedRectangleBorder(borderRadius: buttonRadius),
+          textStyle: MaoType.h3Style.copyWith(color: c.background),
           elevation: 0,
           shadowColor: Colors.transparent,
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
-          foregroundColor: c.accent,
+          foregroundColor: c.textPrimary,
           minimumSize: const Size(0, 44),
           padding: const EdgeInsets.symmetric(horizontal: MaoSpace.lg),
-          side: BorderSide(color: c.border, width: MaoLine.width),
-          shape: const RoundedRectangleBorder(
-              borderRadius: MaoRadius.controlBorder),
-          textStyle: MaoType.h3Style.copyWith(color: c.accent),
+          side: BorderSide(color: c.textPrimary, width: MaoLine.width),
+          shape: RoundedRectangleBorder(borderRadius: buttonRadius),
+          textStyle: MaoType.h3Style.copyWith(color: c.textPrimary),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
@@ -367,13 +482,15 @@ class ThemeService extends ChangeNotifier {
           foregroundColor: c.accent,
           padding: const EdgeInsets.symmetric(
               horizontal: MaoSpace.sm, vertical: MaoSpace.xs),
-          shape:
-              const RoundedRectangleBorder(borderRadius: MaoRadius.smallBorder),
+          shape: RoundedRectangleBorder(
+              borderRadius: c.isTelemetry
+                  ? BorderRadius.circular(999)
+                  : MaoRadius.smallBorder),
           textStyle: MaoType.h3Style.copyWith(color: c.accent),
         ),
       ),
 
-      // ---- 输入框：8 圆角 + 细 focus 环（精密界面用细线而非粗环） ----
+      // ---- 输入框：细 focus 环 ----
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: c.surfaceAlt,
@@ -381,33 +498,33 @@ class ThemeService extends ChangeNotifier {
             horizontal: MaoSpace.sm, vertical: MaoSpace.sm),
         hintStyle: MaoType.bodyStyle.copyWith(color: c.textTertiary),
         border: OutlineInputBorder(
-          borderRadius: MaoRadius.controlBorder,
+          borderRadius: controlRadius,
           borderSide: BorderSide(color: c.border, width: MaoLine.width),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: MaoRadius.controlBorder,
+          borderRadius: controlRadius,
           borderSide: BorderSide(color: c.border, width: MaoLine.width),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: MaoRadius.controlBorder,
+          borderRadius: controlRadius,
           borderSide: BorderSide(color: c.accent, width: 1.5),
         ),
         errorBorder: OutlineInputBorder(
-          borderRadius: MaoRadius.controlBorder,
+          borderRadius: controlRadius,
           borderSide: BorderSide(color: c.danger, width: MaoLine.width),
         ),
         focusedErrorBorder: OutlineInputBorder(
-          borderRadius: MaoRadius.controlBorder,
+          borderRadius: controlRadius,
           borderSide: BorderSide(color: c.danger, width: 1.5),
         ),
       ),
 
-      // ---- 弹窗：12 圆角 + 发丝描边 ----
+      // ---- 弹窗：发丝描边 ----
       dialogTheme: DialogTheme(
         backgroundColor: c.surface,
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: MaoRadius.largeBorder,
+          borderRadius: dialogRadius,
           side: BorderSide(color: c.border, width: MaoLine.width),
         ),
         titleTextStyle: MaoType.h2Style
@@ -416,21 +533,20 @@ class ThemeService extends ChangeNotifier {
             MaoType.bodyStyle.copyWith(color: c.textSecondary, fontSize: 14),
       ),
 
-      // ---- 底部弹层：顶部 12 圆角 + 发丝上边 ----
+      // ---- 底部弹层 ----
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: c.surface,
         elevation: 0,
         modalElevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(MaoRadius.large)),
+          borderRadius: sheetRadius,
           side: BorderSide(color: c.border, width: MaoLine.width),
         ),
         showDragHandle: true,
         dragHandleColor: c.border,
       ),
 
-      // ---- SnackBar：浮动 + 圆角 ----
+      // ---- SnackBar：浮动 ----
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: dark ? c.surfaceAlt : c.textPrimary,
@@ -438,7 +554,7 @@ class ThemeService extends ChangeNotifier {
             .copyWith(color: dark ? c.textPrimary : c.surface, fontSize: 13),
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: MaoRadius.controlBorder,
+          borderRadius: controlRadius,
           side: BorderSide(color: c.border, width: MaoLine.width),
         ),
         insetPadding: const EdgeInsets.all(MaoSpace.md),
@@ -487,8 +603,7 @@ class ThemeService extends ChangeNotifier {
         labelStyle: MaoType.captionStyle.copyWith(color: c.textSecondary),
         secondaryLabelStyle: MaoType.captionStyle
             .copyWith(color: c.accent, fontWeight: FontWeight.w600),
-        shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(MaoRadius.chip)),
+        shape: RoundedRectangleBorder(borderRadius: chipRadius),
         padding: const EdgeInsets.symmetric(
             horizontal: MaoSpace.xs, vertical: MaoSpace.xxs),
         elevation: 0,
@@ -602,8 +717,12 @@ class _MaoPageTransitionsBuilder extends PageTransitionsBuilder {
   /// 所以整窗即运动窗，不需要再拿 Interval 去截。
   static const Duration _routeWindow = MaoMotion.nestedPage;
 
-  /// 进入位移：0.06 屏（FadeUpwards 原为 0.25，太"飘"）
-  static const Offset _enterOffset = Offset(0, 0.06);
+  /// 进入位移：0.035 屏（落纸稳停，不做整屏横推）。
+  static const Offset _enterOffset = Offset(0, 0.035);
+
+  /// 动作窗口占整窗比例：前 ~68% 以落墨曲线完成位移与落定，
+  /// 尾段彻底稳停——点开二级页立刻可读。
+  static const Interval _window = Interval(0, 0.68, curve: MaoMotion.inkCurve);
 
   @override
   Widget buildTransitions<T>(
@@ -616,22 +735,28 @@ class _MaoPageTransitionsBuilder extends PageTransitionsBuilder {
     // 尊重系统「减弱动态效果」：直接落位，不演转场
     if (MaoMotion.reduced(context)) return child;
 
-    // 进场：整窗走强调曲线（二级页面属于「大块运动」，用零过冲的 M3 曲线）
-    final enter = CurvedAnimation(
-      parent: animation,
-      curve: MaoMotion.emphasized,
-      // 出场：压缩进 MaoMotion.exit 段内落定（一启动就走，不延迟）
-      reverseCurve: MaoExitCurve(
-        window: _routeWindow,
-        motion: MaoMotion.exit,
-        curve: MaoMotion.exitCurve,
-      ),
+    // 用无状态 CurveTween 替代每帧新建 CurvedAnimation，避免向 route.animation 泄漏状态监听。
+    // 注意：MaoExitCurve 本身已针对 t 从 1→0 的退场方向设计，绝不能再调用 .flipped
+    // （否则前 ~178ms 全部冻结在 1.0，随后突然消失）。
+    final isReverse = animation.status == AnimationStatus.reverse;
+    final enterCurve = isReverse
+        ? MaoExitCurve(
+            window: _routeWindow,
+            motion: MaoMotion.exit,
+            curve: MaoMotion.exitCurve,
+          )
+        : _window;
+    final enterOpacity = animation.drive(CurveTween(curve: enterCurve));
+    final enterPosition = animation.drive(
+      Tween<Offset>(begin: _enterOffset, end: Offset.zero)
+          .chain(CurveTween(curve: enterCurve)),
     );
+
+    // 不再在过渡首尾动态切换 Stack/裸 child（会触发整页 GlobalKey 重挂掉帧）。
     return FadeTransition(
-      opacity: enter,
+      opacity: enterOpacity,
       child: SlideTransition(
-        position:
-            Tween<Offset>(begin: _enterOffset, end: Offset.zero).animate(enter),
+        position: enterPosition,
         child: child,
       ),
     );
@@ -700,6 +825,18 @@ class AppThemeColors extends ThemeExtension<AppThemeColors> {
   /// 警告浅底（与 dangerSoft 同一用法：浅底承载警告标签/提示块）
   final Color warningSoft;
 
+  /// 知识点/题眼高亮色（钴墨蓝，避免与瑞士红避坑警示撞色）
+  final Color info;
+
+  /// 知识点浅底
+  final Color infoSoft;
+
+  /// 界面风格（瑞士精密 / 温暖纸品 / 精密仪表）
+  final AppUiStyle uiStyle;
+
+  bool get isWarmPaper => uiStyle == AppUiStyle.warmPaper;
+  bool get isTelemetry => uiStyle == AppUiStyle.telemetry;
+
   const AppThemeColors({
     required this.background,
     required this.surface,
@@ -713,13 +850,16 @@ class AppThemeColors extends ThemeExtension<AppThemeColors> {
     required this.onAccent,
     required this.navBackground,
     required this.navForeground,
-    // 浅色档默认值：白底对比度达标的深绿/深红
+    // 浅色档默认值：白底对比度达标的深绿/深红/钴蓝
     this.success = const Color(0xFF15803D),
     this.successSoft = const Color(0xFFDCFCE7),
     this.danger = const Color(0xFFB91C1C),
     this.dangerSoft = const Color(0xFFFEE2E2),
     this.warning = const Color(0xFFD97706),
     this.warningSoft = const Color(0xFFFFF8C5),
+    this.info = const Color(0xFF1A4B8C),
+    this.infoSoft = const Color(0xFFDCE6F2),
+    this.uiStyle = AppUiStyle.swiss,
   });
 
   // ---- 兼容旧字段名（页面仍在用 navBar/card/cardBorder/successContainer…） ----
@@ -759,6 +899,9 @@ class AppThemeColors extends ThemeExtension<AppThemeColors> {
     Color? dangerSoft,
     Color? warning,
     Color? warningSoft,
+    Color? info,
+    Color? infoSoft,
+    AppUiStyle? uiStyle,
   }) =>
       AppThemeColors(
         background: background ?? this.background,
@@ -779,6 +922,9 @@ class AppThemeColors extends ThemeExtension<AppThemeColors> {
         dangerSoft: dangerSoft ?? this.dangerSoft,
         warning: warning ?? this.warning,
         warningSoft: warningSoft ?? this.warningSoft,
+        info: info ?? this.info,
+        infoSoft: infoSoft ?? this.infoSoft,
+        uiStyle: uiStyle ?? this.uiStyle,
       );
 
   @override
@@ -803,6 +949,9 @@ class AppThemeColors extends ThemeExtension<AppThemeColors> {
       dangerSoft: Color.lerp(dangerSoft, other.dangerSoft, t)!,
       warning: Color.lerp(warning, other.warning, t)!,
       warningSoft: Color.lerp(warningSoft, other.warningSoft, t)!,
+      info: Color.lerp(info, other.info, t)!,
+      infoSoft: Color.lerp(infoSoft, other.infoSoft, t)!,
+      uiStyle: t < 0.5 ? uiStyle : other.uiStyle,
     );
   }
 
@@ -834,6 +983,8 @@ class AppThemeColors extends ThemeExtension<AppThemeColors> {
       dangerSoft: dark ? const Color(0xFF3B1D1D) : const Color(0xFFFEE2E2),
       warning: dark ? const Color(0xFFFBBF24) : const Color(0xFFD97706),
       warningSoft: dark ? const Color(0xFF272115) : const Color(0xFFFFF8C5),
+      info: dark ? const Color(0xFF6BA6FF) : const Color(0xFF1A4B8C),
+      infoSoft: dark ? const Color(0xFF132238) : const Color(0xFFDCE6F2),
     );
   }
 }

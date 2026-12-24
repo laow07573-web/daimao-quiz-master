@@ -223,8 +223,11 @@ Win32Window::MessageHandler(HWND hwnd,
     // range of the narrow layout). Keep this file ASCII-only (C4819 as error).
     case WM_GETMINMAXINFO: {
       auto info = reinterpret_cast<MINMAXINFO*>(lparam);
-      info->ptMinTrackSize.x = 680;
-      info->ptMinTrackSize.y = 520;
+      HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      UINT dpi = monitor ? FlutterDesktopGetDpiForMonitor(monitor) : 96;
+      double scale_factor = dpi / 96.0;
+      info->ptMinTrackSize.x = Scale(680, scale_factor);
+      info->ptMinTrackSize.y = Scale(520, scale_factor);
       return 0;
     }
   }

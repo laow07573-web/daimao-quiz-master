@@ -25,7 +25,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$promo = Join-Path $root 'promo'
+# 官网源文件已移出 App 仓库，统一放在 D:\dev\猫卷宣传\官网\promo
+$promo = (Join-Path (Split-Path $root -Parent) '猫卷宣传\官网\promo')
 $stage = Join-Path $root 'build\gh_pages'
 $gitDir = Join-Path $root '.git'
 $owner = 'laow07573-web'
@@ -74,6 +75,13 @@ Copy-Item (Join-Path $promo '.nojekyll')  $stage -Force
 Copy-Item (Join-Path $promo 'assets\*') (Join-Path $stage 'assets') -Recurse -Force
 # favicon.png：index.html 与 404.html 都引用它，必须一并部署（曾漏掉导致线上 404）
 Copy-Item (Join-Path $promo 'favicon.png') $stage -Force
+# Root-level metadata: robots / sitemap / webmanifest only work from the site root,
+# so they must be copied explicitly (the data/ for apple-touch-icon lives in assets/,
+# which is copied wholesale below).
+foreach ($meta in 'robots.txt', 'sitemap.xml', 'site.webmanifest') {
+    $metaSrc = Join-Path $promo $meta
+    if (Test-Path $metaSrc) { Copy-Item $metaSrc $stage -Force }
+}
 
 # Ship the installers alongside the page: GitHub Pages allows up to 100MB per
 # file (unlike Cloudflare Pages' 25MB), so all four fit and download same-origin.

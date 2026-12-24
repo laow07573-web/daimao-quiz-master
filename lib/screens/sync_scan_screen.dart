@@ -25,6 +25,7 @@ class _SyncScanScreenState extends State<SyncScanScreen> {
 
   /// 命中一次就停：连续回调会让 Navigator.pop 触发多次
   bool _handled = false;
+  bool _cameraError = false;
   String? _hint;
 
   @override
@@ -63,60 +64,80 @@ class _SyncScanScreenState extends State<SyncScanScreen> {
           MobileScanner(
             controller: _controller,
             onDetect: _onDetect,
-            errorBuilder: (context, error, child) => Center(
-              child: Padding(
-                padding: const EdgeInsets.all(MaoSpace.lg),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.no_photography_outlined,
-                        size: 40, color: ac.textTertiary),
-                    const SizedBox(height: MaoSpace.sm),
-                    Text('无法使用相机：$error',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                            fontSize: MaoType.body, color: ac.textSecondary)),
-                    const SizedBox(height: MaoSpace.xs),
-                    Text('可以在设置页手动输入对方的识别码',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                            fontSize: MaoType.caption, color: ac.textTertiary)),
-                  ],
+            errorBuilder: (context, error, child) {
+              if (!_cameraError) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) setState(() => _cameraError = true);
+                });
+              }
+              return Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(MaoSpace.lg),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.no_photography_outlined,
+                          size: 40, color: ac.textTertiary),
+                      const SizedBox(height: MaoSpace.sm),
+                      Text('无法使用相机：$error',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                              fontSize: MaoType.body, color: ac.textSecondary)),
+                      const SizedBox(height: MaoSpace.xs),
+                      Text('可以在设置页手动输入对方的识别码',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                              fontSize: MaoType.caption,
+                              color: ac.textTertiary)),
+                    ],
+                  ),
                 ),
+              );
+            },
+          ),
+          // 取景框（相机出错时隐藏，避免叠在错误提示上）
+          if (!_cameraError)
+            Center(
+              child: LayoutBuilder(
+                builder: (context, c) {
+                  final box =
+                      (c.biggest.shortestSide * 0.62).clamp(180.0, 260.0);
+                  return Container(
+                    width: box,
+                    height: box,
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.white70, width: 2),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  );
+                },
               ),
             ),
-          ),
-          // 取景框
-          Center(
-            child: Container(
-              width: 230,
-              height: 230,
-              decoration: BoxDecoration(
-                border: Border.all(color: Colors.white70, width: 2),
-                borderRadius: BorderRadius.circular(16),
-              ),
-            ),
-          ),
           Align(
             alignment: Alignment.bottomCenter,
             child: Container(
               width: double.infinity,
               color: Colors.black54,
-              padding: const EdgeInsets.all(MaoSpace.md),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text('对准对方「数据库/识别码」里的配对二维码',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white, fontSize: 13)),
-                  if (_hint != null) ...[
-                    const SizedBox(height: 6),
-                    Text(_hint!,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            color: Colors.orangeAccent, fontSize: 13)),
-                  ],
-                ],
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(MaoSpace.md),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('对准对方「数据库/识别码」里的配对二维码',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.white, fontSize: 13)),
+                      if (_hint != null) ...[
+                        const SizedBox(height: 6),
+                        Text(_hint!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                color: Colors.orangeAccent, fontSize: 13)),
+                      ],
+                    ],
+                  ),
+                ),
               ),
             ),
           ),

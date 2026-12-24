@@ -4,6 +4,7 @@ class QuestionBank {
   final String? fileSource;
   final int questionCount;
   final String createdAt;
+  final String? subject; // F3b 学科标签，用于 AI 讲解口吻调整
 
   QuestionBank({
     this.id,
@@ -11,6 +12,7 @@ class QuestionBank {
     this.fileSource,
     this.questionCount = 0,
     required this.createdAt,
+    this.subject,
   });
 
   Map<String, dynamic> toMap() {
@@ -20,6 +22,7 @@ class QuestionBank {
       'file_source': fileSource,
       'question_count': questionCount,
       'created_at': createdAt,
+      'subject': subject,
     };
   }
 
@@ -30,6 +33,7 @@ class QuestionBank {
       fileSource: map['file_source'] as String?,
       questionCount: map['question_count'] as int? ?? 0,
       createdAt: map['created_at'] as String,
+      subject: map['subject'] as String?,
     );
   }
 
@@ -39,6 +43,7 @@ class QuestionBank {
     String? fileSource,
     int? questionCount,
     String? createdAt,
+    String? subject,
   }) {
     return QuestionBank(
       id: id ?? this.id,
@@ -46,6 +51,7 @@ class QuestionBank {
       fileSource: fileSource ?? this.fileSource,
       questionCount: questionCount ?? this.questionCount,
       createdAt: createdAt ?? this.createdAt,
+      subject: subject ?? this.subject,
     );
   }
 }

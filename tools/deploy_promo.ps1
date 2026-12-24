@@ -1,4 +1,4 @@
-# MaoJuan - stage and deploy the promo site to Cloudflare Pages
+﻿# MaoJuan - stage and deploy the promo site to Cloudflare Pages
 #
 # What it does:
 #   1. builds a staging dir (build/promo_deploy) from promo/ (page + logo)
@@ -24,7 +24,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$promo = Join-Path $root 'promo'
+# 官网源文件已移出 App 仓库，统一放在 D:\dev\猫卷宣传\官网\promo
+$promo = (Join-Path (Split-Path $root -Parent) '猫卷宣传\官网\promo')
 $dist = Join-Path $root 'dist'
 $stageDir = Join-Path $root 'build\promo_deploy'
 

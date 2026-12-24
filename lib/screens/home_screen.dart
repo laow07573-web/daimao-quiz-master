@@ -4,45 +4,78 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/app_state.dart';
 import '../models/quiz_session.dart';
+import '../services/database_service.dart';
 import '../services/hitokoto_service.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
 import '../utils/format_utils.dart';
 import '../utils/responsive.dart';
-import '../widgets/guide/guide_anchor.dart';
-import '../widgets/guide/guide_steps.dart';
+
+import '../widgets/home_workbench.dart';
 import '../widgets/kit/mj_kit.dart';
-import '../widgets/sync_conflict_banner.dart';
-import '../widgets/mao_quote_tappable.dart';
 import '../widgets/kit/mj_logo.dart';
-import '../widgets/weekly_stats_board.dart';
+import '../widgets/kit/telemetry_kit.dart';
+
+import 'bank_manage_screen.dart';
+import 'error_book_screen.dart';
 import 'import_preview_screen.dart';
+import 'import_screen.dart';
 import 'quiz_screen.dart';
 import 'settings_hub_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.onOpenQuickStart});
+
+  /// 快捷入口第一张卡「开始刷题」：宽屏时交给外壳切 Tab，而不是 push 一个
+  /// 没有 AppBar 的副本——否则进去之后整页没有返回按钮（真机反馈
+  /// 「从快捷入口进入后无法返回首页」）。
+  final VoidCallback? onOpenQuickStart;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  /// 用于测量「战绩卡以上固定块」的真实高度：首页要恰好一屏不滚动，
-  /// 就必须知道固定块实际占了多少，才能把准确剩余高度交给战绩卡。
-  final GlobalKey _fixedBlockKey = GlobalKey();
-  double _fixedBlockHeight = 0;
-
   /// 上次已加载的统计数据版本号：AppState 每次变更统计口径都会自增，
   /// 首页据此自动重载「本周战绩」等本地统计（它们不在 AppState 里）。
   int _loadedStatsRevision = -1;
+  int _weeklyLoadGen = 0;
+  int _bankDetailLoadGen = 0;
+  int _bankDetailLoadedRevision = -1;
+  int? _weeklyLoadedRevision;
   // v1.0.2: 战绩数据（本周刷题/连续打卡/年度热力）
   Map<String, int> _yearlyTotals = {};
-  Set<String> _vacationDays = {};
+
   int _streakDays = 0;
   int _weekTotal = 0;
   double _weekAccuracy = 0;
+  int _weekDurationSeconds = 0;
   bool _statsLoaded = false; // 防横幅首帧闪现
+  bool _startingQuiz = false; // 防双击主按钮连推两层 QuizScreen
+  Timer? _toastTimer;
+
+  void _toast(String message) {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(message),
+        duration: MaoMotion.toast,
+      ));
+    _toastTimer?.cancel();
+    _toastTimer = Timer(MaoMotion.toast, () {
+      if (mounted) ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    });
+  }
+
+  // 书架工作台（宽屏首页）：当前书架、各题库正确率、当前题库到期数与知识点。
+  int? _currentBankId;
+  Map<int, double> _bankAccuracies = const {};
+  int _dueCount = 0;
+  List<WorkbenchChapter> _chapters = const [];
+  // 按题库缓存到期数与章节概览（statsRevision 变化时自动清空），书架切库 0ms 瞬切不卡 SQLite
+  final Map<int, ({int due, List<WorkbenchChapter> chapters})>
+      _bankDetailCache = {};
 
   /// 断点续刷：最新未完成会话 + 已答题数。
   /// 首页是用户回来看见的第一个屏幕，「上次刷到一半」的续刷入口必须在这里，
@@ -59,9 +92,16 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final appState = context.read<AppState>();
+      _loadedStatsRevision = appState.statsRevision;
       _loadWeeklyData(appState);
     });
     _loadHitokoto();
+  }
+
+  @override
+  void dispose() {
+    _toastTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadHitokoto() async {
@@ -74,158 +114,374 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// 顶栏「刷新」：重建 AppState 数据 + 重载首页统计与一言。
+  ///
+  /// `appState.init()` 是一串 DB 读写且由点击回调 fire-and-forget 发起，
+  /// 中途关库（备份导入会关库重开、退出应用、测试 tearDown）同样会变成
+  /// 未捕获异常；这里按页面统一的关库竞态口径处理：只对「库已关闭」静默
+  /// 放弃这次刷新，其它异常原样上抛。
+  Future<void> _reloadAll() async {
+    if (!mounted) return;
+    final appState = context.read<AppState>();
+    try {
+      await appState.init();
+    } catch (e, st) {
+      if (DatabaseService.isDatabaseClosedError(e)) return;
+      Error.throwWithStackTrace(e, st);
+    }
+      if (!mounted) return;
+      if (appState.statsRevision != _loadedStatsRevision) {
+        _loadedStatsRevision = appState.statsRevision;
+        await _loadWeeklyData(appState);
+      } // 自身已有关库竞态守卫
+    await _loadHitokoto(); // 网络；失败由 HitokotoService 回落到本地一言
+  }
+
   Future<void> _loadWeeklyData(AppState appState) async {
+    final gen = ++_weeklyLoadGen;
+    final rev = appState.statsRevision;
+    final initialBankId = _currentBankId;
     try {
       final yearly = await appState.getYearlyTotals();
       final streak = await appState.getStreakDays();
       final weekStats = await appState.getPeriodStats('week');
-      final vacation = {
-        for (final d in appState.vacationDateRange) dateKeyOf(d)
-      };
       // 续刷卡与统计同批加载：答题结束后 statsRevision 自增会触发本方法，
       // 于是「完成/暂停一轮」回到首页时续刷入口自动出现或消失。
       final unfinished = await appState.getUnfinishedSessionInfo();
-      if (!mounted) return;
+      // 宽屏和手机都走书架工作台：两套宽度共用同一份数据。
+      // 测试替身需覆盖这三个查询，否则 FakeAsync 下会等真实 FFI。
+      final loadWorkbench = mounted;
+      final accuracies =
+          loadWorkbench ? await appState.getBankAccuracies() : null;
+      if (!mounted || gen != _weeklyLoadGen) return;
+      final currentBankId = loadWorkbench
+          ? _pickCurrentBank(appState, unfinished)
+          : _currentBankId;
+      final due = loadWorkbench && currentBankId != null
+          ? await appState.countDueReviewCardsForBank(currentBankId)
+          : _dueCount;
+      final rawChapters = loadWorkbench && currentBankId != null
+          ? await appState.getKnowledgePointOverview(currentBankId)
+          : null;
+      if (!mounted || gen != _weeklyLoadGen) return;
+      final userSwitched = _currentBankId != initialBankId &&
+          _currentBankId != null &&
+          appState.banks.any((b) => b.id == _currentBankId);
+      if (_weeklyLoadedRevision != rev) {
+        _bankDetailCache.clear();
+        _weeklyLoadedRevision = rev;
+        _bankDetailLoadedRevision = rev;
+      }
+      final mappedChapters = _mapChapters(rawChapters ?? const []);
+      if (loadWorkbench &&
+          !userSwitched &&
+          currentBankId != null &&
+          appState.statsRevision == rev) {
+        _bankDetailCache[currentBankId] = (
+          due: due,
+          chapters: mappedChapters,
+        );
+      }
       setState(() {
         _yearlyTotals = yearly;
         _streakDays = streak;
         _weekTotal = weekStats.totalQuestions;
         _weekAccuracy = weekStats.accuracy;
-        _vacationDays = vacation;
+        _weekDurationSeconds = weekStats.totalDurationSeconds;
         _unfinished = unfinished;
+        if (accuracies != null) {
+          _bankAccuracies = {
+            for (final a in accuracies) a.bankId: a.accuracy,
+          };
+        }
+        if (loadWorkbench && !userSwitched) {
+          _currentBankId = currentBankId;
+          _dueCount = due;
+          _chapters = mappedChapters;
+        }
         _statsLoaded = true;
       });
-    } catch (_) {
+    } catch (e, st) {
+      // 库已关闭（退出应用 / 备份导入重开 / 重置库 / 测试 tearDown）是**预期竞态**：
+      // 保留旧数据，只把「已加载」置位（否则余额提示之类永远不显示），不上抛。
+      // 其它异常一律原样上抛（保留原栈）——t16 之前的 `catch (_)` 会把真错误一起
+      // 吞掉，那正是「首页数据静默不对」这类问题的温床。
+      if (DatabaseService.isDatabaseClosedError(e)) {
+        if (!mounted) return;
+        setState(() => _statsLoaded = true);
+        return;
+      }
+      Error.throwWithStackTrace(e, st);
+    }
+  }
+
+  void _syncRevision(AppState appState) {
+    // 页面被答题/结算页覆盖或 Tab 处于后台时延迟重载，避免在结算转场帧里抢占主线程与 SQLite
+    final visible =
+        (ModalRoute.of(context)?.isCurrent ?? true) && TickerMode.of(context);
+    if (!visible) return;
+    if (appState.statsRevision == _loadedStatsRevision) return;
+    _loadedStatsRevision = appState.statsRevision;
+    _loadWeeklyData(appState);
+  }
+
+  int? _pickCurrentBank(AppState appState, (QuizSession, int)? unfinished) {
+    final banks = appState.banks;
+    if (banks.isEmpty) return null;
+    bool exists(int id) => banks.any((b) => b.id == id);
+    final current = _currentBankId;
+    if (current != null && exists(current)) return current;
+    if (unfinished != null) {
+      for (final raw in unfinished.$1.bankIds.split(',')) {
+        final id = int.tryParse(raw.trim());
+        if (id != null && exists(id)) return id;
+      }
+    }
+    for (final id in appState.selectedBankIds) {
+      if (exists(id)) return id;
+    }
+    return banks.first.id;
+  }
+
+  List<WorkbenchChapter> _mapChapters(List<Map<String, dynamic>> rows) {
+    return [
+      for (final r in rows)
+        WorkbenchChapter(
+          name: (r['name'] as String?) ?? '未分类',
+          total: (r['total'] as num?)?.toInt() ?? 0,
+          answered: (r['answered'] as num?)?.toInt() ?? 0,
+          correct: (r['correct'] as num?)?.toInt() ?? 0,
+          due: (r['due'] as num?)?.toInt() ?? 0,
+        ),
+    ];
+  }
+
+  WorkbenchData _buildWorkbenchData(AppState appState) {
+    final today = DateTime.now();
+    final monday = DateTime(today.year, today.month, today.day - (today.weekday - 1));
+    const dayLabels = ['一', '二', '三', '四', '五', '六', '日'];
+    final weekDays = [
+      for (var i = 0; i < 7; i++)
+        WorkbenchDay(
+          label: dayLabels[i],
+          total: _yearlyTotals[
+                  dateKeyOf(DateTime(monday.year, monday.month, monday.day + i))] ??
+              0,
+        ),
+    ];
+    final banks = [
+      for (final b in appState.banks)
+        WorkbenchBank(
+          id: b.id!,
+          name: b.name,
+          total: b.questionCount,
+          accuracy: _bankAccuracies[b.id],
+        ),
+    ];
+    final unfinished = _unfinished;
+    return WorkbenchData(
+      banks: banks,
+      currentBankId: _currentBankId,
+      quote: _hitokoto,
+      dueCount: _dueCount,
+      todayTotal: _yearlyTotals[dateKeyOf(today)] ?? 0,
+      weekTotal: _weekTotal,
+      weekAccuracy: _weekAccuracy,
+      weekDurationSeconds: _weekDurationSeconds,
+      streakDays: _streakDays,
+      weekDays: weekDays,
+      chapters: _chapters,
+      hasUnfinished: unfinished != null,
+      unfinishedAnswered: unfinished?.$2 ?? 0,
+      unfinishedTotal: unfinished?.$1.totalQuestions ?? 0,
+      unfinishedMode: switch (unfinished?.$1.mode) {
+        'error_review' => '错题复习',
+        'kp_review' => '知识点复习',
+        'recent_24h_review' => '近 24h 错题速刷',
+        'sequential' => '循序渐进',
+        _ => '刷题',
+      },
+      orderModeLabel: appState.quizOrderMode == QuizOrderMode.original
+          ? '原题库顺序'
+          : '智能排序',
+    );
+  }
+
+  Widget _buildWideWorkbench(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    return Consumer<AppState>(
+      builder: (context, appState, _) {
+        _syncRevision(appState);
+        return HomeWorkbenchView(
+          data: _buildWorkbenchData(appState),
+          notices: _buildNotices(appState, ac),
+          onSelectBank: (id) => unawaited(_selectBank(id)),
+          onContinue: () => _continueWorkbench(appState),
+          onNewRound: () => unawaited(_startNewRound(appState)),
+          onWrongBook: () => unawaited(_openPage(const ErrorBookScreen())),
+          onOpenBankManage: () =>
+              unawaited(_openPage(const BankManageScreen())),
+          onImport: () => unawaited(_openPage(const ImportScreen())),
+          onRefresh: () => unawaited(_reloadAll()),
+        );
+      },
+    );
+  }
+
+  void _continueWorkbench(AppState appState) {
+    if (_unfinished != null) {
+      unawaited(_resumeQuiz(appState));
+      return;
+    }
+    unawaited(_startNewRound(appState));
+  }
+
+  Future<void> _selectBank(int bankId) async {
+    if (_currentBankId == bankId) return;
+    final cached = _bankDetailCache[bankId];
+    // 单次更新不重复触发重建；缓存未命中时不清空旧 _chapters，防止整页高度骤缩再骤扩卡顿
+    _currentBankId = bankId;
+    if (cached != null) {
+      _dueCount = cached.due;
+      _chapters = cached.chapters;
+    }
+    final appState = context.read<AppState>();
+    final alreadyOnly = appState.selectedBankIds.length == 1 &&
+        appState.selectedBankIds.contains(bankId);
+    if (alreadyOnly) {
+      setState(() {});
+    } else {
+      appState.selectOnlyBank(bankId);
+    }
+    if (cached != null) return;
+    await _loadBankDetail(bankId);
+  }
+
+  Future<void> _loadBankDetail(int bankId) async {
+    final appState = context.read<AppState>();
+    final gen = ++_bankDetailLoadGen;
+    final rev = appState.statsRevision;
+    try {
+      final results = await Future.wait([
+        appState.countDueReviewCardsForBank(bankId),
+        appState.getKnowledgePointOverview(bankId),
+      ]);
+      final due = results[0] as int;
+      final chapters =
+          _mapChapters(results[1] as List<Map<String, dynamic>>);
+      if (!mounted || appState.statsRevision != rev) return;
+      if (_bankDetailLoadedRevision != rev) {
+        _bankDetailCache.clear();
+        _bankDetailLoadedRevision = rev;
+      }
+      _bankDetailCache[bankId] = (due: due, chapters: chapters);
+      if (_currentBankId != bankId || gen != _bankDetailLoadGen) return;
+      setState(() {
+        _dueCount = due;
+        _chapters = chapters;
+      });
+    } catch (e, st) {
+      if (DatabaseService.isDatabaseClosedError(e)) return;
+      Error.throwWithStackTrace(e, st);
+    }
+  }
+
+  Future<void> _startNewRound(AppState appState) async {
+    if (_startingQuiz) return;
+    if (appState.vacationModeEnabled) {
+      _toast('寒暑假模式中，答题功能已暂停');
+      return;
+    }
+    final bankId = _currentBankId;
+    if (bankId == null) {
+      await _openPage(const ImportScreen());
+      return;
+    }
+    _startingQuiz = true;
+    try {
+      appState.selectOnlyBank(bankId);
+      await appState.startQuiz();
       if (!mounted) return;
-      setState(() => _statsLoaded = true);
+      if (appState.quizQuestions.isEmpty) {
+        _toast('所选题库中没有题目，请先导入题目');
+        return;
+      }
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const QuizScreen()),
+      );
+      if (!mounted) return;
+      _loadedStatsRevision = appState.statsRevision;
+      await _loadWeeklyData(appState);
+    } finally {
+      _startingQuiz = false;
+    }
+  }
+
+  Future<void> _openPage(Widget page) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => page),
+    );
+    if (!mounted) return;
+    final appState = context.read<AppState>();
+    if (appState.statsRevision != _loadedStatsRevision) {
+      _loadedStatsRevision = appState.statsRevision;
+      await _loadWeeklyData(appState);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    if (isWideLayout(context)) return _buildWideWorkbench(context);
     return Scaffold(
       backgroundColor: ac.background,
-      appBar: AppBar(
-        title: const Text('猫卷'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh_rounded),
-            tooltip: '刷新',
-            onPressed: () async {
-              final appState = context.read<AppState>();
-              await appState.init();
-              await _loadWeeklyData(appState);
-              await _loadHitokoto();
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.settings_outlined),
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const SettingsHubScreen()),
-            ),
-          ),
-        ],
-      ),
-      // 首页 = 「看」的一屏：问候（含累计数据）/ 待办提示 / 本周战绩 / 累计数据。
-      //
-      // 一屏策略（既「恰好铺满」又「绝不溢出」）：
-      //   1. 布局后测量固定块真实高度 _fixedBlockHeight；
-      //   2. 战绩卡高度 = 视口 − 固定块 − 间距，并夹在 [最小可用, 上限]；
-      //   3. 外层 SingleChildScrollView 兜底：空间足够时内容正好等于视口
-      //      （不滚动），空间不足（小屏/横屏/大字号）时内容略高，可滚动看全，
-      //      而不是挤压内部元素触发 overflow。
-      body: Consumer<AppState>(
-        builder: (context, appState, _) {
-          _measureFixedBlock();
-          // 统计口径变化（答题结束 / 导入删除题库 / 改判 / 生成模拟数据…）
-          // 就重载本地统计 —— 这是首页数据能自动跟上的关键。
-          if (appState.statsRevision != _loadedStatsRevision) {
-            _loadedStatsRevision = appState.statsRevision;
-            _loadWeeklyData(appState);
-          }
-          return SafeArea(
-            child: LayoutBuilder(
-              builder: (context, c) {
-                const pad = MaoSpace.md;
-                final viewport = c.maxHeight - pad * 2;
-                // 首帧尚未测量时给一个偏大的保守估算（宁可先多滚动一点）
-                final fixed = _fixedBlockHeight > 0 ? _fixedBlockHeight : 260.0;
-                // 交给战绩卡的可用高度；它内部会保证不低于「日历可读」的最小高度，
-                // 不足时由外层滚动兜底 —— 因此既不溢出、也不把日历压扁。
-                final cardAvail = viewport - fixed - MaoSpace.sm;
-
-                return SingleChildScrollView(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.all(pad),
-                  child: ResponsivePage(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+      // 桌面（宽屏）由左侧导航承担品牌与设置入口，顶部再放一条重复的 AppBar
+      // 只会白白吃掉一屏高度，所以宽屏不挂 AppBar，刷新入口挪进问候卡。
+      appBar: isWideLayout(context)
+          ? null
+          : AppBar(
+              title: ac.isTelemetry
+                  ? const Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        // 同名题库冲突提示（2026-10-09 用户要求「挂在首页就好了」）：
-                        // 同步时遇到同名但内容不同的题库会挂起，等用户在这里决定
-                        // 覆盖还是增添。没有冲突时这块完全不占位。
-                        const SyncConflictBanner(),
-                        // 固定块：首页先回答「我现在到哪了、接下来做什么」。
-                        // 统计保留在同一张状态卡内，续刷单独置于状态之后，避免多张并列主卡。
-                        Column(
-                          key: _fixedBlockKey,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // 用户要求去掉首页这栏标题（此前加回的「学习状态」标题+副标题
-                            // 属于回归，已移除）；卡片本身保留。
-                            _buildHeroCard(appState, ac),
-                            if (_unfinished != null) ...[
-                              const SizedBox(height: MaoSpace.sm),
-                              MJResumeCard(
-                                session: _unfinished!.$1,
-                                answered: _unfinished!.$2,
-                                onTap: () => _resumeQuiz(appState),
-                              ),
-                            ],
-                            const SizedBox(height: MaoSpace.sm),
-                            ..._buildNotices(appState, ac),
-                          ],
-                        ),
-                        // 战绩卡：拿到「可用高度」，内部据此决定是填满还是保底
-                        // （引导锚点：首启引导「首页先看进度」那步高亮这张卡）
-                        GuideAnchor(
-                          id: GuideAnchorIds.homeWeekly,
-                          child: WeeklyStatsBoard(
-                            dailyTotals: _yearlyTotals,
-                            streakDays: _streakDays,
-                            weekTotal: _weekTotal,
-                            weekAccuracy: _weekAccuracy,
-                            vacationDays: _vacationDays,
-                            maxHeight: cardAvail,
-                            onHistoryReport: () => _showHistoryReport(appState),
-                          ),
-                        ),
+                        TelemetryBrandMark(size: 18),
+                        SizedBox(width: MaoSpace.xs),
+                        Text('猫卷'),
                       ],
-                    ),
+                    )
+                  : ac.isWarmPaper
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            MJLogo(size: 22, color: ac.accent),
+                            const SizedBox(width: MaoSpace.xs),
+                            const Text('猫卷'),
+                          ],
+                        )
+                      : const Text('猫卷'),
+              actions: [
+                IconButton(
+                  icon: const Icon(Icons.refresh_rounded),
+                  tooltip: '刷新',
+                  onPressed: _reloadAll,
+                ),
+                IconButton(
+                  icon: const Icon(Icons.settings_outlined),
+                  tooltip: '设置',
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const SettingsHubScreen()),
                   ),
-                );
-              },
+                ),
+              ],
             ),
-          );
-        },
-      ),
+      // 手机也走书架工作台：顶部保留品牌/刷新/设置，内容里用横向书架切换题库。
+      // 旧的「问候 + 月历」窄屏布局已停用，避免两套首页继续分叉。
+      body: _buildWideWorkbench(context),
     );
-  }
-
-  /// 布局后测量固定块高度；变化时才 setState（避免无谓重建）。
-  void _measureFixedBlock() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final ctx = _fixedBlockKey.currentContext;
-      if (ctx == null || !mounted) return;
-      final box = ctx.findRenderObject() as RenderBox?;
-      if (box == null || !box.hasSize) return;
-      final h = box.size.height;
-      if ((h - _fixedBlockHeight).abs() > 0.5) {
-        setState(() => _fixedBlockHeight = h);
-      }
-    });
   }
 
   /// 待办提示聚合：有内容才占位，无内容零高度。
@@ -250,233 +506,36 @@ class _HomeScreenState extends State<HomeScreen> {
       list.add(_buildPreviewConfirmCard(appState, ac));
     }
     if (list.isEmpty) return const [];
-    return [
-      for (final w in list) ...[w, const SizedBox(height: MaoSpace.sm)],
-    ];
-  }
-
-  Widget _buildHeroCard(AppState appState, AppThemeColors ac) {
-    final nickname = appState.settings.nickname;
-    // 精密暗色：Hero 不再用大渐变块，改为平坦面板 + 发丝描边 + 左侧强调条。
-    // 视觉重量交给排版（大字号问候语）而不是色块。
-    return MJSurface(
-      accentEdge: true,
-      padding: const EdgeInsets.fromLTRB(
-          MaoSpace.md, MaoSpace.md, MaoSpace.md, MaoSpace.sm),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(_greeting,
-                        style: MaoType.h1Style.copyWith(color: ac.textPrimary)),
-                    if (nickname.isNotEmpty) ...[
-                      const SizedBox(height: MaoSpace.xxs),
-                      Text(nickname,
-                          style: MaoType.captionStyle
-                              .copyWith(color: ac.textSecondary)),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(width: MaoSpace.sm),
-              // 品牌位：矢量标记，直接绘制（原 34px 带框位图时代的尺寸已不适用）
-              // 2026-10-09 用户需求：点 Logo 出随机语录（与一言是两套，见 MaoQuotes）
-              const MaoQuoteTappable(
-                box: 42,
-                child: MJLogoBadge(box: 42),
-              ),
-            ],
-          ),
-          const SizedBox(height: MaoSpace.sm),
-          Container(height: MaoLine.width, color: ac.border),
-          const SizedBox(height: MaoSpace.sm),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('猫卷',
-                  style: MaoType.microStyle.copyWith(
-                      color: ac.textSecondary, fontWeight: FontWeight.w600)),
-              const SizedBox(width: MaoSpace.xs),
-              Expanded(
-                child: Text(
-                  _hitokoto,
-                  // 一行：一屏布局下省下的每一行都直接变成日历可用高度
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: MaoType.captionStyle
-                      .copyWith(color: ac.textTertiary, height: 1.45),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: MaoSpace.sm),
-          Container(height: MaoLine.width, color: ac.border),
-          const SizedBox(height: MaoSpace.sm),
-          // 累计数据并入问候卡：一屏布局下省掉一张独立卡片的高度
-          _buildInlineStats(appState, ac),
-        ],
-      ),
-    );
-  }
-
-  /// 累计数据（时长 / 题量 / 正确率）：三格横向，发丝竖线分隔。
-  /// 数值用等宽数字，保证三格数位对齐。
-  Widget _buildInlineStats(AppState appState, AppThemeColors ac) {
-    final stats = appState.homeStats;
-    // 三格并排，宽度有限：时长值天生最长（'4天23时'），
-    // 因此值一律用紧凑格式（fmtDurationCompact），标签也取最简写法，
-    // 避免 '累计刷题时长 / 4 天 23 小时' 这类长文本被截断成 "累计刷题…"。
-    // 每格 flex 按内容长度分配：时长格稍宽。
-    final items = <(IconData, String, String, int)>[
-      (
-        Icons.timer_outlined,
-        '刷题时长',
-        fmtDurationCompact(stats?.totalDurationSeconds ?? 0),
-        5
-      ),
-      (Icons.quiz_outlined, '总题量', '${stats?.totalQuestions ?? 0}', 4),
-      (Icons.trending_up, '正确率', stats?.formattedAccuracy ?? '0.0%', 4),
-    ];
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (var i = 0; i < items.length; i++) ...[
-          if (i > 0)
-            Container(
-              width: MaoLine.width,
-              height: 30,
-              margin: const EdgeInsets.symmetric(horizontal: MaoSpace.xs),
-              color: ac.border,
-            ),
-          Expanded(
-            flex: items[i].$4,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(items[i].$1, size: 12, color: ac.textTertiary),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(items[i].$2,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: MaoType.microStyle
-                              .copyWith(color: ac.textTertiary)),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: MaoSpace.xs - 2),
-                // 数值不设 ellipsis：宁可缩小也不截断（FittedBox 兜底）
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Text(items[i].$3,
-                      maxLines: 1,
-                      style: MaoType.number(MaoType.h3, weight: FontWeight.w700)
-                          .copyWith(color: ac.textPrimary)),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  String get _greeting => greetingNow();
-
-  /// v1.0.2 对齐原版：历史报告（近 7 天每日刷题明细）
-  Future<void> _showHistoryReport(AppState appState) async {
-    final ac = AppThemeColors.of(context);
-    final daily = await appState.getDailyStats(7);
-    final acc = await appState.getDailyAccuracy(7);
-    final accByDay = <String, Map<String, dynamic>>{
-      for (final a in acc) (a['date'] as String): a,
-    };
-    if (!mounted) return;
-    const week = ['一', '二', '三', '四', '五', '六', '日'];
-    // 统一走 MJSheet（含标准拖拽把手与进出场），不再手绘胶囊自造弹层
-    await MJSheet.show<void>(
-      context,
-      title: '历史报告（近 7 天）',
-      maxWidth: kSheetMaxWidth,
-      // v1.0.2 修复：小屏/大字体下可滚动，避免溢出
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            for (final d in daily)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: MaoSpace.xs),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 76,
-                      child: Text(
-                        '${(d['date'] as DateTime).month}月'
-                        '${(d['date'] as DateTime).day}日 周'
-                        '${week[(d['date'] as DateTime).weekday - 1]}',
-                        style: TextStyle(
-                            fontSize: MaoType.body, color: ac.textPrimary),
-                      ),
-                    ),
-                    Text('${d['total']} 题',
-                        style: TextStyle(
-                            fontSize: MaoType.body,
-                            fontWeight: FontWeight.w600,
-                            color: (d['total'] as int) > 0
-                                ? ac.accent
-                                : ac.textSecondary)),
-                    const Spacer(),
-                    Text(
-                      _accuracyText(d, accByDay),
-                      style: TextStyle(
-                          fontSize: MaoType.body, color: ac.textSecondary),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  String _accuracyText(Map<String, dynamic> d, Map<String, dynamic> accByDay) {
-    final key = dateKeyOf(d['date'] as DateTime);
-    final row = accByDay[key];
-    final total = (row?['total'] as int?) ?? 0;
-    final correct = (row?['correct'] as int?) ?? 0;
-    if (total <= 0) return '—';
-    return '正确率 ${(correct / total * 100).toStringAsFixed(0)}%';
+    return list;
   }
 
   /// 断点续刷：恢复未完成会话并进入答题页。
   /// 寒暑假模式暂停答题（与「开始」页一致），此时给提示而不是静默失败。
   Future<void> _resumeQuiz(AppState appState) async {
     if (appState.vacationModeEnabled) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('寒暑假模式中，答题功能已暂停')),
-      );
+      _toast('寒暑假模式中，答题功能已暂停');
       return;
     }
-    final ok = await appState.resumeUnfinishedSession();
+    final bool ok;
+    try {
+      ok = await appState.resumeUnfinishedSession();
+    } catch (e, st) {
+      // 关库竞态（续刷是一次写库）：静默放弃这次进入，等库恢复后再点；
+      // 其它异常照旧上抛
+      if (DatabaseService.isDatabaseClosedError(e)) return;
+      Error.throwWithStackTrace(e, st);
+    }
     if (!ok || !mounted) return;
     final nav = Navigator.of(context);
     await nav.push(
       MaterialPageRoute(builder: (_) => const QuizScreen()),
     );
     // 回来后重算：续刷可能已完成该会话，卡片要随之消失
-    if (!mounted) return;
-    await _loadWeeklyData(appState);
+      if (!mounted) return;
+      if (appState.statsRevision != _loadedStatsRevision) {
+        _loadedStatsRevision = appState.statsRevision;
+        await _loadWeeklyData(appState);
+      }
   }
 
   /// v1.0.2 七项改进：断点续刷卡片（最新未完成会话）
@@ -485,10 +544,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12),
-      margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
         color: ac.danger.withOpacity(0.1),
-        borderRadius: BorderRadius.circular(MaoRadius.small),
+        borderRadius: BorderRadius.circular(
+            ac.isTelemetry ? 16 : MaoRadius.small),
         border: Border.all(color: ac.danger.withOpacity(0.4)),
       ),
       child: Row(
@@ -511,10 +570,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12),
-      margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
         color: ac.accentSoft.withOpacity(0.5),
-        borderRadius: BorderRadius.circular(MaoRadius.small),
+        borderRadius: BorderRadius.circular(
+            ac.isTelemetry ? 16 : MaoRadius.small),
         border: Border.all(color: ac.accent.withOpacity(0.5)),
       ),
       child: Row(
@@ -541,15 +600,14 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// 取消导入：后台任务不可中止（边界见 [MJImportTask]），
-  /// 「取消」= 不再展示进度、结果与解析结果直接丢弃。
+  /// 取消导入：置取消令牌（解析侧停止后续请求）+ 丢弃解析结果。
+  /// 已发出的 HTTP 请求无法掐断，但其响应到达后会被丢弃、不再重试/拆块。
   void _cancelImport(AppState appState) {
     MJImportTask.discarded = true;
+    appState.cancelActiveImport();
     // 丢弃解析结果，并借 clearPreview 的通知让各页立即隐藏任务卡
     appState.clearPreview();
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已取消导入，解析结果将丢弃')),
-    );
+    _toast('已取消导入，正在停止后续请求');
   }
 
   /// v1.27 后台导入：AI 解析完成、待预览确认入口（确认入库或放弃前常驻）

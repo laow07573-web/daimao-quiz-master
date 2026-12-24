@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import 'sync_error.dart';
 import 'sync_models.dart';
 
 /// 局域网设备发现（纯 `dart:io` RawDatagramSocket）——三通道：
@@ -28,7 +29,7 @@ class SyncDiscovery {
 
   static const Duration beaconInterval = Duration(seconds: 3);
   static const Duration scanInterval = Duration(seconds: 6);
-  static const Duration peerTimeout = Duration(seconds: 10);
+  static const Duration peerTimeout = Duration(seconds: 20);
 
   /// 收到信标后的应答节流：同一设备最近一次应答时间（防扫描风暴）
   final Map<String, DateTime> _lastReplyAt = {};
@@ -65,6 +66,13 @@ class SyncDiscovery {
     _prunePeers(DateTime.now());
     return _peers.values.toList()
       ..sort((a, b) => a.deviceName.compareTo(b.deviceName));
+  }
+
+  /// 同步连接失败时丢弃该对端：地址/端口可能已失效（对端退出、换网、
+  /// 端口被重绑），保留只会在 [peerTimeout] 内反复撞同一个死地址。
+  /// 对端每 [beaconInterval] 发一次信标，下一次会被重新加回来。
+  void forgetPeer(String deviceId) {
+    if (_peers.remove(deviceId) != null) onPeersChanged?.call();
   }
 
   /// 启动发现：绑定监听 + 多播组；[broadcast] 为 true 时开始周期
@@ -162,6 +170,9 @@ class SyncDiscovery {
     unawaited(_replyBeaconTo(address));
   }
 
+  static const int _maxTrackedPeers = 64;
+  static const int _maxTrackedReplyIps = 128;
+
   /// 单播回发本机信标给信标来源（每地址节流，防扫描风暴）
   Future<void> _replyBeaconTo(InternetAddress target) async {
     final socket = _socket;
@@ -170,6 +181,10 @@ class SyncDiscovery {
     final now = DateTime.now();
     final last = _lastReplyAt[target.address];
     if (last != null && now.difference(last) < replyCooldown) return;
+    if (!_lastReplyAt.containsKey(target.address) &&
+        _lastReplyAt.length >= _maxTrackedReplyIps) {
+      _lastReplyAt.remove(_lastReplyAt.keys.first);
+    }
     _lastReplyAt[target.address] = now;
     try {
       final beacon = await builder();
@@ -189,6 +204,21 @@ class SyncDiscovery {
     final existing = _peers[beacon.deviceId];
     final now = DateTime.now();
     if (existing == null) {
+      if (_peers.length >= _maxTrackedPeers) {
+        _prunePeers(now);
+        if (_peers.length >= _maxTrackedPeers) {
+          // 防止恶意 UDP 信标洪泛耗尽内存：淘汰最久未见的设备
+          String? oldestKey;
+          DateTime? oldestTime;
+          for (final entry in _peers.entries) {
+            if (oldestTime == null || entry.value.lastSeen.isBefore(oldestTime)) {
+              oldestTime = entry.value.lastSeen;
+              oldestKey = entry.key;
+            }
+          }
+          if (oldestKey != null) _peers.remove(oldestKey);
+        }
+      }
       final peer = DiscoveredPeer(
         deviceId: beacon.deviceId,
         deviceName: beacon.deviceName,
@@ -299,25 +329,32 @@ class SyncDiscovery {
     }
   }
 
-  /// 本机各接口 /24 网段内的全部主机地址（排除网络号/广播号/本机）
+  /// 本机各真实局域网接口 /24 网段内的全部主机地址（过滤 WSL/VMware/VPN 等虚拟网卡）
   Future<List<InternetAddress>> _subnetPeerAddresses() async {
     final result = <InternetAddress>[];
     final selfIps = <String>{};
     try {
       final ifaces = await NetworkInterface.list(
           includeLoopback: false, type: InternetAddressType.IPv4);
+      final entries = <({String name, String ip})>[];
       for (final iface in ifaces) {
         for (final addr in iface.addresses) {
           if (addr.type != InternetAddressType.IPv4) continue;
-          final parts = addr.address.split('.');
-          if (parts.length != 4) continue;
-          selfIps.add(addr.address);
-          final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
-          for (var i = 1; i < 255; i++) {
-            final ip = '$prefix.$i';
-            if (selfIps.contains(ip)) continue;
-            result.add(InternetAddress(ip));
-          }
+          entries.add((name: iface.name, ip: addr.address));
+        }
+      }
+      final ranked = SyncNetworkSelector.rankCandidates(entries, maxCount: 3);
+      selfIps.addAll(ranked);
+      final seenPrefixes = <String>{};
+      for (final myIp in ranked) {
+        final parts = myIp.split('.');
+        if (parts.length != 4) continue;
+        final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+        if (!seenPrefixes.add(prefix)) continue;
+        for (var i = 1; i < 255; i++) {
+          final ip = '$prefix.$i';
+          if (selfIps.contains(ip)) continue;
+          result.add(InternetAddress(ip));
         }
       }
     } catch (_) {
@@ -326,20 +363,26 @@ class SyncDiscovery {
     return result;
   }
 
-  /// 各 IPv4 接口的子网定向广播地址（按常见的 /24 掩码推算）
+  /// 各真实局域网 IPv4 接口的子网定向广播地址（按常见的 /24 掩码推算）
   Future<List<InternetAddress>> _subnetBroadcastAddresses() async {
     final result = <InternetAddress>[];
     try {
       final ifaces = await NetworkInterface.list(
           includeLoopback: false, type: InternetAddressType.IPv4);
+      final entries = <({String name, String ip})>[];
       for (final iface in ifaces) {
         for (final addr in iface.addresses) {
           if (addr.type != InternetAddressType.IPv4) continue;
-          final parts = addr.address.split('.');
-          if (parts.length != 4) continue;
-          result.add(InternetAddress(
-              '${parts[0]}.${parts[1]}.${parts[2]}.255'));
+          entries.add((name: iface.name, ip: addr.address));
         }
+      }
+      final ranked = SyncNetworkSelector.rankCandidates(entries, maxCount: 4);
+      final seen = <String>{};
+      for (final myIp in ranked) {
+        final parts = myIp.split('.');
+        if (parts.length != 4) continue;
+        final bcast = '${parts[0]}.${parts[1]}.${parts[2]}.255';
+        if (seen.add(bcast)) result.add(InternetAddress(bcast));
       }
     } catch (_) {
       // 枚举失败：仅用受限广播
@@ -356,6 +399,8 @@ class SyncDiscovery {
   void _prunePeers(DateTime now) {
     _peers.removeWhere(
         (_, p) => now.difference(p.lastSeen) > peerTimeout);
+    _lastReplyAt.removeWhere(
+        (_, t) => now.difference(t) > peerTimeout);
   }
 
   Future<void> stop() async {

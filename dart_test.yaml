@@ -1,0 +1,5 @@
+# 宣传片截图工具（marketing/app_shots/）依赖本机字体路径与像素级 golden，
+# 不是功能测试；默认 `flutter test` 不收集，避免一条无关门禁把全量测试拖红。
+# 需要出素材时显式运行：
+#   flutter test marketing/app_shots/promo_shot_test.dart --tags promo --update-goldens
+exclude_tags: promo

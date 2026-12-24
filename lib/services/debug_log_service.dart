@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 
 /// 调试日志服务 — 单例，内存中累积，可导出为文件。
@@ -28,8 +29,24 @@ class DebugLogService {
   void logRawResponse(String endpoint, int statusCode, int byteLength) {
     if (!_enabled) return;
     _log('PIPE:RAW',
-        'endpoint=$endpoint  status=$statusCode  bytes=$byteLength');
+        'endpoint=${sanitizeEndpoint(endpoint)}  status=$statusCode  bytes=$byteLength');
   }
+
+  /// 清理端点 URL，仅保留 scheme/host/port/path，剔除 userInfo / query / fragment
+  static String sanitizeEndpoint(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null || uri.scheme.isEmpty || uri.host.isEmpty) {
+      return '[invalid-endpoint]';
+    }
+    return '${uri.scheme}://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}${uri.path}';
+  }
+
+  /// 仅保留文件名，隐藏用户目录/用户名
+  static String sanitizePath(String path) =>
+      path.split(RegExp(r'[\\/]')).last;
+
+  @visibleForTesting
+  static String redactForTest(String line) => _redact(line);
 
   void logUtf8Decode(int rawBytes, int decodedChars, String preview) {
     if (!_enabled) return;
@@ -91,7 +108,7 @@ class DebugLogService {
     }
 
     await file.writeAsString(buffer.toString(), encoding: utf8);
-    _log('DEBUG', '日志已导出到: ${file.path}');
+    _log('DEBUG', '日志已导出到: ${sanitizePath(file.path)}');
     return file;
   }
 
@@ -110,14 +127,55 @@ class DebugLogService {
     return buffer.toString();
   }
 
-  /// v1.0.2 七项改进：导出脱敏——隐藏作答内容与 AI 响应原文
+  /// v1.0.2 七项改进：导出脱敏——隐藏作答内容、AI 响应原文、本地路径与凭据/密钥片段
   static String _redact(String line) {
     return line
-        .replaceAll(RegExp(r'userAnswer="[^"]*"'), 'userAnswer="***"')
-        .replaceAll(RegExp(r'correctAnswer="[^"]*"'), 'correctAnswer="***"')
-        .replaceAll(RegExp(r'userDisplay="[^"]*"'), 'userDisplay="***"')
-        .replaceAll(RegExp(r'correctDisplay="[^"]*"'), 'correctDisplay="***"')
-        .replaceAll(RegExp(r'preview=[^ ]+'), 'preview=***');
+        .replaceAll(
+            RegExp(r'userAnswer=".*?"(?=\s+correctAnswer=|$)', dotAll: true),
+            'userAnswer="***"')
+        .replaceAll(
+            RegExp(r'correctAnswer=".*?"(?=\s+isCorrect=|$)', dotAll: true),
+            'correctAnswer="***"')
+        .replaceAll(RegExp(r'userDisplay=".*"$', dotAll: true),
+            'userDisplay="***"')
+        .replaceAll(
+            RegExp(r'correctDisplay=".*?"(?=\s+userDisplay=|$)', dotAll: true),
+            'correctDisplay="***"')
+        .replaceAll(RegExp(r'preview=.*', dotAll: true), 'preview=***')
+        .replaceAll(RegExp(r'Bearer\s+\S+', caseSensitive: false), 'Bearer ***')
+        .replaceAll(
+            RegExp(r'(Authorization:\s*(?:Bearer\s+)?)\S+',
+                caseSensitive: false),
+            r'$1***')
+        .replaceAll(
+            RegExp(r'(X-Sync-(?:Code|Sig|Resp-Sig):\s*)\S+',
+                caseSensitive: false),
+            r'$1***')
+        .replaceAllMapped(
+            RegExp(r'(https?://)[^/\s@]+@', caseSensitive: false),
+            (m) => '${m.group(1)}***@')
+        .replaceAllMapped(
+            RegExp(
+                r'([?&](?:api_?key|token|access_token|secret|key|password|auth)=)[^&\s"'
+                "'"
+                r'<>]+',
+                caseSensitive: false),
+            (m) => '${m.group(1)}***')
+        .replaceAll(
+            RegExp(
+                r'(?:sk-or-v1-|sk-ant-|sk-proj-|sk-|gsk_|AIza|ghp_|xox[baprs]-)[A-Za-z0-9_\-]{8,}'),
+            '***')
+        .replaceAll(
+            RegExp(r'[A-Za-z]:\\Users\\[^\\\s"'
+                "'"
+                r']+',
+                caseSensitive: false),
+            '<USER_DIR>')
+        .replaceAll(
+            RegExp(r'/(?:Users|home)/[^/\s"'
+                "'"
+                r']+'),
+            '<USER_DIR>');
   }
 
   void clear() {

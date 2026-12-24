@@ -1,5 +1,7 @@
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import '../utils/math_text_renderer.dart';
+import '../utils/text_direction_helper.dart';
 import 'package:flutter/material.dart';
 import '../services/debug_log_service.dart';
 
@@ -90,10 +92,11 @@ class AiResponseWidget extends StatelessWidget {
   }
 
   _TextLine _parseTextLine(String line) {
-    // 结构标签：答案 / 题眼 / 解析 / 避坑指南 / 一句话记忆
+    // 结构标签（兼容新版教辅风格与旧版缓存解析）
     // 兼容 `**答案：** B`、`**答案：B**`、`答案：B` 三种写法
-    final sec = RegExp(r'^\*{0,2}(答案|题眼|解析|避坑指南|一句话记忆)：\*{0,2}\s*')
-        .firstMatch(line);
+    final sec = RegExp(
+      r'^\*{0,2}(答案|题眼|解析|避坑指南|一句话记忆|解题思路|核心解析|参考要点|推导过程|选项辨析|原理与展开|作答识别|易错提醒|答对要点|遗漏/偏差|参考补充)[：:]\*{0,2}\s*',
+    ).firstMatch(line);
     if (sec != null) {
       final name = sec.group(1)!;
       final rest = line.substring(sec.end).replaceAll('**', '');
@@ -132,51 +135,166 @@ class AiResponseWidget extends StatelessWidget {
   }
 
   List<String> _splitTableRow(String line) {
-    return line
-        .trim()
-        .replaceAll(RegExp(r'^\|'), '')
-        .replaceAll(RegExp(r'\|$'), '')
-        .split('|')
-        .map((c) => c.trim())
-        .toList();
+    var s = line.trim();
+    if (s.startsWith('|')) s = s.substring(1);
+    if (s.endsWith('|') && !(s.length >= 2 && s[s.length - 2] == r'\')) {
+      s = s.substring(0, s.length - 1);
+    }
+    final cells = <String>[];
+    final buf = StringBuffer();
+    var i = 0;
+    while (i < s.length) {
+      final ch = s[i];
+      if (ch == r'\' && i + 1 < s.length) {
+        buf.write(ch);
+        buf.write(s[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch == r'$') {
+        final close = _findClosingMath(s, i);
+        if (close != -1) {
+          buf.write(s.substring(i, close));
+          i = close;
+          continue;
+        }
+      }
+      if (ch == '|') {
+        cells.add(buf.toString().trim());
+        buf.clear();
+        i++;
+        continue;
+      }
+      buf.write(ch);
+      i++;
+    }
+    cells.add(buf.toString().trim());
+    return cells;
+  }
+
+  static int _findClosingMath(String s, int start) {
+    final isDisplay = s.startsWith(r'$$', start);
+    final delim = isDisplay ? r'$$' : r'$';
+    var i = start + delim.length;
+    while (i < s.length) {
+      if (s[i] == r'\' && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (isDisplay) {
+        if (s.startsWith(r'$$', i)) return i + 2;
+      } else {
+        if (s[i] == r'$' && !s.startsWith(r'$$', i)) return i + 1;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  static int _findNextMathStart(String s, int from) {
+    var i = from;
+    while (i < s.length) {
+      if (s[i] == r'\' && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (s[i] == r'$') return i;
+      i++;
+    }
+    return -1;
   }
 
   // ======================== 块级渲染 ========================
 
   Widget _buildBlock(_Block block, TextStyle base, AppThemeColors ac) {
     if (block is _TableBlock) {
+      final colCount = block.rows
+          .fold<int>(0, (maxCols, r) => r.length > maxCols ? r.length : maxCols);
+      if (colCount == 0) return const SizedBox.shrink();
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Table(
-          border: TableBorder.all(color: ac.border, width: MaoLine.width),
-          columnWidths: {
-            for (var c = 0; c < block.rows.first.length; c++) c: const FlexColumnWidth(),
-          },
-          children: block.rows.take(30).toList().asMap().entries.map((e) {
-            final isHead = e.key == 0;
-            return TableRow(
-              children: e.value.map((cell) {
-                final cellBase = base.copyWith(
-                  fontSize: fontSize - 1,
-                  height: 1.4,
-                  fontWeight: isHead ? FontWeight.bold : FontWeight.normal,
-                );
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                  child: Text.rich(TextSpan(
-                    style: cellBase,
-                    children: _inline(cell, cellBase, ac),
-                  )),
-                );
-              }).toList(),
-            );
-          }).toList(),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Table(
+            border: TableBorder.all(color: ac.border, width: MaoLine.width),
+            defaultColumnWidth: const IntrinsicColumnWidth(),
+            children: block.rows.take(30).toList().asMap().entries.map((e) {
+              final isHead = e.key == 0;
+              final rawRow = e.value;
+              final cells = rawRow.length == colCount
+                  ? rawRow
+                  : rawRow.length > colCount
+                      ? rawRow.sublist(0, colCount)
+                      : [
+                          ...rawRow,
+                          for (var k = rawRow.length; k < colCount; k++) '',
+                        ];
+              return TableRow(
+                children: cells.map((cell) {
+                  final cellBase = base.copyWith(
+                    fontSize: fontSize - 1,
+                    height: 1.4,
+                    fontWeight: isHead ? FontWeight.bold : FontWeight.normal,
+                  );
+                  return ConstrainedBox(
+                    constraints:
+                        const BoxConstraints(minWidth: 64, maxWidth: 220),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 4),
+                      child: Text.rich(TextSpan(
+                        style: cellBase,
+                        children: _inline(cell, cellBase, ac),
+                      )),
+                    ),
+                  );
+                }).toList(),
+              );
+            }).toList(),
+          ),
         ),
       );
     }
 
+    final lines = (block as _TextBlock).lines;
+    final hasRtl = lines.any((l) => detectTextDirection(l.content) == TextDirection.rtl);
+    if (hasRtl) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final L in lines)
+            Builder(builder: (_) {
+              final double sz = L.headingLevel == 1
+                  ? fontSize + 6
+                  : L.headingLevel == 2
+                      ? fontSize + 4
+                      : L.headingLevel == 3
+                          ? fontSize + 2
+                          : fontSize;
+              final sec = _sectionStyle(L.section, ac);
+              final TextStyle ls = base.copyWith(
+                fontSize: sz,
+                fontWeight:
+                    L.headingLevel > 0 || sec.bold ? FontWeight.bold : null,
+                color: sec.color ?? base.color,
+                backgroundColor: sec.background,
+              );
+              final lineDir = detectTextDirection(L.content);
+              return Text.rich(
+                TextSpan(style: ls, children: [
+                  if (L.leading.isNotEmpty) TextSpan(text: L.leading),
+                  ..._inline(L.content, ls, ac),
+                ]),
+                textDirection: lineDir,
+              );
+            }),
+        ],
+      );
+    }
+
     final spans = <InlineSpan>[];
-    for (final line in (block as _TextBlock).lines) {
+    for (final line in lines) {
       final L = line;
       final double sz = L.headingLevel == 1
           ? fontSize + 6
@@ -197,7 +315,7 @@ class AiResponseWidget extends StatelessWidget {
         if (L.leading.isNotEmpty) TextSpan(text: L.leading),
         ..._inline(L.content, ls, ac),
       ]));
-      spans.add(TextSpan(text: '\n'));
+      spans.add(const TextSpan(text: '\n'));
     }
     return Text.rich(TextSpan(children: spans));
   }
@@ -207,17 +325,28 @@ class AiResponseWidget extends StatelessWidget {
   _SectionStyle _sectionStyle(String? section, AppThemeColors ac) {
     switch (section) {
       case '答案':
+      case '答对要点':
         return _SectionStyle(color: ac.success, bold: true);
       case '题眼':
-        return _SectionStyle(color: ac.accent, bold: true);
+      case '解题思路':
+      case '核心解析':
+      case '参考要点':
+        return _SectionStyle(color: ac.info, bold: true);
       case '解析':
+      case '推导过程':
+      case '选项辨析':
+      case '原理与展开':
+      case '作答识别':
+      case '参考补充':
         return const _SectionStyle(bold: true);
       case '避坑指南':
+      case '易错提醒':
+      case '遗漏/偏差':
         return _SectionStyle(
             color: ac.danger, bold: true, background: ac.dangerSoft);
       case '一句话记忆':
         return _SectionStyle(
-            color: ac.accent, bold: true, background: ac.accentSoft);
+            color: ac.info, bold: true, background: ac.infoSoft);
       default:
         return const _SectionStyle();
     }
@@ -235,19 +364,41 @@ class AiResponseWidget extends StatelessWidget {
         s.indexOf('`', from),
         s.indexOf('==', from),
         s.indexOf('!!', from),
+        _findNextMathStart(s, from),
       ].where((p) => p != -1).toList();
       if (cands.isEmpty) return null;
       cands.sort();
       return cands.first;
     }
 
+    void addMathText(String chunk, TextStyle style) {
+      if (chunk.isEmpty) return;
+      if (MathTextRenderer.containsMath(chunk)) {
+        spans.addAll(MathTextRenderer.buildInlineSpans(chunk, style));
+      } else {
+        spans.add(TextSpan(text: chunk, style: style));
+      }
+    }
+
     while (i < s.length) {
       final next = findNext(i);
       if (next == null) {
-        spans.add(TextSpan(text: s.substring(i)));
+        addMathText(s.substring(i), base);
         break;
       }
-      if (next > i) spans.add(TextSpan(text: s.substring(i, next)));
+      if (next > i) addMathText(s.substring(i, next), base);
+
+      if (s[next] == r'$') {
+        final close = _findClosingMath(s, next);
+        if (close != -1) {
+          addMathText(s.substring(next, close), base);
+          i = close;
+        } else {
+          spans.add(TextSpan(text: r'$', style: base));
+          i = next + 1;
+        }
+        continue;
+      }
 
       final isBold = s.startsWith('**', next);
       final isCode = !isBold && s.startsWith('`', next);
@@ -264,15 +415,12 @@ class AiResponseWidget extends StatelessWidget {
       final close = s.indexOf(closeMarker, next + markerLen);
       if (close == -1) {
         // 未闭合 → 原样输出剩余文本
-        spans.add(TextSpan(text: s.substring(next)));
+        addMathText(s.substring(next), base);
         break;
       }
       final content = s.substring(next + markerLen, close);
       if (isBold) {
-        spans.add(TextSpan(
-          text: content,
-          style: base.copyWith(fontWeight: FontWeight.bold),
-        ));
+        addMathText(content, base.copyWith(fontWeight: FontWeight.bold));
       } else if (isCode) {
         spans.add(TextSpan(
           text: content,
@@ -283,17 +431,17 @@ class AiResponseWidget extends StatelessWidget {
           ),
         ));
       } else if (isBlueKw) {
-        // ==关键词== → 强调蓝（保留外层底色，仅换字色+加粗）
-        spans.add(TextSpan(
-          text: content,
-          style: base.copyWith(color: ac.accent, fontWeight: FontWeight.bold),
-        ));
+        // ==关键词== → 钴墨蓝（红蓝双笔语义分离，不再与 !!避坑红!! 撞色）
+        addMathText(
+          content,
+          base.copyWith(color: ac.info, fontWeight: FontWeight.bold),
+        );
       } else {
         // !!关键词!! → 警示红
-        spans.add(TextSpan(
-          text: content,
-          style: base.copyWith(color: ac.danger, fontWeight: FontWeight.bold),
-        ));
+        addMathText(
+          content,
+          base.copyWith(color: ac.danger, fontWeight: FontWeight.bold),
+        );
       }
       i = close + closeMarker.length;
     }

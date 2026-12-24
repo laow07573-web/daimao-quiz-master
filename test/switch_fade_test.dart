@@ -75,10 +75,16 @@ void main() {
       child: Text('内容'),
     )));
     await tester.pump();
+    final fadeFinder = find.descendant(
+      of: find.byType(MJSwitchFade),
+      matching: find.byType(FadeTransition),
+    );
     // 动画中：透明度 < 1
-    final duringOpacity = tester.widget<Opacity>(find.byType(Opacity)).opacity;
+    final duringOpacity =
+        tester.widget<FadeTransition>(fadeFinder).opacity.value;
     await tester.pumpAndSettle();
-    final afterOpacity = tester.widget<Opacity>(find.byType(Opacity)).opacity;
+    final afterOpacity =
+        tester.widget<FadeTransition>(fadeFinder).opacity.value;
 
     expect(afterOpacity, 1.0, reason: '动画结束必须完全落位');
     expect(duringOpacity, lessThanOrEqualTo(1.0));
@@ -99,7 +105,11 @@ void main() {
     ));
     await tester.pump();
 
-    expect(tester.widget<Opacity>(find.byType(Opacity)).opacity, 1.0,
+    final fadeFinder = find.descendant(
+      of: find.byType(MJSwitchFade),
+      matching: find.byType(FadeTransition),
+    );
+    expect(tester.widget<FadeTransition>(fadeFinder).opacity.value, 1.0,
         reason: '减弱动态时应直接显示终态，不演动画');
   });
 }

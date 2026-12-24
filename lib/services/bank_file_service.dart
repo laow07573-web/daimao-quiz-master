@@ -4,6 +4,10 @@ import 'dart:typed_data';
 import '../models/question.dart';
 import '../models/question_bank.dart';
 import '../models/question_image.dart';
+import '../utils/answer_normalizer.dart' as answer_norm;
+import '../utils/cloze_parser.dart';
+import '../utils/image_occlusion.dart';
+import '../utils/image_safety.dart';
 import 'database_service.dart';
 
 /// JSON 题库文件导入导出（v1.0.2）
@@ -32,6 +36,9 @@ class BankFileService {
     if (!await file.exists()) {
       return (<String, List<Question>>{}, '文件不存在: $filePath');
     }
+    if (await file.length() > 50 * 1024 * 1024) {
+      return (<String, List<Question>>{}, 'JSON 题库文件超过 50MB 上限，请拆分后导入');
+    }
     final String raw;
     try {
       raw = await file.readAsString();
@@ -49,62 +56,125 @@ class BankFileService {
 
     final now = DateTime.now().toIso8601String();
     final groups = <String, List<Question>>{};
-
-    if (data is List) {
-      // 单题库：数组
-      final questions = _parseQuestions(data, now);
-      if (questions.isEmpty) {
-        return (<String, List<Question>>{}, '文件中没有有效题目');
-      }
-      final baseName = filePath.split(RegExp(r'[\\/]')).last
-          .replaceAll(RegExp(r'\.json$', caseSensitive: false), '');
-      groups[baseName] = questions;
-    } else if (data is Map) {
-      // v1.0.2 对齐里程碑：本软件导出的 .json（format 标记 + questions 数组）→ 单题库；
-      // 有 questions 键但缺 format 标记 → 提示缺少 format 标记
-      if (data.containsKey('questions')) {
-        final marker = data['format'];
-        if (marker != formatMarker && marker != legacyFormatMarker) {
-          return (<String, List<Question>>{}, '不是猫卷题库文件（缺少 format 标记）');
+    try {
+      if (data is List) {
+        // 单题库：数组
+        final questions = _parseQuestions(data, now);
+        if (questions.isEmpty) {
+          return (<String, List<Question>>{}, '文件中没有有效题目');
         }
-        if (data['questions'] is List) {
-          final questions = _parseQuestions(data['questions'] as List, now);
-          if (questions.isNotEmpty) {
-            groups[data['name']?.toString() ?? '错题导出'] = questions;
+        final baseName = filePath.split(RegExp(r'[\\/]')).last
+            .replaceAll(RegExp(r'\.json$', caseSensitive: false), '');
+        groups[baseName] = questions;
+      } else if (data is Map) {
+        // v1.0.2 对齐里程碑：本软件导出的 .json（format 标记 + questions 数组）→ 单题库；
+        // 有 questions 键但缺 format 标记 → 提示缺少 format 标记
+        if (data.containsKey('questions')) {
+          final marker = data['format'];
+          if (marker != formatMarker && marker != legacyFormatMarker) {
+            return (<String, List<Question>>{}, '不是猫卷题库文件（缺少 format 标记）');
+          }
+          if (data['questions'] is List) {
+            final questions = _parseQuestions(data['questions'] as List, now);
+            if (questions.isNotEmpty) {
+              groups[data['name']?.toString() ?? '错题导出'] = questions;
+            }
           }
         }
-      }
-      // 分组：{ 组名: [...] }
-      if (groups.isEmpty) {
-        for (final entry in data.entries) {
-          if (entry.value is! List) continue;
-          final questions = _parseQuestions(entry.value as List, now);
-          if (questions.isEmpty) continue;
-          groups['${entry.key}'] = questions;
+        // 分组：{ 组名: [...] }
+        if (groups.isEmpty) {
+          for (final entry in data.entries) {
+            if (entry.value is! List) continue;
+            final questions = _parseQuestions(entry.value as List, now);
+            if (questions.isEmpty) continue;
+            groups['${entry.key}'] = questions;
+          }
         }
+        if (groups.isEmpty) {
+          return (<String, List<Question>>{}, '文件中没有有效题目分组');
+        }
+      } else {
+        return (<String, List<Question>>{}, 'JSON 顶层应为数组或对象');
       }
-      if (groups.isEmpty) {
-        return (<String, List<Question>>{}, '文件中没有有效题目分组');
-      }
-    } else {
-      return (<String, List<Question>>{}, 'JSON 顶层应为数组或对象');
+    } catch (e) {
+      return (<String, List<Question>>{}, '题库内容格式异常: $e');
     }
     return (groups, null);
   }
 
   static List<Question> _parseQuestions(List list, String now) {
     final questions = <Question>[];
+    var groupSeq = 0;
     for (final item in list) {
       if (item is! Map) continue;
-      final q = _parseQuestion(Map<String, dynamic>.from(item), now);
+      final map = Map<String, dynamic>.from(item);
+
+      // P2 复合材料题 / 病例串题：{ material/passage/背景材料: "...", questions/sub_questions/小题: [...] }
+      final subRaw = map['questions'] ?? map['sub_questions'] ?? map['小题'];
+      final sharedMaterial = (_first(map, [
+                'material',
+                'passage',
+                'case',
+                'shared_stem',
+                '材料',
+                '病例',
+                '背景材料',
+              ]) ??
+              '')
+          .toString()
+          .trim();
+      if (subRaw is List && sharedMaterial.isNotEmpty) {
+        groupSeq++;
+        final groupKey = (_first(map, ['group_key', 'groupKey', 'group_id']) ??
+                'grp_${now.hashCode.abs()}_${sharedMaterial.hashCode.abs()}_$groupSeq')
+            .toString();
+        final sharedOptions = map['options'] ?? map['选项'] ?? map['shared_options'];
+        final sharedKp =
+            (_first(map, ['knowledge_point', 'knowledgePoint', '知识点']) ?? '')
+                .toString()
+                .trim();
+        final sharedChapter =
+            (_first(map, ['chapter', '章节']) ?? '').toString().trim();
+
+        var order = 0;
+        for (final sub in subRaw) {
+          if (sub is! Map) continue;
+          final subMap = Map<String, dynamic>.from(sub);
+          subMap.putIfAbsent('material', () => sharedMaterial);
+          subMap.putIfAbsent('group_key', () => groupKey);
+          order++;
+          subMap.putIfAbsent('group_order', () => order);
+          if (sharedOptions != null &&
+              subMap['options'] == null &&
+              subMap['选项'] == null) {
+            subMap['options'] = sharedOptions;
+          }
+          if (sharedKp.isNotEmpty &&
+              subMap['knowledge_point'] == null &&
+              subMap['知识点'] == null) {
+            subMap['knowledge_point'] = sharedKp;
+          }
+          if (sharedChapter.isNotEmpty &&
+              subMap['chapter'] == null &&
+              subMap['章节'] == null) {
+            subMap['chapter'] = sharedChapter;
+          }
+          final q = _parseQuestion(subMap, now);
+          if (q != null) questions.add(q);
+        }
+        continue;
+      }
+
+      final q = _parseQuestion(map, now);
       if (q != null) questions.add(q);
     }
     return questions;
   }
 
   static Question? _parseQuestion(Map<String, dynamic> m, String now) {
-    final title = _first(m, ['title', '题干', 'question']);
-    if (title == null || (title as String).trim().isEmpty) return null;
+    final titleRaw = _first(m, ['title', '题干', 'question']);
+    final title = titleRaw?.toString() ?? '';
+    if (title.trim().isEmpty) return null;
 
     final rawOptions = m['options'] ?? m['选项'] ?? m['choices'];
     var options = <String>[];
@@ -126,55 +196,128 @@ class BankFileService {
         .where((o) => o.isNotEmpty)
         .toList();
 
-    var correctAnswer =
+    final rawAnswer =
         (_first(m, ['correct_answer', 'answer', 'correctAnswer', '答案']) ?? '')
             .toString()
-            .trim()
-            .toUpperCase()
-        // 多选归一：A、C → A,C
-        .replaceAll(RegExp(r'[、，,;；/\s]+'), ',');
-    // 连续字母串归一（外部导出的 "AC"）：仅当纯大写字母且长度>1 时拆为 A,C。
-    // 中文/数字答案（填空、判断）不受影响
-    if (RegExp(r'^[A-Z]{2,}$').hasMatch(correctAnswer)) {
-      correctAnswer = correctAnswer.split('').join(',');
-    }
+            .trim();
 
     final typeRaw =
         (_first(m, ['question_type', 'type', '题型']) ?? '').toString().toLowerCase();
-    String questionType = 'single_choice';
+    String? declaredType;
     if (typeRaw.contains('multi') || typeRaw.contains('多选')) {
-      questionType = 'multi_choice';
+      declaredType = 'multi_choice';
     } else if (typeRaw.contains('true') || typeRaw.contains('判断')) {
-      questionType = 'true_false';
+      declaredType = 'true_false';
+    } else if (typeRaw.contains('occlusion') ||
+        typeRaw.contains('图遮') ||
+        typeRaw.contains('图片遮挡')) {
+      declaredType = 'image_occlusion';
+    } else if (typeRaw.contains('calc') ||
+        typeRaw.contains('计算') ||
+        typeRaw.contains('推导')) {
+      declaredType = 'calc';
+    } else if (typeRaw.contains('cloze') ||
+        typeRaw.contains('挖空') ||
+        typeRaw.contains('遮罩') ||
+        typeRaw.contains('闪卡')) {
+      declaredType = 'cloze';
     } else if (typeRaw.contains('fill') || typeRaw.contains('填空')) {
-      questionType = 'fill_blank';
+      declaredType = 'fill_blank';
     } else if (typeRaw.contains('ming') || typeRaw.contains('名解')) {
-      questionType = 'ming_jie';
+      declaredType = 'ming_jie';
     } else if (typeRaw.contains('jian') || typeRaw.contains('简答')) {
-      questionType = 'jian_da';
+      declaredType = 'jian_da';
     } else if (typeRaw.contains('jie') || typeRaw.contains('问答')) {
-      questionType = 'jie_da';
-    } else if (correctAnswer.contains(',')) {
-      questionType = 'multi_choice';
+      declaredType = 'jie_da';
+    }
+
+    // 先判题型、再归一答案：选择题才做「A、C → A,C」「AC → A,C」；
+    // 填空/名解/简答/问答的答案必须保留原文——大写与标点替换会毁掉答案
+    // （如「YELLOW,TCBS」被改写成变形，判分侧永远对不上）。
+    final titleStr = title.toString().trim();
+    final hasCloze = ClozeParser.hasClozeSyntax(titleStr);
+    final choiceAnswer = _normalizeChoiceAnswer(rawAnswer);
+    final questionType = declaredType ??
+        (hasCloze
+            ? 'cloze'
+            : (choiceAnswer.contains(',') ? 'multi_choice' : 'single_choice'));
+    final isChoice =
+        questionType == 'single_choice' || questionType == 'multi_choice';
+    var correctAnswer = isChoice ? choiceAnswer : rawAnswer;
+    if (questionType == 'cloze' && correctAnswer.isEmpty && hasCloze) {
+      correctAnswer = ClozeParser.extractAnswers(titleStr).join('；');
     }
 
     final analysis = (_first(m, ['analysis', '解析']) ?? '').toString();
     final kp = (_first(m, ['knowledge_point', 'knowledgePoint', '知识点']) ?? '')
         .toString();
+    final chapter = (_first(m, ['chapter', '章节']) ?? '').toString().trim();
+    final material = (_first(m, [
+              'material',
+              'passage',
+              'case',
+              'shared_stem',
+              '材料',
+              '病例',
+              '背景材料',
+            ]) ??
+            '')
+        .toString()
+        .trim();
+    final groupKey =
+        (_first(m, ['group_key', 'groupKey', 'group_id']) ?? '').toString().trim();
+    final rawOrder = _first(m, ['group_order', 'groupOrder']);
+    final groupOrder = rawOrder is num
+        ? rawOrder.toInt()
+        : int.tryParse(rawOrder?.toString() ?? '');
+
+    // P3 图片遮挡框：兼容 occlusion_json 字符串或 occlusions 列表
+    String? occlusionJson;
+    final rawOcc = m['occlusion_json'] ?? m['occlusions'] ?? m['遮挡框'];
+    if (rawOcc is String && rawOcc.trim().isNotEmpty) {
+      occlusionJson =
+          OcclusionBox.encodeList(OcclusionBox.decodeList(rawOcc));
+    } else if (rawOcc is List) {
+      final boxes = <OcclusionBox>[];
+      for (var i = 0; i < rawOcc.length; i++) {
+        final item = rawOcc[i];
+        if (item is Map) {
+          final b = OcclusionBox.fromMap(Map<String, dynamic>.from(item), i);
+          if (b != null) boxes.add(b);
+        }
+      }
+      occlusionJson = OcclusionBox.encodeList(boxes);
+    }
+
+    final finalType = (declaredType == null && occlusionJson != null)
+        ? 'image_occlusion'
+        : questionType;
 
     return Question(
       bankId: 0, // 导入时由调用方设置
-      title: title.toString().trim(),
+      title: titleStr,
       options: options,
       correctAnswer: correctAnswer,
       analysis: analysis.isEmpty ? null : analysis,
-      questionType: questionType,
+      questionType: finalType,
       knowledgePoint: kp.isEmpty ? null : kp,
+      chapter: chapter.isEmpty ? null : chapter,
+      material: material.isEmpty ? null : material,
+      groupKey: groupKey.isEmpty ? null : groupKey,
+      groupOrder: groupOrder,
+      occlusionJson: occlusionJson,
       createdAt: now,
       // v12 配图：图片是题目的一部分，随 JSON 往返（无此键的旧文件照常）
       images: _parseImages(m['images']),
     );
   }
+
+  /// 选择题答案归一：大写 + 分隔符统一为英文逗号；连续字母串 "AC" → A,C。
+  ///
+  /// 只给 single_choice / multi_choice 用；文字类答案（填空、名解、简答、
+  /// 问答）不要经过这里，否则大小写与标点会被改写。
+  static String _normalizeChoiceAnswer(String raw) =>
+      answer_norm.normalizeChoiceAnswer(raw);
 
   /// v12 配图解析：`images: [{position, mime, width, height, data_b64}]`。
   /// 未知/损坏条目跳过（不整题报废）；data_b64 亦兼容 data
@@ -185,18 +328,21 @@ class BankFileService {
       if (item is! Map) continue;
       final data = item['data_b64'] ?? item['data'];
       if (data is! String || data.isEmpty) continue;
+      if (data.length > (ImageSafety.maxRawImageBytes * 4 ~/ 3) + 16) continue;
       final Uint8List bytes;
       try {
         bytes = base64Decode(data);
       } catch (_) {
         continue;
       }
+      final info = ImageSafety.inspect(bytes);
+      if (info == null) continue;
       out.add(QuestionImage(
         position: (item['position'] as num?)?.toInt() ?? out.length,
-        mime: item['mime'] as String? ?? 'image/jpeg',
-        width: (item['width'] as num?)?.toInt() ?? 0,
-        height: (item['height'] as num?)?.toInt() ?? 0,
-        anchor: item['anchor'] as String?,
+        mime: info.mime,
+        width: info.width,
+        height: info.height,
+        anchor: item['anchor'] is String ? item['anchor'] as String : null,
         content: bytes,
       ));
     }
@@ -267,6 +413,14 @@ class BankFileService {
         'analysis': q.analysis,
         'question_type': q.questionType,
         'knowledge_point': q.knowledgePoint,
+        if (q.chapter != null && q.chapter!.isNotEmpty) 'chapter': q.chapter,
+        if (q.material != null && q.material!.isNotEmpty)
+          'material': q.material,
+        if (q.groupKey != null && q.groupKey!.isNotEmpty)
+          'group_key': q.groupKey,
+        if (q.groupOrder != null) 'group_order': q.groupOrder,
+        if (q.occlusionJson != null && q.occlusionJson!.isNotEmpty)
+          'occlusion_json': q.occlusionJson,
         if (images.isNotEmpty)
           'images': [
             for (final img in images)
@@ -275,6 +429,7 @@ class BankFileService {
                 'mime': img.mime,
                 'width': img.width,
                 'height': img.height,
+                if (img.anchor != null) 'anchor': img.anchor,
                 'data_b64': base64Encode(img.content),
               },
           ],

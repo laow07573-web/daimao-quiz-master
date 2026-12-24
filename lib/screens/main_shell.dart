@@ -4,12 +4,13 @@ import '../services/app_state.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
 import '../utils/responsive.dart';
-import '../widgets/command_palette.dart';
 import '../widgets/guide/guide_anchor.dart';
 import '../widgets/guide/guide_controller.dart';
 import '../widgets/guide/guide_steps.dart';
 import '../widgets/kit/mj_kit.dart';
+import '../widgets/mao_top_bar.dart';
 import 'home_screen.dart';
+import 'guide_hub_screen.dart';
 import 'import_preview_screen.dart';
 import 'profile_tab.dart';
 import 'quick_start_screen.dart';
@@ -22,8 +23,9 @@ import 'stats_tab.dart';
 /// 开始页只负责「做」——开始刷题 / 题库管理 / 错题本 / 导入。
 /// IndexedStack 保活；切 Tab 回调刷新
 /// （首页 refreshWeeklyStats、统计 StatsTabState.refresh）
-/// v1.0.3 宽屏重设计：窗口宽 ≥ 840dp（PC/平板横屏）改用左侧竖向导航；
-/// 手机与平板竖屏保留底部导航。两种形态共用保活与刷新逻辑。
+/// v1.31 宽屏重设计：窗口宽 ≥ 840dp（PC/平板横屏）改用 64px 顶部导航，
+/// 左侧整列让给首页书架；手机与平板竖屏保留底部导航。
+/// 两种形态共用保活与刷新逻辑。
 /// v1.28.2：首启互动式引导由根节点的 `GuideHost` 负责遮罩，
 /// 这里只上报 Tab 状态、把切页能力交给引导，并按 [startTour] 启动。
 class MainShell extends StatefulWidget {
@@ -45,6 +47,10 @@ class _MainShellState extends State<MainShell>
 
   int _index = _goto == 'stats' ? 2 : 0;
 
+  /// 切页方向：向右切（index 变大）从右侧进，向左切从左侧进。
+  /// 只用于 1.2% 的位移，不参与布局。
+  int _slideDir = 1;
+
   // 四个 Tab 各挂 GlobalKey：内容层淡入的 key 随 _index 换血重建时，
   // 页面状态随 GlobalKey 迁移（保活语义不丢，见 [_buildPages]）。
   final GlobalKey _homeKey = GlobalKey();
@@ -63,14 +69,18 @@ class _MainShellState extends State<MainShell>
   /// 现在孩子（IndexedStack）作为 AnimatedBuilder 的 child 缓存，动画 tick
   /// 只改透明度/位移，不触发页面重建。
   late final AnimationController _pageAnim;
+  late final Animation<double> _pageFade;
 
   @override
   void initState() {
     super.initState();
     _pageAnim = AnimationController(
       vsync: this,
-      duration: MaoMotion.normal,
+      duration: MaoMotion.tabSwitch,
       value: 1,
+    );
+    _pageFade = Tween<double>(begin: 0.55, end: 1.0).animate(
+      CurvedAnimation(parent: _pageAnim, curve: MaoMotion.vernierCurve),
     );
     // 帧后再接线：引导要等主壳首帧布局落定才能量锚点矩形，
     // 也顺带避开在 initState 里访问 InheritedWidget
@@ -79,14 +89,28 @@ class _MainShellState extends State<MainShell>
     });
   }
 
-  /// 把「切 Tab 的能力」交给引导，并上报当前 Tab / 按需启动首启引导
+  /// 把「切 Tab 的能力」交给引导，并上报当前 Tab / 按需启动首启新版导览中心
   void _bindGuide() {
     final guide = GuideScope.maybeOf(context);
-    if (guide == null) return;
-    _guide = guide;
-    guide.attachTabSwitcher(_select);
-    guide.setCurrentTab(_index);
-    if (widget.startTour) guide.start();
+    if (guide != null) {
+      _guide = guide;
+      guide.attachTabSwitcher(_select);
+      guide.setCurrentTab(_index);
+    }
+    if (widget.startTour) {
+      // 新版引导：直接打开交互式全功能导览中心，彻底弃用旧版打洞高亮遮罩
+      Navigator.of(context)
+          .push<int>(
+        MaterialPageRoute(
+          builder: (_) => const GuideHubScreen(isFirstRun: true),
+        ),
+      )
+          .then((targetTab) {
+        if (mounted && targetTab != null) {
+          _select(targetTab);
+        }
+      });
+    }
   }
 
   @override
@@ -127,7 +151,7 @@ class _MainShellState extends State<MainShell>
       _showingImportResult = true;
       final isPreviewKind =
           result.success && result.kind == ImportTaskKind.docxParse;
-      showDialog<void>(
+      showMaoDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: Text(result.success ? '导入完成' : '导入未完成'),
@@ -159,6 +183,7 @@ class _MainShellState extends State<MainShell>
 
   void _select(int i) {
     if (i == _index) return;
+    _slideDir = i > _index ? 1 : -1;
     // 2026-10-09 用户要求：「切入其他页面的时候就不要显示这个提示了」。
     // SnackBar 挂在 root ScaffoldMessenger 上，切 Tab 不会自己消失——而它讲的
     // 往往是上一个页面的上下文（例如开始页的「先勾选要刷的题库」），跟到别的
@@ -166,7 +191,7 @@ class _MainShellState extends State<MainShell>
     ScaffoldMessenger.of(context).clearSnackBars();
     setState(() => _index = i);
     // 内容层过渡：每次切 Tab 从头演一次（不动时长则应立刻落位）
-    _pageAnim.duration = MaoMotion.effective(context, MaoMotion.primaryPage);
+    _pageAnim.duration = MaoMotion.effective(context, MaoMotion.tabSwitch);
     if (_pageAnim.duration == Duration.zero) {
       _pageAnim.value = 1;
     } else {
@@ -174,12 +199,15 @@ class _MainShellState extends State<MainShell>
     }
     // 上报给引导：某一步正等着用户自己点到这个 Tab
     _guide?.setCurrentTab(i);
-    // 切 Tab 回调刷新（两形态共用）
-    if (i == 0) {
-      context.read<AppState>().refreshWeeklyStats();
-    } else if (i == 2) {
-      _statsKey.currentState?.refresh();
-    }
+    // 延后刷新到下一帧之后，避免切页动画第 0 帧同时触发重查询/重绘掉帧
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (i == 0) {
+        context.read<AppState>().refreshWeeklyStats();
+      } else if (i == 2) {
+        _statsKey.currentState?.refresh();
+      }
+    });
   }
 
   /// 内容层：IndexedStack 保活 + 切 Tab 淡入并轻微横向落位。
@@ -197,142 +225,193 @@ class _MainShellState extends State<MainShell>
   /// 把列表缓存成同一个 List 实例后，children 的元素是 identical 的，
   /// Flutter 走「widget 未变」的快速路径，切页只换 IndexedStack 的 index。
   late final List<Widget> _pages = [
-    HomeScreen(key: _homeKey),
+    HomeScreen(key: _homeKey, onOpenQuickStart: () => _select(1)),
     QuickStartScreen(key: _quickStartKey),
     StatsTab(key: _statsKey),
     ProfileTab(key: _profileKey),
   ];
 
-  Widget _buildPages(BuildContext context) => AnimatedBuilder(
-        animation: _pageAnim,
-        child: IndexedStack(index: _index, children: _pages),
-        builder: (context, child) {
-          final t = _pageAnim.value;
-          return Opacity(
-            opacity: t,
-            child: FractionalTranslation(
-              translation: Offset((1 - t) * 0.04, 0),
-              child: child,
+  /// 切页：用 [FadeTransition] 而不是 AnimatedBuilder + Opacity。
+  ///
+  /// 后者每帧都要重建整棵树（builder 返回新 Opacity widget），前者只改
+  /// RenderAnimatedOpacity 的层不重建 widget —— 150ms 内能省掉十几次全树 build。
+  /// 半透明期仍会有 saveLayer，所以下面这层 RepaintBoundary 不能删。
+  Widget _buildPages(BuildContext context) => ClipRect(
+        child: FadeTransition(
+          // FadeTransition 直接走 RenderAnimatedOpacity 合成层，不触发逐帧 widget rebuild
+          opacity: _pageFade,
+          child: AnimatedBuilder(
+            animation: _pageAnim,
+            child: RepaintBoundary(
+              child: IndexedStack(
+                index: _index,
+                children: [
+                  for (var i = 0; i < _pages.length; i++)
+                    TickerMode(
+                      enabled: _index == i,
+                      child: _pages[i],
+                    ),
+                ],
+              ),
             ),
-          );
-        },
+            builder: (context, child) {
+              final t = MaoMotion.vernierCurve.transform(_pageAnim.value);
+              return Transform.translate(
+                // Mao Motion 3.0：14px 干脆方向短位移，配合 ClipRect 不脱边
+                offset: Offset(_slideDir * 14 * (1 - t), 0),
+                child: child,
+              );
+            },
+          ),
+        ),
       );
 
   @override
   Widget build(BuildContext context) {
-    // 后台导入：监听完成事件，主页栈顶时弹「导入完成」提示。
-    _maybeShowImportResult(context.watch<AppState>());
+    // 后台导入：只订阅 pendingImportResult，避免答题/流式解析/统计变化触发整个 MainShell 重建。
+    final pendingImport = context.select<AppState, ImportTaskResult?>(
+      (s) => s.pendingImportResult,
+    );
+    if (pendingImport != null) {
+      _maybeShowImportResult(context.read<AppState>());
+    }
     final ac = AppThemeColors.of(context);
     // 引导遮罩不在这里：它挂在根节点（`GuideHost`，MaterialApp.builder 里、
     // Navigator 之上），这样用户点高亮处跳进二级页面时引导能跟过去继续指。
     // 这里只负责把 Tab 状态与切页能力交给引导（见 [_bindGuide]）。
-    return isWideLayout(context) ? _buildWideShell(ac) : _buildNarrowShell(ac);
+    return isWideLayout(context) ? _buildWideShell() : _buildNarrowShell(ac);
   }
 
-  /// 宽屏形态：左侧竖向导航 + 右侧内容区（PC / 平板横屏）
-  Widget _buildWideShell(AppThemeColors ac) {
-    return CommandPaletteShortcuts(
-      child: Scaffold(
-        body: Row(
-          children: [
-            GuideAnchor(
-              // 锚点=侧边导航（宽屏形态）；引导里「自己点一下」那一步就点它
-              id: GuideAnchorIds.shellNav,
-              child: NavigationRail(
-                selectedIndex: _index,
-                onDestinationSelected: _select,
-                labelType: NavigationRailLabelType.all,
-                // 底部设置入口（窄屏在首页 AppBar）
-                trailing: Expanded(
-                  child: Align(
-                    alignment: Alignment.bottomCenter,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: MaoSpace.md),
-                      child: IconButton(
-                        icon: const Icon(Icons.settings_outlined),
-                        tooltip: '设置',
-                        onPressed: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => const SettingsHubScreen()),
-                        ),
-                      ),
-                    ),
+  /// 宽屏形态：顶部导航 + 内容区（PC / 平板横屏）。
+  ///
+  /// 顶部导航只负责一级切换；首页自己再排 288px 书架与主区，
+  /// 不再让全局导航占用一列。
+  Widget _buildWideShell() {
+    final ac = AppThemeColors.of(context);
+    return Scaffold(
+      body: Column(
+        children: [
+          ColoredBox(
+            color: ac.background,
+            child: SafeArea(
+              bottom: false,
+              child: GuideAnchor(
+                // 锚点=顶部导航（宽屏形态）；引导里「自己点一下」那一步就点它
+                id: GuideAnchorIds.shellNav,
+                child: MaoTopBar(
+                  index: _index,
+                  onSelect: _select,
+                  onOpenSettings: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const SettingsHubScreen()),
                   ),
                 ),
-                destinations: const [
-                  NavigationRailDestination(
-                    icon: Icon(Icons.home_outlined),
-                    selectedIcon: Icon(Icons.home),
-                    label: Text('首页'),
-                  ),
-                  NavigationRailDestination(
-                    icon: Icon(Icons.bolt_outlined),
-                    selectedIcon: Icon(Icons.bolt),
-                    label: Text('开始'),
-                  ),
-                  NavigationRailDestination(
-                    icon: Icon(Icons.bar_chart_outlined),
-                    selectedIcon: Icon(Icons.bar_chart),
-                    label: Text('统计'),
-                  ),
-                  NavigationRailDestination(
-                    icon: Icon(Icons.person_outline),
-                    selectedIcon: Icon(Icons.person),
-                    label: Text('我的'),
-                  ),
-                ],
               ),
             ),
-            VerticalDivider(width: 1, color: ac.border),
-            Expanded(child: _buildPages(context)),
-          ],
-        ),
+          ),
+          Expanded(child: _buildPages(context)),
+        ],
       ),
     );
   }
 
-  /// 窄屏形态：底部 Tab
+  /// 窄屏形态：底部 Tab（瑞士版：平涂、无胶囊指示块、选中项只用强调红）
   Widget _buildNarrowShell(AppThemeColors ac) {
-    return CommandPaletteShortcuts(
-      child: Scaffold(
-        body: _buildPages(context),
-        bottomNavigationBar: GuideAnchor(
-          // 锚点=整条底部导航：引导里「自己点一下开始」那一步就点它
-          id: GuideAnchorIds.shellNav,
-          child: DecoratedBox(
-            // 顶部 hairline，与内容区分层（替代旧版无边界观感）
-            decoration: BoxDecoration(
-              border: Border(
-                  top: BorderSide(color: ac.border, width: MaoShadow.hairline)),
+    Color tint(Set<WidgetState> states) =>
+        states.contains(WidgetState.selected) ? ac.accent : ac.textSecondary;
+    return Scaffold(
+      body: _buildPages(context),
+      bottomNavigationBar: GuideAnchor(
+        // 锚点=整条底部导航：引导里「自己点一下开始」那一步就点它
+        id: GuideAnchorIds.shellNav,
+        child: Stack(
+          children: [
+            DecoratedBox(
+              // 顶部 hairline，与内容区分层（替代旧版无边界观感）
+              decoration: BoxDecoration(
+                border: Border(
+                    top: BorderSide(
+                        color: ac.border, width: MaoShadow.hairline)),
+              ),
+              child: NavigationBarTheme(
+            data: NavigationBarThemeData(
+              backgroundColor: ac.background,
+              surfaceTintColor: Colors.transparent,
+              indicatorColor: Colors.transparent,
+              elevation: 0,
+              labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+              iconTheme: WidgetStateProperty.resolveWith(
+                  (s) => IconThemeData(size: 20, color: tint(s))),
+              labelTextStyle: WidgetStateProperty.resolveWith(
+                  (s) => MaoType.microStyle.copyWith(
+                        color: tint(s),
+                        fontWeight: FontWeight.w600,
+                      )),
             ),
             child: NavigationBar(
+              height: 60,
               selectedIndex: _index,
               onDestinationSelected: _select,
               destinations: const [
                 NavigationDestination(
                   icon: Icon(Icons.home_outlined),
-                  selectedIcon: Icon(Icons.home),
+                  selectedIcon: Icon(Icons.home_sharp),
                   label: '首页',
                 ),
                 NavigationDestination(
                   icon: Icon(Icons.bolt_outlined),
-                  selectedIcon: Icon(Icons.bolt),
+                  selectedIcon: Icon(Icons.bolt_sharp),
                   label: '开始',
                 ),
                 NavigationDestination(
                   icon: Icon(Icons.bar_chart_outlined),
-                  selectedIcon: Icon(Icons.bar_chart),
+                  selectedIcon: Icon(Icons.bar_chart_sharp),
                   label: '统计',
                 ),
                 NavigationDestination(
                   icon: Icon(Icons.person_outline),
-                  selectedIcon: Icon(Icons.person),
+                  selectedIcon: Icon(Icons.person_sharp),
                   label: '我的',
                 ),
               ],
             ),
-          ),
+              ),
+            ),
+            // 底部导航顶部游标红线：4 槽等宽轨道上平滑滑停（包 SafeArea 对齐横屏刘海）
+            Positioned(
+              left: 0,
+              right: 0,
+              top: ac.isTelemetry ? 2 : 0,
+              height: ac.isTelemetry ? 5 : 2,
+              child: SafeArea(
+                top: false,
+                bottom: false,
+                child: IgnorePointer(
+                  child: AnimatedAlign(
+                    duration: MaoMotion.effective(context, MaoMotion.vernier),
+                    curve: MaoMotion.vernierCurve,
+                    alignment: Alignment(-1.0 + (_index * 2.0 / 3.0), 0),
+                    child: FractionallySizedBox(
+                      widthFactor: 0.25,
+                      child: Center(
+                        child: Container(
+                          width: ac.isTelemetry ? 5 : 24,
+                          height: ac.isTelemetry ? 5 : 2,
+                          decoration: BoxDecoration(
+                            color: ac.accent,
+                            shape: ac.isTelemetry
+                                ? BoxShape.circle
+                                : BoxShape.rectangle,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

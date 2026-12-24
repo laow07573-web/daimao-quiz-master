@@ -1,8 +1,10 @@
-#ifndef RUNNER_FLUTTER_WINDOW_H_
+﻿#ifndef RUNNER_FLUTTER_WINDOW_H_
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 
 #include <memory>
 
@@ -28,6 +30,19 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Windows Ink 笔压透传通道（flashcard/pen）。
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      pen_channel_;
+  void SendPenPressure(double pressure);
+
+  // Flutter 视图子窗口原来的窗口过程：我们只旁听 WM_POINTER，不改变原有行为。
+  HWND view_hwnd_ = nullptr;
+  WNDPROC view_proc_ = nullptr;
+  void CleanupPenHook();
+  void OnPenMessage(UINT const message, WPARAM const wparam);
+  static LRESULT CALLBACK ViewProc(HWND hwnd, UINT message, WPARAM wparam,
+                                   LPARAM lparam);
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
