@@ -1,0 +1,45 @@
+{
+  "format": "maojuan-quiz-questions",
+  "name": "古诗文三题",
+  "questions": [
+    {
+      "title": "「落霞与孤鹜齐飞，秋水共长天一色」出自哪篇作品？",
+      "options": [
+        "《岳阳楼记》",
+        "《滕王阁序》",
+        "《醉翁亭记》",
+        "《赤壁赋》"
+      ],
+      "correct_answer": "B",
+      "analysis": "这两句出自王勃的《滕王阁序》。上句写落霞与孤鹜相映，下句写秋水与长天相接。",
+      "knowledge_point": "唐代散文",
+      "question_type": "single_choice"
+    },
+    {
+      "title": "「海上生明月，天涯共此时」的作者是谁？",
+      "options": [
+        "张九龄",
+        "李白",
+        "杜甫",
+        "王维"
+      ],
+      "correct_answer": "A",
+      "analysis": "这两句是张九龄《望月怀远》的开篇。诗人从眼前的海上明月，想到远方的人也在望月。",
+      "knowledge_point": "唐诗",
+      "question_type": "single_choice"
+    },
+    {
+      "title": "苏轼《题西林壁》中，「不识庐山真面目」的下一句是？",
+      "options": [
+        "轻舟已过万重山",
+        "山重水复疑无路",
+        "只缘身在此山中",
+        "会当凌绝顶"
+      ],
+      "correct_answer": "C",
+      "analysis": "「只缘身在此山中」点明原因：身在庐山之中，只能看到局部，难以看清山的全貌。",
+      "knowledge_point": "宋诗",
+      "question_type": "single_choice"
+    }
+  ]
+}

@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>猫卷 · 免费开源的 AI 刷题工具</title>
+    <meta
+      name="description"
+      content="猫卷 2.0 是免费开源的本地优先 AI 刷题工具，支持 10 大原生题型、多模态草稿/拍照判分、高数公式键盘、Markdown 笔记本与 Obsidian 导出，题库全存本地，支持 Android 和 Windows。"
+    />
+    <meta name="author" content="笨蛋鱼坏蛋猫" />
+    <meta name="theme-color" content="#faf9f6" />
+    <link rel="icon" href="assets/mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="site.js" defer></script>
+    <script src="motion.js" defer></script>
+  </head>
+  <body>
+    <svg aria-hidden="true" class="sprite" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+      </symbol>
+      <symbol id="i-next" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6" /></symbol>
+      <symbol id="i-out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6" /></symbol>
+      <symbol id="i-zoom" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M9 20H4v-5m16 0v5h-5" /></symbol>
+      <symbol id="i-bili" viewBox="0 0 24 24">
+        <path d="m6.7 2.1 3.2 3.4m7.4-3.4-3.2 3.4" stroke-width="2.25" />
+        <rect x="1.7" y="5.9" width="20.6" height="15.2" rx="4.2" stroke-width="2.4" />
+        <path d="M8.1 11.6v3.7m7.8-3.7v3.7" stroke-width="2.5" />
+      </symbol>
+      <symbol id="i-github" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          stroke="none"
+          d="M12 .8a11.48 11.48 0 0 0-3.63 22.37c.58.11.78-.24.78-.54v-2.22c-3.2.69-3.87-1.36-3.87-1.36-.52-1.33-1.27-1.68-1.27-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.18 1.77 1.18 1.02 1.76 2.69 1.25 3.35.95.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.29 1.18-3.1-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18A11.1 11.1 0 0 1 12 6.23c.98 0 1.96.13 2.88.39 2.19-1.49 3.15-1.18 3.15-1.18.63 1.58.24 2.75.12 3.04.74.81 1.18 1.84 1.18 3.1 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.24c0 .3.21.66.79.54A11.48 11.48 0 0 0 12 .8Z"
+        />
+      </symbol>
+      <symbol id="i-android" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          stroke="none"
+          fill-rule="evenodd"
+          d="m6.4 7.96-2-3.51a.47.47 0 1 1 .82-.47l2.03 3.54a12.82 12.82 0 0 1 9.5 0l2.03-3.54a.47.47 0 1 1 .82.47l-2 3.51C21.36 9.98 23.65 13.62 24 18H0c.35-4.38 2.64-8.02 6.4-10.04ZM7 14.76a1.02 1.02 0 1 0 0-2.04 1.02 1.02 0 0 0 0 2.04Zm10 0a1.02 1.02 0 1 0 0-2.04 1.02 1.02 0 0 0 0 2.04Z"
+        />
+      </symbol>
+      <symbol id="i-win" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          stroke="none"
+          d="M1 3.95 10.1 2.7v8.65H1zm10.27-1.4L23 .95v10.4H11.27zM1 12.54h9.1v8.74L1 20.04zm10.27 0H23V23l-11.73-1.56z"
+        />
+      </symbol>
+      <symbol id="i-play" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9.25" />
+        <path d="m10 8.65 5.2 3.35-5.2 3.35z" fill="currentColor" stroke-width="1.05" />
+      </symbol>
+      <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6" /></symbol>
+      <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 1.5 5.8M4 5v6h6" /></symbol>
+    </svg>
+    <a class="skip" href="#main">跳到正文</a>
+    <header class="topbar">
+      <div class="wrap top-row">
+        <a class="brand" href="#home" aria-label="猫卷首页"
+          ><img src="assets/mark.svg" alt="" width="33" height="40" />猫卷</a
+        >
+        <nav id="main-nav" aria-label="主导航">
+          <a href="#home" aria-current="location">首页</a><a href="#features">功能亮点</a
+          ><a href="#preview">界面预览</a><a href="#faq">常见问题</a>
+        </nav>
+        <div class="head-tools">
+          <div class="social-links">
+            <a
+              class="bili"
+              href="https://space.bilibili.com/432211049"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="开发者笨蛋鱼坏蛋猫的 B 站主页（新窗口）"
+              title="笨蛋鱼坏蛋猫的 B 站主页"
+            >
+              <svg class="ic" aria-hidden="true"><use href="#i-bili" /></svg>
+            </a>
+            <a
+              class="repo"
+              href="https://github.com/laow07573-web/daimao-quiz-master"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="在 GitHub 查看猫卷源码（新窗口）"
+              title="GitHub 源码"
+              ><svg class="ic"><use href="#i-github" /></svg
+            ></a>
+          </div>
+          <button class="btn black header-dl" data-download>
+            <svg class="ic"><use href="#i-download" /></svg>下载猫卷
+          </button>
+          <button class="menu-toggle" aria-label="展开导航" aria-expanded="false" aria-controls="main-nav">
+            <span></span><span></span>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main id="main">
+      <section id="home" class="hero" aria-labelledby="hero-title">
+        <div class="wrap hero-wrap">
+          <div class="hero-copy">
+            <div class="eyebrow"><i></i>免费开源的 AI 刷题工具</div>
+            <h1 id="hero-title">
+              <span class="headline-row">用自己的题库</span
+              ><span class="headline-row"
+                >让复习<span class="red pen"
+                  >更轻松<svg viewBox="0 0 300 24" preserveAspectRatio="none" aria-hidden="true">
+                    <path
+                      d="M4 19C77 2 213 -2 294 11C298 12 298 14 294 14C202 7 88 12 9 23C3 24 -1 21 4 19Z"
+                    /></svg></span
+              ></span>
+            </h1>
+            <p class="lead">
+              10 大原生题型，多模态草稿判分与权威教辅解析。<br />按遗忘曲线复习错题，Markdown 笔记与题库全存本地。
+            </p>
+            <div class="actions">
+              <button class="btn primary" data-download>
+                <svg class="ic"><use href="#i-download" /></svg>免费下载
+              </button>
+              <button class="btn outline" data-quiz>
+                <svg class="ic"><use href="#i-play" /></svg>在线试刷
+              </button>
+            </div>
+            <div class="compat">
+              <span
+                ><svg class="ic android"><use href="#i-android" /></svg>Android</span
+              ><span
+                ><svg class="ic"><use href="#i-win" /></svg>Windows</span
+              ><span class="ver">v2.0.1</span>
+            </div>
+          </div>
+          <div class="stage" role="group" aria-label="猫卷界面演示">
+            <div class="stage-dots"></div>
+            <div class="sun"><i class="orbit"></i></div>
+            <div class="cross c1"></div>
+            <div
+              class="phone-pair"
+              id="product-demo"
+              role="img"
+              aria-label="示例：从书架进入错题本，重做一道错题，查看作答反馈。右侧是学习统计。"
+            >
+              <img
+                src="assets/statistics.webp"
+                srcset="assets/statistics-small.webp 405w, assets/statistics.webp 942w"
+                sizes="(max-width: 760px) 46vw, (max-width: 1500px) 23vw, 335px"
+                class="phone right"
+                alt=""
+                width="942"
+                height="1545"
+                fetchpriority="high"
+                draggable="false"
+              />
+              <div class="phone left">
+                <img
+                  src="assets/workbench.webp"
+                  srcset="assets/workbench-small.webp 405w, assets/workbench.webp 942w"
+                  sizes="(max-width: 760px) 48vw, (max-width: 1500px) 24vw, 345px"
+                  class="handset"
+                  alt=""
+                  width="942"
+                  height="1597"
+                  fetchpriority="high"
+                  draggable="false"
+                />
+                <div class="demo-surface" aria-hidden="true">
+                  <div class="demo-deck">
+                    <img
+                      src="assets/screens/review.webp"
+                      alt=""
+                      class="demo-review"
+                      decoding="async"
+                      fetchpriority="low"
+                    />
+                    <img
+                      src="assets/screens/quiz.webp"
+                      alt=""
+                      class="demo-quiz"
+                      decoding="async"
+                      fetchpriority="low"
+                    />
+                    <img
+                      src="assets/screens/answer.webp"
+                      alt=""
+                      class="demo-answer"
+                      decoding="async"
+                      fetchpriority="low"
+                    />
+                  </div>
+                  <i class="tap open-review"></i><i class="tap practice"></i><i class="tap choose"></i>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="features" class="benefits" aria-label="功能亮点">
+        <div class="wrap feature-row">
+          <button class="feature" data-feature="import">
+            <svg class="fi" viewBox="0 0 40 40" aria-hidden="true">
+              <path d="M4.5 30V9a2 2 0 0 1 2-2H16l4 5h13a2 2 0 0 1 2 2v3M4.5 31.5l4-13H37l-4 14H5Z" />
+              <path class="accent" d="M16 25h9m-4.5-4.5v9" />
+            </svg>
+            <span class="feature-title"
+              >试题导入<svg class="ic"><use href="#i-out" /></svg
+            ></span>
+            <span>Word / PDF（含扫描 OCR 与高数符号修复）、10 题型离线模板与 19 题示例库。</span>
+          </button>
+          <button class="feature" data-feature="answer">
+            <svg class="fi" viewBox="0 0 40 40" aria-hidden="true">
+              <path d="M21 7H7a2 2 0 0 0-2 2v17a2 2 0 0 0 2 2h4v7l9-7h12a2 2 0 0 0 2-2v-7M11 16h9m-9 5h14" />
+              <path
+                class="accent"
+                d="M30 3c.9 5.6 2.2 7 7.5 8-5.3.9-6.6 2.3-7.5 8-.9-5.7-2.2-7.1-7.5-8C27.8 10 29.1 8.6 30 3Z"
+              />
+            </svg>
+            <span class="feature-title"
+              >解析与多模态判分<svg class="ic"><use href="#i-out" /></svg
+            ></span>
+            <span>单一智能解析与权威教辅体例；支持草稿/拍照双阶段独立视觉模型判分。</span>
+          </button>
+          <button class="feature" data-feature="review">
+            <svg class="fi" viewBox="0 0 40 40" aria-hidden="true">
+              <path d="M6 17a14.5 14.5 0 1 1 2 11M5 8.5V18h9.5" />
+              <path class="accent" d="M20.8 12v9l6.2 3.5" />
+            </svg>
+            <span class="feature-title"
+              >错题与笔记<svg class="ic"><use href="#i-out" /></svg
+            ></span>
+            <span>FSRS 排期与近 24h 速刷；Markdown 笔记本自带作答图，一键导出 Obsidian。</span>
+          </button>
+          <button class="feature" data-feature="stats">
+            <svg class="fi" viewBox="0 0 40 40" aria-hidden="true">
+              <path d="M5 5v29h31M12 27v-5m8 5v-9m8 9V15" />
+              <path class="accent" d="m11 16 7-6 5 2 10-8m-6 0h6v6" />
+            </svg>
+            <span class="feature-title"
+              >高数、RTL 与统计<svg class="ic"><use href="#i-out" /></svg
+            ></span>
+            <span>公式键盘、复杂矩阵主观采分与无痕跳题、RTL 自动排版及学习趋势统计。</span>
+          </button>
+        </div>
+      </section>
+      <section id="preview" class="showcase" aria-labelledby="display-title">
+        <div class="wrap show-layout">
+          <div class="show-copy">
+            <div class="section-label">界面预览</div>
+            <h2 id="display-title">选你喜欢的<br />刷题界面</h2>
+            <div class="themes" role="group" aria-label="预览界面风格">
+              <button data-style="swiss" aria-pressed="false">
+                <i class="square-mark"></i>瑞士精密<svg class="ic"><use href="#i-next" /></svg>
+              </button>
+              <button data-style="paper" aria-pressed="false">
+                <img src="assets/mark.svg" alt="" width="15" height="19" />温暖纸品<svg class="ic">
+                  <use href="#i-next" />
+                </svg>
+              </button>
+              <button data-style="telemetry" aria-pressed="true">
+                <i class="matrix-mark"></i>精密仪表<svg class="ic"><use href="#i-next" /></svg>
+              </button>
+            </div>
+          </div>
+          <figure class="screens">
+            <button class="device desktop" data-enlarge="desktop" aria-label="放大查看宽屏界面">
+              <span class="glass"
+                ><img
+                  alt="精密仪表 · 宽屏书架"
+                  src="assets/screens/telemetry.webp"
+                  loading="lazy"
+                  width="1984"
+                  height="1264" /></span
+              ><span class="zoom-icon"
+                ><svg class="ic"><use href="#i-zoom" /></svg
+              ></span>
+            </button>
+            <button class="device mobile" data-enlarge="mobile" aria-label="放大查看手机界面">
+              <span class="glass"
+                ><img
+                  alt="精密仪表 · 手机书架"
+                  src="assets/screens/phone-dark.webp"
+                  loading="lazy"
+                  width="780"
+                  height="1720"
+              /></span>
+            </button>
+          </figure>
+        </div>
+      </section>
+      <section id="faq" class="faq" aria-labelledby="questions-title">
+        <div class="wrap faq-layout">
+          <div>
+            <div class="section-label">使用帮助</div>
+            <h2 id="questions-title">常见问题</h2>
+          </div>
+          <div class="questions">
+            <details>
+              <summary>猫卷免费吗？一定要配置 API Key 吗？</summary>
+              <p>
+                猫卷免费开源，无需注册，没有广告或会员。内置 19 题全题型示例库、离线模板（Excel/CSV/Word）与猫卷导出 JSON 建库、刷题、错题复习、Markdown 笔记和统计都不需要 Key。使用 AI 识别文档试题、解析或多模态判分时，需在「设置 → AI 接口」配置自己的 API Key；猫卷零抽成，直连服务商，也可直接连接本地 Ollama。
+              </p>
+            </details>
+            <details>
+              <summary>能用课件或复习笔记自动出题吗？</summary>
+              <p>
+                目前不支持。猫卷可以识别 Word（DOCX）或 PDF
+                中已有的题目、选项、答案与配图（含扫描件 OCR 及高数/线代特殊字体乱码修复），但不会根据知识点或笔记内容生成新题。
+              </p>
+            </details>
+            <details>
+              <summary>没有现成题库，怎么开始第一轮练习？</summary>
+              <p>
+                打开「开始 → 导入题库」，点击「一键导入示例题库」即可体验覆盖全部 10 大原生题型的 19 题试验场（含内联配图、图片遮挡、阿拉伯语 RTL、LaTeX 二维矩阵与病例串题）。也可以先<button
+                  class="text-link"
+                  data-quiz
+                >
+                  在线试刷三道题</button
+                >，再把<a
+                  class="text-link"
+                  href="downloads/maojuan-sample.json"
+                  download="猫卷·古诗文三题.json"
+                  >这份示例题库</a
+                >下载到设备后用 JSON 导入。
+              </p>
+            </details>
+            <details>
+              <summary>高数矩阵推导题怎么答？能拍手写草稿判分吗？</summary>
+              <p>
+                计算题内置 3 页滑动数学公式键盘与实时真堆叠预览，简单数值/分式/定积分离线等价判分。遇到含二维矩阵或多步推导的复杂计算题时，自动切换主观采分核对面板，也可提交白底高对比草稿图或系统相机拍纸质草稿走多模态判分（支持启用独立视觉模型先转写 LaTeX 再交由主模型判分），并可在设置中切换「即时判分」或「结算统一判分」；暂时不想推导时支持无痕「跳过本题」。
+              </p>
+            </details>
+            <details>
+              <summary>刷题笔记怎么保存？支持导出 Obsidian 吗？</summary>
+              <p>
+                答题页可侧滑打开 Markdown 笔记本（桌面端按 N 键），支持标题、加粗、高亮、彩色文字、行内公式与 1~5 星分级，自动保留完整原题快照（删题后标注「原题已归档」）并默认附带本次作答摘要与草稿/拍照图。一键导出标准 Obsidian 仓库时会自动打包 attachments/ 图片附件并重写相对路径。
+              </p>
+            </details>
+            <details>
+              <summary>断网能刷题吗？数据存在哪里？</summary>
+              <p>
+                可以。题库、作答记录、错题、批注与 Markdown 笔记全存本机 SQLite，日常练习和复习完全离线。使用 AI 或多模态判分时，相关题目与作答图仅发往你选定的模型服务商。换机前可导出 AES-GCM 加密备份包，默认剥离 API Key。
+              </p>
+            </details>
+            <details>
+              <summary>手机和电脑之间怎么同步？</summary>
+              <p>
+                将两台设备连到同一局域网，在「设置 → 同步与提醒」打开局域网同步，支持扫码配对、8 位临时码（10 分钟有效）、长期识别码或手动填写 IP:端口 直连，也可选择「仅同步题库」分享。连不上时会返回标准错误码 SYNC-E01 ~ SYNC-E13 便于快速定位。
+              </p>
+            </details>
+            <details>
+              <summary>Android 和 Windows 2.0 的界面一致吗？</summary>
+              <p>
+                一致。v2.0.1 正式版双端已全面同步，共用 3 套界面气质（瑞士精密 / 温暖纸品 / 精密仪表）× 3 套配色 × 浅色/深色主题，并随窗口宽度自适应布局，可在「设置 → 外观」中随时切换。
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+      <section class="endcap" aria-label="下载猫卷">
+        <div class="wrap end-row">
+          <h2>从自己的第一份题库开始。</h2>
+          <button class="btn primary" data-download>
+            免费下载猫卷<svg class="ic"><use href="#i-download" /></svg>
+          </button>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap bottom-row">
+        <a href="#home" class="brand"><img src="assets/mark.svg" alt="" width="25" height="31" />猫卷</a>
+        <span class="credit"
+          >© 2026 · 开发者：<a
+            href="https://space.bilibili.com/432211049"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="在 B 站查看开发者主页"
+            >笨蛋鱼坏蛋猫</a
+          ></span
+        >
+        <div class="footer-links">
+          <a href="https://space.bilibili.com/432211049" target="_blank" rel="noopener noreferrer"
+            >B 站主页 <svg class="ic" aria-hidden="true"><use href="#i-out" /></svg
+          ></a>
+          <a
+            href="https://github.com/laow07573-web/daimao-quiz-master"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub 源码 <svg class="ic"><use href="#i-out" /></svg
+          ></a>
+          <a href="downloads/SHA256SUMS.txt" download>文件校验</a><a href="#faq">常见问题</a>
+        </div>
+      </div>
+    </footer>
+    <dialog id="download" aria-labelledby="download-title" class="panel">
+      <button class="close" aria-label="关闭" data-close>
+        <svg class="ic"><use href="#i-close" /></svg>
+      </button>
+      <h2 id="download-title">下载猫卷</h2>
+      <p class="subhead">v2.0.1　·　免费开源，无需注册</p>
+      <div class="platforms" role="group" aria-label="选择平台">
+        <button data-os="android" aria-pressed="true">
+          <svg class="ic android"><use href="#i-android" /></svg>Android
+        </button>
+        <button data-os="windows" aria-pressed="false">
+          <svg class="ic"><use href="#i-win" /></svg>Windows
+        </button>
+      </div>
+      <div data-files="android">
+        <a class="file" href="downloads/MaoJuan-v2.0.1-android-arm64.apk" download
+          ><div><strong>Android ARM64 版（推荐）</strong><small>APK · 34.0 MiB · 2026.12.26</small></div>
+          <svg class="ic"><use href="#i-download" /></svg
+        ></a>
+        <a class="file" href="downloads/MaoJuan-v2.0.1-android-universal.apk" download
+          ><div><strong>Android 通用版</strong><small>APK · 49.4 MiB · 2026.12.26</small></div>
+          <svg class="ic"><use href="#i-download" /></svg
+        ></a>
+        <p class="fine">ARM64 版比通用版小 15.4 MiB，现代手机优先选择；不确定机型或旧 32 位设备选通用版。同正式签名，覆盖安装不丢数据。</p>
+      </div>
+      <div data-files="windows" hidden>
+        <a class="file" href="downloads/MaoJuan-v2.0.1-windows-setup.exe" download
+          ><div><strong>Windows 安装版</strong><small>EXE · 23.7 MiB · 2026.12.26</small></div>
+          <svg class="ic"><use href="#i-download" /></svg
+        ></a>
+        <a class="file" href="downloads/MaoJuan-v2.0.1-windows-portable.zip" download
+          ><div><strong>Windows 免安装版</strong><small>ZIP · 27.9 MiB · 2026.12.26</small></div>
+          <svg class="ic"><use href="#i-download" /></svg
+        ></a>
+        <p class="fine">
+          适用于 Windows 10 / 11（64 位）。数据保存在 %LOCALAPPDATA%\flashcard_app\flashcard.db，覆盖安装不丢数据。未签名提示 SmartScreen 时点「更多信息 → 仍要运行」。
+        </p>
+      </div>
+      <a class="sum-link" href="downloads/SHA256SUMS.txt" download
+        >下载 SHA-256 校验文件 <svg class="ic"><use href="#i-download" /></svg
+      ></a>
+      <a class="sum-link" href="https://github.com/laow07573-web/daimao-quiz-master/releases/tag/v2.0.1" target="_blank" rel="noopener noreferrer">GitHub Release 官方备用源 <svg class="ic"><use href="#i-out" /></svg></a>
+    </dialog>
+    <dialog class="panel" id="quiz" aria-label="在线试刷">
+      <button class="close" aria-label="关闭试刷" data-close>
+        <svg class="ic"><use href="#i-close" /></svg>
+      </button>
+      <div id="quiz-body" aria-live="polite"></div>
+    </dialog>
+    <dialog class="panel" id="detail" aria-labelledby="detail-title">
+      <button class="close" aria-label="关闭" data-close>
+        <svg class="ic"><use href="#i-close" /></svg>
+      </button>
+      <div class="detail-layout">
+        <div class="detail-copy">
+          <div class="section-label">功能亮点</div>
+          <h2 id="detail-title"></h2>
+          <p></p>
+          <ol></ol>
+          <button class="btn primary" data-download>
+            <svg class="ic"><use href="#i-download" /></svg>下载猫卷
+          </button>
+        </div>
+        <img id="detail-shot" width="780" height="1720" alt="" />
+      </div>
+    </dialog>
+    <dialog id="lightbox" aria-label="放大查看界面">
+      <button class="close" data-close aria-label="关闭预览">
+        <svg class="ic"><use href="#i-close" /></svg></button
+      ><img alt="" />
+    </dialog>
+    <noscript
+      >请启用 JavaScript 体验试刷及界面切换，也可以直接下载
+      <a href="downloads/MaoJuan-v2.0.1-android-arm64.apk" download>Android ARM64 版</a> 或
+      <a href="downloads/MaoJuan-v2.0.1-windows-setup.exe" download>Windows 版</a>。</noscript
+    >
+  </body>
+</html>
