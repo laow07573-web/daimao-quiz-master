@@ -3,7 +3,6 @@ import '../services/theme_service.dart';
 import '../widgets/kit/mj_kit.dart';
 import 'dart:io';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -52,8 +51,33 @@ class _BankManageScreenState extends State<BankManageScreen> {
         ],
       ),
       body: ResponsivePage(
-        child: Consumer<AppState>(
-          builder: (context, appState, _) {
+        child: Selector<
+            AppState,
+            ({
+              String banksKey,
+              String groupsKey,
+              String membershipKey,
+              String groupFilter,
+              String selectedKey,
+              int questionCount,
+              QuizOrderMode orderMode,
+            })>(
+          selector: (_, s) => (
+            banksKey: s.banks
+                .map((b) =>
+                    '${b.id}:${b.name}:${b.questionCount}:${b.subject ?? ''}')
+                .join('|'),
+            groupsKey: s.groups.map((g) => '${g.id}:${g.name}').join('|'),
+            membershipKey: s.banks
+                .map((b) => '${b.id}:${s.groupsOfBank(b.id!).join(",")}')
+                .join('|'),
+            groupFilter: s.groupFilter.toString(),
+            selectedKey: s.selectedBankIds.join(','),
+            questionCount: s.selectedQuestionCount,
+            orderMode: s.quizOrderMode,
+          ),
+          builder: (context, _, __) {
+            final appState = context.read<AppState>();
             if (appState.banks.isEmpty) {
               return _buildEmpty(context, ac);
             }
@@ -109,19 +133,29 @@ class _BankManageScreenState extends State<BankManageScreen> {
                                     fontWeight: FontWeight.w600,
                                   );
                                   return Padding(
-                                    padding: const EdgeInsets.only(
-                                        left: MaoSpace.sm, bottom: 6),
+                                    padding: const EdgeInsets.fromLTRB(
+                                        MaoSpace.sm + MaoLine.width,
+                                        0,
+                                        MaoSpace.sm + MaoLine.width,
+                                        6),
                                     child: Row(
                                       children: [
                                         SizedBox(
                                             width: 30,
                                             child: Text('编号', style: micro)),
-                                        const SizedBox(width: 32),
+                                        const SizedBox(width: 32 + MaoSpace.xs),
                                         Expanded(
                                             child: Text('题库 / BANK',
                                                 style: micro)),
-                                        Text('题数', style: micro),
-                                        const SizedBox(width: 44),
+                                        SizedBox(
+                                          width: 56,
+                                          child: Text(
+                                            '题数',
+                                            textAlign: TextAlign.right,
+                                            style: micro,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 36),
                                       ],
                                     ),
                                   );
@@ -221,6 +255,10 @@ class _BankManageScreenState extends State<BankManageScreen> {
                       return true;
                     },
                     onLongPress: () => _groupMenu(context, appState, g),
+                    onSecondaryTapUp: isDesktopPlatform(context)
+                        ? (d) => _showGroupContextMenu(
+                            context, appState, g, d.globalPosition)
+                        : null,
                   ),
                 GuideAnchor(
                   // 引导锚点：新建分组
@@ -244,10 +282,10 @@ class _BankManageScreenState extends State<BankManageScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            // 桌面讲鼠标，手机讲长按——同一句提示不能两端通用
-            isWideLayout(context)
+            // 桌面讲鼠标，手机/平板触屏讲长按——同一句提示不能两端通用
+            isDesktopPlatform(context)
                 ? '单击卡片进入题库；点左边方块只切换选中；右键或悬停右侧「更多」可预览 / 编辑 / 移动 / 删除'
-                : '点击卡片进入题库；点左边方块只切换选中；长按卡片可预览 / 编辑 / 移动 / 删除',
+                : '点击卡片进入题库；点左边方块只切换选中；长按卡片或点右侧「更多」可预览 / 编辑 / 移动 / 删除',
             style: MaoType.captionStyle.copyWith(color: ac.textSecondary),
           ),
         ],
@@ -264,6 +302,23 @@ class _BankManageScreenState extends State<BankManageScreen> {
             appState.selectedBankIds.length > 1
         ? appState.selectedBankIds.toList()
         : <int>[bank.id!];
+    final groupNames = _groupNames(appState, bank);
+    final isSelected = appState.selectedBankIds.contains(bank.id);
+    final cardWidget = _BankCard(
+      bank: bank,
+      groupNames: groupNames,
+      isSelected: isSelected,
+      wide: wide,
+      index: index,
+      onOpen: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => BankQuestionsScreen(bank: bank)),
+      ),
+      onToggle: () => appState.toggleBankSelection(bank.id!),
+      onMenu: () => _bankMenu(context, appState, bank),
+      onContextMenu: (pos) =>
+          _showBankContextMenu(context, appState, bank, pos),
+    );
     return LongPressDraggable<List<int>>(
       data: dragIds,
       dragAnchorStrategy: pointerDragAnchorStrategy,
@@ -291,14 +346,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
       ),
       childWhenDragging: Opacity(
         opacity: 0.35,
-        child: _BankCard(
-          bank: bank,
-          groupNames: _groupNames(appState, bank),
-          isSelected: appState.selectedBankIds.contains(bank.id),
-          onOpen: () {},
-          onToggle: () {},
-          onMenu: () {},
-        ),
+        child: IgnorePointer(child: cardWidget),
       ),
       onDragEnd: (details) {
         // 没落在任何分组 = 视为「原地松手」，弹菜单
@@ -306,20 +354,109 @@ class _BankManageScreenState extends State<BankManageScreen> {
           _bankMenu(context, appState, bank);
         }
       },
-      child: _BankCard(
-        bank: bank,
-        groupNames: _groupNames(appState, bank),
-        isSelected: appState.selectedBankIds.contains(bank.id),
-        wide: wide,
-        index: index,
-        onOpen: () => Navigator.push(
+      child: cardWidget,
+    );
+  }
+
+  Future<void> _showBankContextMenu(
+    BuildContext context,
+    AppState appState,
+    QuestionBank bank,
+    Offset globalPosition,
+  ) async {
+    final ids = appState.selectedBankIds.contains(bank.id) &&
+            appState.selectedBankIds.length > 1
+        ? appState.selectedBankIds.toList()
+        : <int>[bank.id!];
+    final action = await showMaoContextMenu<String>(
+      context: context,
+      globalPosition: globalPosition,
+      items: [
+        if (ids.length == 1)
+          const MaoMenuItem(
+            value: 'open',
+            label: '预览 / 编辑题目',
+            icon: Icons.article_outlined,
+          ),
+        if (ids.length == 1)
+          const MaoMenuItem(
+            value: 'subject',
+            label: '设置学科',
+            icon: Icons.school_outlined,
+          ),
+        const MaoMenuItem(
+          value: 'groups',
+          label: '移动到分组',
+          icon: Icons.drive_file_move_outline,
+        ),
+        if (ids.length == 1)
+          const MaoMenuItem(
+            value: 'export',
+            label: '导出为 .json',
+            icon: Icons.file_download_outlined,
+          ),
+        MaoMenuItem(
+          value: 'delete',
+          label: ids.length > 1 ? '删除已选 ${ids.length} 个题库' : '删除题库',
+          icon: Icons.delete_outline,
+          danger: true,
+        ),
+      ],
+    );
+    if (!context.mounted || action == null) return;
+    switch (action) {
+      case 'open':
+        await Navigator.push(
           context,
           MaterialPageRoute(builder: (_) => BankQuestionsScreen(bank: bank)),
+        );
+      case 'subject':
+        await _pickSubject(context, appState, bank);
+      case 'groups':
+        await _pickGroupsForBanks(context, appState, ids);
+      case 'export':
+        await _exportBank(bank);
+      case 'delete':
+        if (ids.length > 1) {
+          _confirmDeleteBatch(context, appState, ids);
+        } else {
+          _confirmDelete(context, appState, bank);
+        }
+    }
+  }
+
+  Future<void> _showGroupContextMenu(
+    BuildContext context,
+    AppState appState,
+    BankGroup group,
+    Offset globalPosition,
+  ) async {
+    final action = await showMaoContextMenu<String>(
+      context: context,
+      globalPosition: globalPosition,
+      items: const [
+        MaoMenuItem(
+          value: 'rename',
+          label: '重命名分组',
+          icon: Icons.drive_file_rename_outline,
         ),
-        onToggle: () => appState.toggleBankSelection(bank.id!),
-        onMenu: () => _bankMenu(context, appState, bank),
-      ),
+        MaoMenuItem(
+          value: 'delete',
+          label: '删除分组',
+          icon: Icons.delete_outline,
+          danger: true,
+        ),
+      ],
     );
+    if (!context.mounted || action == null) return;
+    if (action == 'rename') {
+      final name = await _askGroupName(context, initial: group.name);
+      if (name != null && context.mounted) {
+        await _renameGroup(context, appState, group, name);
+      }
+    } else if (action == 'delete') {
+      _confirmDeleteGroup(context, appState, group);
+    }
   }
 
   List<String> _groupNames(AppState appState, QuestionBank bank) {
@@ -339,7 +476,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
             appState.selectedBankIds.length > 1
         ? appState.selectedBankIds.toList()
         : <int>[bank.id!];
-    showModalBottomSheet<void>(
+    showMaoBottomSheet<void>(
       context: context,
       builder: (ctx) => SafeArea(
         child: Column(
@@ -410,10 +547,17 @@ class _BankManageScreenState extends State<BankManageScreen> {
               ),
             ListTile(
               leading: Icon(Icons.delete_outline, color: ac.danger),
-              title: Text('删除题库', style: TextStyle(color: ac.danger)),
+              title: Text(
+                ids.length > 1 ? '删除已选 ${ids.length} 个题库' : '删除题库',
+                style: TextStyle(color: ac.danger),
+              ),
               onTap: () {
                 Navigator.pop(ctx);
-                _confirmDelete(context, appState, bank);
+                if (ids.length > 1) {
+                  _confirmDeleteBatch(context, appState, ids);
+                } else {
+                  _confirmDelete(context, appState, bank);
+                }
               },
             ),
           ],
@@ -433,7 +577,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
           g.id!,
     };
     final picked = Set<int>.of(initial);
-    await showDialog<void>(
+    await showMaoDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
@@ -506,7 +650,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
   void _groupMenu(
       BuildContext context, AppState appState, BankGroup group) {
     final ac = AppThemeColors.of(context);
-    showModalBottomSheet<void>(
+    showMaoBottomSheet<void>(
       context: context,
       builder: (ctx) => SafeArea(
         child: Column(
@@ -562,7 +706,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
       BuildContext context, AppState appState, QuestionBank bank) async {
     final ac = AppThemeColors.of(context);
     var selected = bank.subject;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
@@ -642,7 +786,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
   Future<String?> _askGroupName(BuildContext context,
       {String initial = ''}) async {
     final ctrl = TextEditingController(text: initial);
-    final name = await showDialog<String>(
+    final name = await showMaoDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(initial.isEmpty ? '新建分组' : '重命名分组'),
@@ -672,7 +816,7 @@ class _BankManageScreenState extends State<BankManageScreen> {
   void _confirmDeleteGroup(
       BuildContext context, AppState appState, BankGroup group) {
     final ac = AppThemeColors.of(context);
-    showDialog(
+    showMaoDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除分组'),
@@ -836,33 +980,84 @@ class _BankManageScreenState extends State<BankManageScreen> {
     );
   }
 
-  /// v1.0.2 扩展：导出题库（含打标签/解析的整理后字段）为 .json 并分享
-  Future<void> _exportBank(QuestionBank bank) async {
-    final dir = Directory.systemTemp.createTempSync('bank_export');
-    final path =
-        '${dir.path}/${bank.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')}.json';
-    final result = await BankFileService.exportBank(bank.id!, bank.name, path);
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    if (result == null) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text('该题库没有题目，无法导出')),
-      );
-      return;
-    }
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('已导出 ${bank.questionCount} 道题目为 .json 文件'),
-        duration: const Duration(seconds: 3),
+  Future<void> _confirmDeleteBatch(
+      BuildContext context, AppState appState, List<int> ids) async {
+    final ac = AppThemeColors.of(context);
+    final ok = await showMaoDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除已选的 ${ids.length} 个题库？'),
+        content: const Text('将同时删除这些题库内的全部题目和作答记录，不可恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: ac.danger),
+            child: const Text('删除'),
+          ),
+        ],
       ),
     );
+    if (ok != true) return;
+    for (final id in ids) {
+      await appState.deleteBank(id);
+    }
+  }
+
+  /// v1.0.2 扩展：导出题库（含打标签/解析的整理后字段）为 .json 并分享
+  Future<void> _exportBank(QuestionBank bank) async {
+    final messenger = ScaffoldMessenger.of(context);
+    Directory? dir;
     try {
+      dir = Directory.systemTemp.createTempSync('bank_export');
+      var safeName = bank.name
+          .replaceAll(RegExp(r'[\r\n\t]+'), ' ')
+          .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_')
+          .trim()
+          .replaceAll(RegExp(r'^\.+|\.+$'), '');
+      if (safeName.isEmpty) safeName = 'bank_${bank.id ?? 0}';
+      if (RegExp(r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$',
+              caseSensitive: false)
+          .hasMatch(safeName)) {
+        safeName = '_$safeName';
+      }
+      final path = '${dir.path}/$safeName.json';
+      final result = await BankFileService.exportBank(bank.id!, bank.name, path);
+      if (result == null) {
+        try {
+          dir.deleteSync(recursive: true);
+        } catch (_) {}
+        if (!mounted) return;
+        messenger.showSnackBar(
+          const SnackBar(content: Text('该题库没有题目，无法导出')),
+        );
+        return;
+      }
+      if (!mounted) {
+        try {
+          dir.deleteSync(recursive: true);
+        } catch (_) {}
+        return;
+      }
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('已导出 ${bank.questionCount} 道题目为 .json 文件'),
+          duration: const Duration(seconds: 3),
+        ),
+      );
       await Share.shareXFiles([XFile(result)], subject: '猫卷题库导出');
     } catch (e) {
-      // v1.0.2 设计审查修复：分享失败不再静默
+      if (dir != null) {
+        try {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        } catch (_) {}
+      }
       if (!mounted) return;
       messenger.showSnackBar(
-        SnackBar(content: Text('分享失败：$e')),
+        SnackBar(content: Text('导出或分享失败：$e')),
       );
     }
   }
@@ -875,6 +1070,7 @@ class _GroupChip extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final GestureTapUpCallback? onSecondaryTapUp;
   final Future<bool> Function(List<int> bankIds)? onDropBankIds;
 
   const _GroupChip({
@@ -883,6 +1079,7 @@ class _GroupChip extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.onLongPress,
+    this.onSecondaryTapUp,
     this.onDropBankIds,
   });
 
@@ -893,6 +1090,7 @@ class _GroupChip extends StatelessWidget {
       padding: const EdgeInsets.only(right: 8),
       child: GestureDetector(
         onLongPress: onLongPress,
+        onSecondaryTapUp: onSecondaryTapUp,
         child: ChoiceChip(
           selected: selected,
           onSelected: (_) => onTap(),
@@ -920,17 +1118,14 @@ class _GroupChip extends StatelessWidget {
       builder: (context, candidate, rejected) {
         final hovering = candidate.isNotEmpty;
         return AnimatedContainer(
-          duration: MaoMotion.effective(context, MaoMotion.stateChange),
+          duration: MaoMotion.effective(context, MaoMotion.hover),
           decoration: BoxDecoration(
+            color: hovering ? ac.accentSoft : Colors.transparent,
             borderRadius: MaoRadius.chipBorder,
-            boxShadow: hovering
-                ? [
-                    BoxShadow(
-                        color: ac.accent.withOpacity(0.5),
-                        blurRadius: 8,
-                        spreadRadius: 1)
-                  ]
-                : null,
+            border: Border.all(
+              color: hovering ? ac.accent : Colors.transparent,
+              width: MaoLine.width,
+            ),
           ),
           child: chip,
         );
@@ -948,6 +1143,7 @@ class _BankCard extends StatefulWidget {
   final VoidCallback onOpen;
   final VoidCallback onToggle;
   final VoidCallback onMenu;
+  final ValueChanged<Offset>? onContextMenu;
 
   const _BankCard({
     required this.bank,
@@ -956,6 +1152,7 @@ class _BankCard extends StatefulWidget {
     required this.onOpen,
     required this.onToggle,
     required this.onMenu,
+    this.onContextMenu,
     this.wide = false,
     this.index = 0,
   });
@@ -975,7 +1172,7 @@ class _BankCardState extends State<_BankCard> {
     final groupNames = widget.groupNames;
     // 悬停才显形的动作按钮：桌面上「卡片上有什么可点的」靠 hover 提示，
     // 常驻一排小图标只会把标题挤窄、也容易误点删除。
-    final hoverMotion = MaoMotion.effective(context, MaoMotion.stateChange);
+    final hoverMotion = MaoMotion.effective(context, MaoMotion.hover);
 
     return Semantics(
       button: true,
@@ -987,31 +1184,26 @@ class _BankCardState extends State<_BankCard> {
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hover = true),
         onExit: (_) => setState(() => _hover = false),
-        child: Listener(
-          // 右键 = 打开同一份菜单（桌面的标准入口；长按仍然保留给触屏）
-          onPointerDown: (e) {
-            if (e.buttons == kSecondaryMouseButton) widget.onMenu();
-          },
-          child: GestureDetector(
-            onLongPress: widget.onMenu,
-            child: MJSurface(
-              onTap: widget.onOpen,
-              hoverable: true,
-              padding: widget.wide
-                  ? const EdgeInsets.symmetric(
-                      horizontal: MaoSpace.sm, vertical: MaoSpace.sm)
-                  : const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              child: Container(
-                decoration: widget.wide
-                    ? BoxDecoration(
-                        border: Border(
-                          bottom: BorderSide(
-                              color: ac.border, width: MaoLine.width),
-                        ),
-                      )
-                    : null,
-                child: Row(
-                  children: [
+        child: GestureDetector(
+          // 右键释放弹出鼠标锚定菜单（桌面端），触屏保留长按与可见的「更多」按钮
+          onSecondaryTapUp: isDesktopPlatform(context)
+              ? (d) {
+                  if (widget.onContextMenu != null) {
+                    widget.onContextMenu!(d.globalPosition);
+                  } else {
+                    widget.onMenu();
+                  }
+                }
+              : null,
+          child: MJSurface(
+            onTap: widget.onOpen,
+            hoverable: true,
+            padding: widget.wide
+                ? const EdgeInsets.symmetric(
+                    horizontal: MaoSpace.sm, vertical: MaoSpace.sm)
+                : const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              children: [
                     if (widget.wide) ...[
                       SizedBox(
                         width: 30,
@@ -1073,51 +1265,74 @@ class _BankCardState extends State<_BankCard> {
                         const SizedBox(height: 4),
                         Row(
                           children: [
-                            Text('${bank.questionCount} 道题目',
-                                style: MaoType.captionStyle.copyWith(
-                                    color: ac.textSecondary)),
+                            if (!widget.wide)
+                              Text('${bank.questionCount} 道题目',
+                                  style: MaoType.captionStyle
+                                      .copyWith(color: ac.textSecondary)),
                             if (groupNames.isNotEmpty) ...[
-                              const SizedBox(width: 8),
+                              if (!widget.wide) const SizedBox(width: 8),
                               Flexible(
                                 child: Text(
-                                  '· ${groupNames.join(' / ')}',
+                                  widget.wide
+                                      ? groupNames.join(' / ')
+                                      : '· ${groupNames.join(' / ')}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: MaoType.captionStyle
                                       .copyWith(color: ac.accent),
                                 ),
                               ),
-                            ],
+                            ] else if (widget.wide)
+                              Text('未分组',
+                                  style: MaoType.microStyle
+                                      .copyWith(color: ac.textTertiary)),
                           ],
                         ),
                       ],
                     ),
                   ),
-                  // 右侧动作：默认淡出，hover 时淡入；始终占位，避免卡片抖动
+                  if (widget.wide)
+                    SizedBox(
+                      width: 56,
+                      child: Text(
+                        '${bank.questionCount}',
+                        textAlign: TextAlign.right,
+                        style: MaoType.bodyStyle.copyWith(
+                          color: ac.textSecondary,
+                          fontFeatures: MaoType.tabular,
+                        ),
+                      ),
+                    ),
+                  // 右侧动作：桌面端默认淡出 hover 时淡入；触屏平板/手机始终可见可点
                   AnimatedOpacity(
-                    opacity: _hover ? 1 : 0,
+                    opacity: isDesktopPlatform(context) ? (_hover ? 1 : 0) : 1,
                     duration: hoverMotion,
                     curve: MaoMotion.standard,
                     child: IgnorePointer(
-                      ignoring: !_hover,
-                      child: IconButton(
-                        tooltip: '更多操作',
-                        icon: Icon(Icons.more_horiz_rounded,
-                            color: ac.textSecondary, size: 20),
-                        padding: EdgeInsets.zero,
-                        constraints:
-                            const BoxConstraints(minWidth: 36, minHeight: 36),
-                        onPressed: widget.onMenu,
+                      ignoring: isDesktopPlatform(context) && !_hover,
+                      child: SizedBox(
+                        width: 36,
+                        height: 36,
+                        child: IconButton(
+                          tooltip: '更多操作',
+                          icon: Icon(Icons.more_horiz_rounded,
+                              color: ac.textSecondary, size: 20),
+                          padding: EdgeInsets.zero,
+                          constraints:
+                              const BoxConstraints(minWidth: 36, minHeight: 36),
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: widget.onMenu,
+                        ),
                       ),
                     ),
                   ),
                 ],
               ),
-                ),
             ),
           ),
         ),
-      ),
     );
   }
 }

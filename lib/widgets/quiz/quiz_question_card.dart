@@ -118,9 +118,34 @@ class QuizOptionRow extends StatefulWidget {
   State<QuizOptionRow> createState() => _QuizOptionRowState();
 }
 
-class _QuizOptionRowState extends State<QuizOptionRow> {
+class _QuizOptionRowState extends State<QuizOptionRow>
+    with SingleTickerProviderStateMixin {
   bool _hovered = false;
   int _wrongShakeTick = 0;
+  AnimationController? _correctPulseCtrl;
+  Animation<double>? _correctPulseScale;
+
+  Animation<double> _ensureCorrectPulse() {
+    final existing = _correctPulseScale;
+    if (existing != null) return existing;
+    final ctrl = _correctPulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    );
+    final anim = _correctPulseScale = TweenSequence<double>([
+      TweenSequenceItem(
+        tween: Tween<double>(begin: 1.0, end: 1.012)
+            .chain(CurveTween(curve: MaoMotion.mechanical)),
+        weight: 38,
+      ),
+      TweenSequenceItem(
+        tween: Tween<double>(begin: 1.012, end: 1.0)
+            .chain(CurveTween(curve: MaoMotion.fluidOut)),
+        weight: 62,
+      ),
+    ]).animate(ctrl);
+    return anim;
+  }
 
   @override
   void didUpdateWidget(covariant QuizOptionRow oldWidget) {
@@ -128,7 +153,19 @@ class _QuizOptionRowState extends State<QuizOptionRow> {
     if (oldWidget.state != QuizOptionState.wrong &&
         widget.state == QuizOptionState.wrong) {
       _wrongShakeTick++;
+    } else if (oldWidget.state != QuizOptionState.correct &&
+        widget.state == QuizOptionState.correct) {
+      if (!MaoMotion.reduced(context)) {
+        _ensureCorrectPulse();
+        _correctPulseCtrl!.forward(from: 0);
+      }
     }
+  }
+
+  @override
+  void dispose() {
+    _correctPulseCtrl?.dispose();
+    super.dispose();
   }
 
   @override
@@ -171,21 +208,27 @@ class _QuizOptionRowState extends State<QuizOptionRow> {
         }
     }
 
-    final stateDur = MaoMotion.effective(context, MaoMotion.stateChange);
+    final containerDur = MaoMotion.effective(
+      context,
+      widget.state == QuizOptionState.neutral
+          ? MaoMotion.hover
+          : const Duration(milliseconds: 200),
+    );
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: MaoSpace.xs - 2),
-      child: MaoShake(
-        shakeKey: _wrongShakeTick > 0 ? _wrongShakeTick : null,
-        child: MaoPressScale(
-          enabled: interactive,
-          scale: 0.975,
-          child: MouseRegion(
-            onEnter: interactive ? (_) => setState(() => _hovered = true) : null,
-            onExit: interactive ? (_) => setState(() => _hovered = false) : null,
-            child: AnimatedContainer(
-              duration: stateDur,
-              curve: MaoMotion.standard,
+    final rowContent = MaoShake(
+          shakeKey: _wrongShakeTick > 0 ? _wrongShakeTick : null,
+          child: MaoPressScale(
+            enabled: interactive,
+            scale: 0.975,
+            child: MouseRegion(
+              cursor: interactive
+                  ? SystemMouseCursors.click
+                  : SystemMouseCursors.basic,
+              onEnter: interactive ? (_) => setState(() => _hovered = true) : null,
+              onExit: interactive ? (_) => setState(() => _hovered = false) : null,
+              child: AnimatedContainer(
+                duration: containerDur,
+                curve: MaoMotion.fluidOut,
               decoration: BoxDecoration(
                 color: bg,
                 borderRadius: ac.isTelemetry
@@ -195,7 +238,11 @@ class _QuizOptionRowState extends State<QuizOptionRow> {
                 // 选中/判定的权重交给 soft 底色与徽标（对齐 MJChip 的做法）
                 border: Border.all(color: bd, width: MaoLine.width),
               ),
-              child: Stack(
+              child: ClipRRect(
+                borderRadius: ac.isTelemetry
+                    ? BorderRadius.circular(14)
+                    : BorderRadius.zero,
+                child: Stack(
                 fit: StackFit.passthrough,
                 children: [
                   Material(
@@ -203,7 +250,7 @@ class _QuizOptionRowState extends State<QuizOptionRow> {
                     borderRadius: ac.isTelemetry
                         ? BorderRadius.circular(14)
                         : MaoRadius.controlBorder,
-                    clipBehavior: Clip.antiAlias,
+                    clipBehavior: ac.isTelemetry ? Clip.antiAlias : Clip.none,
                     child: InkWell(
                       onTap: widget.onTap,
                       borderRadius: ac.isTelemetry
@@ -222,9 +269,7 @@ class _QuizOptionRowState extends State<QuizOptionRow> {
                             children: [
                             Padding(
                               padding: const EdgeInsets.only(top: 1),
-                              child: AnimatedContainer(
-                                duration: stateDur,
-                                curve: MaoMotion.mechanical,
+                              child: Container(
                                 width: 22,
                                 height: 22,
                                 decoration: BoxDecoration(
@@ -291,10 +336,17 @@ class _QuizOptionRowState extends State<QuizOptionRow> {
                     ),
                 ],
               ),
+              ),
             ),
           ),
         ),
-      ),
+        );
+    final pulse = _correctPulseScale;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: MaoSpace.xs - 2),
+      child: pulse != null
+          ? ScaleTransition(scale: pulse, child: rowContent)
+          : rowContent,
     );
   }
 }
@@ -426,12 +478,14 @@ class QuizTrueFalseButtons extends StatelessWidget {
     required VoidCallback onTap,
   }) {
     final ac = AppThemeColors.of(context);
+    final btnRadius =
+        ac.isTelemetry ? BorderRadius.circular(14) : MaoRadius.controlBorder;
     return AnimatedContainer(
-      duration: MaoMotion.effective(context, MaoMotion.fast),
+      duration: MaoMotion.effective(context, MaoMotion.hover),
       curve: MaoMotion.standard,
       decoration: BoxDecoration(
         color: selected ? softColor : ac.surface,
-        borderRadius: MaoRadius.controlBorder,
+        borderRadius: btnRadius,
         // 描边恒 1px：粗细随选中变化会在点击瞬间产生 0.4px 尺寸跳动，
         // 选中权重由语义浅底 + 语义色文字承担（视觉#5）
         border: Border.all(
@@ -441,9 +495,12 @@ class QuizTrueFalseButtons extends StatelessWidget {
       ),
       child: Material(
         color: Colors.transparent,
+        borderRadius: btnRadius,
+        clipBehavior: ac.isTelemetry ? Clip.antiAlias : Clip.none,
         child: InkWell(
           onTap: onTap,
-          borderRadius: MaoRadius.controlBorder,
+          hoverColor: ac.textPrimary.withOpacity(0.045),
+          borderRadius: btnRadius,
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: MaoSpace.md),
             child: Center(

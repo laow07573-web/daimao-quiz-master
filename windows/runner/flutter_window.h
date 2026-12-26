@@ -34,7 +34,15 @@ class FlutterWindow : public Win32Window {
   // Windows Ink 笔压透传通道（flashcard/pen）。
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       pen_channel_;
+  // Window chrome theme/navigation bridge (flashcard/window).
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      window_channel_;
+  double last_pen_pressure_ = -1.0;
+  bool last_pen_eraser_ = false;
+  void SetupWindowChannel();
   void SendPenPressure(double pressure);
+  void SendPenUp();
+  void SendPenEraser(bool active);
 
   // Flutter 视图子窗口原来的窗口过程：我们只旁听 WM_POINTER，不改变原有行为。
   HWND view_hwnd_ = nullptr;

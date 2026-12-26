@@ -11,7 +11,9 @@ import 'services/perf_probe.dart';
 import 'services/database_service.dart';
 import 'services/debug_log_service.dart';
 import 'services/pen_channel.dart';
+import 'services/pen_pressure_windows.dart';
 import 'services/theme_service.dart';
+import 'services/window_chrome_windows.dart';
 import 'services/tamper_check.dart';
 import 'services/reminder_service.dart';
 import 'services/sync/sync_engine.dart';
@@ -333,6 +335,12 @@ class _FlashcardAppState extends State<FlashcardApp> {
   /// 互动式引导控制器：与 App 同生命周期
   /// （测试里每个 App 实例一份，互不串状态）
   final GuideController _guide = GuideController();
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  late final AppLifecycleListener _lifecycleListener = AppLifecycleListener(
+    onDetach: () {
+      if (Platform.isWindows) WintabPressure.disposeIfActive();
+    },
+  );
 
   /// 路由观察者：把 push/pop 转给引导，让它跟着用户跳进二级页面继续指
   late final List<NavigatorObserver> _guideObservers = [
@@ -340,7 +348,18 @@ class _FlashcardAppState extends State<FlashcardApp> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    WindowChromeWindows.installBackHandler(() {
+      _navigatorKey.currentState?.maybePop();
+    });
+  }
+
+  @override
   void dispose() {
+    WindowChromeWindows.installBackHandler(null);
+    _lifecycleListener.dispose();
+    if (Platform.isWindows) WintabPressure.disposeIfActive();
     _guide.dispose();
     super.dispose();
   }
@@ -364,14 +383,27 @@ class _FlashcardAppState extends State<FlashcardApp> {
                 Brightness.dark
             ? Brightness.light
             : Brightness.dark;
+    if (activeColors != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        WindowChromeWindows.syncTheme(
+          isDark: effectiveDark,
+          caption: activeColors.navBackground,
+          text: activeColors.textPrimary,
+          border: activeColors.border,
+          background: activeColors.background,
+        );
+      });
+    }
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: '猫卷',
       debugShowCheckedModeBanner: false,
       theme: theme,
       darkTheme: darkTheme,
       themeMode: themeService.themeMode,
-      // 主题切换不瞬间替换整棵 Material 树，颜色/组件样式平滑过渡。
-      themeAnimationDuration: MaoMotion.normal,
+      scrollBehavior: const MaoScrollBehavior(),
+      // 主题切换禁用逐帧整树 lerp（避免 22 次全 Tab 重建卡顿），直接瞬切。
+      themeAnimationDuration: Duration.zero,
       themeAnimationCurve: MaoMotion.standard,
       navigatorObservers: _guideObservers,
       // 引导遮罩挂在 Navigator **之上**：用户点高亮处跳进二级页面
@@ -385,6 +417,9 @@ class _FlashcardAppState extends State<FlashcardApp> {
         value: SystemUiOverlayStyle(
           statusBarColor: Colors.transparent,
           statusBarIconBrightness: statusBarIconBrightness,
+          systemNavigationBarColor: navBar ?? _Fallback.bg,
+          systemNavigationBarDividerColor: Colors.transparent,
+          systemNavigationBarIconBrightness: statusBarIconBrightness,
         ),
         child: SplashScreen(
           initApp: widget.initApp,

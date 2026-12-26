@@ -1,6 +1,14 @@
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 
 import 'design_tokens.dart';
+
+/// 是否为桌面平台（按 Theme.of(context).platform 判断，保证测试环境确定性）。
+bool isDesktopPlatform(BuildContext context) {
+  final p = Theme.of(context).platform;
+  return p == TargetPlatform.windows ||
+      p == TargetPlatform.macOS ||
+      p == TargetPlatform.linux;
+}
 
 /// 平板断点：按 Material 窗口分类，最短边 ≥ 600dp 视为平板/宽屏。
 /// （手机竖屏最短边为屏宽 360~430dp，平板竖屏最短边 ≥ 600dp）
@@ -67,7 +75,9 @@ class ResponsivePage extends StatelessWidget {
   Widget build(BuildContext context) {
     final effectiveMax = maxWidth > 0
         ? maxWidth
-        : (isWideLayout(context) ? kWideContentMaxWidth : kContentMaxWidth);
+        : (isWideLayout(context)
+            ? kWideContentMaxWidth
+            : (isTablet(context) ? 720.0 : kContentMaxWidth));
     // 底部安全区：padding.bottom 即系统导航栏高度。带 bottomNavigationBar 的
     // 页面 Scaffold 已把 body 的 padding.bottom 清零（scaffold.dart
     // removeBottomPadding），键盘弹出时它同样为 0（让位交给 Scaffold 自己），

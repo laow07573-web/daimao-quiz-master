@@ -4,7 +4,7 @@ publish_to: 'none'
 # 版本号的唯一来源。Android 的 versionName / versionCode 由 android/app/build.gradle
 # 直接解析这一行得到（`+` 前 = versionName，`+` 后 = versionCode，必须是正整数），
 # 不再经过被 gitignore 的 android/local.properties；改版本只改这里。
-version: 2.0.0+22
+version: 2.0.1+23
 
 environment:
   sdk: '>=3.2.0 <4.0.0'

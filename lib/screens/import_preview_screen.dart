@@ -338,11 +338,15 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
           bottomNavigationBar: questions.isEmpty
               ? null
               : SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: ElevatedButton(
+                  child: Center(
+                    heightFactor: 1.0,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 1040),
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: ElevatedButton(
                         style: ElevatedButton.styleFrom(
                           backgroundColor: ac.success,
                           foregroundColor: ac.onAccent,
@@ -365,6 +369,8 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                           style: const TextStyle(fontSize: MaoType.h3),
                         ),
                       ),
+                    ),
+                    ),
                     ),
                   ),
                 ),
@@ -462,7 +468,9 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
 
     List<Map<String, dynamic>> issues;
     try {
-      issues = await appState.proofreadPreviewQuestions();
+      issues = await appState.proofreadPreviewQuestions(
+        excludedIndices: Set.of(_pendingDeletes),
+      );
     } catch (e) {
       DebugLogService.instance.log('PROOFREAD_UI', 'error: $e');
       issues = [];
@@ -482,7 +490,7 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
     }
 
     // 有问题：弹出问题列表，让用户决定
-    final goBack = await showDialog<bool>(
+    final goBack = await showMaoDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => _ProofreadResultDialog(
@@ -503,7 +511,7 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
     if (chapters.isEmpty) return;
     if (!mounted) return;
     final ac = AppThemeColors.of(context);
-    await showDialog<void>(
+    await showMaoDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('检测到章节结构'),
@@ -558,7 +566,7 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
     if (appState.groups.isEmpty) return;
     final ac = AppThemeColors.of(context);
     final picked = <int>{};
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => GuideAnchor(
@@ -614,7 +622,7 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
             TextButton(
               onPressed: () async {
                 final ctrl = TextEditingController();
-                final name = await showDialog<String>(
+                final name = await showMaoDialog<String>(
                   context: ctx,
                   builder: (dctx) => AlertDialog(
                     title: const Text('新建分组'),
@@ -672,6 +680,7 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
         behavior: HitTestBehavior.opaque,
         onTap: () => setState(() {
           _filter = active ? _PreviewFilter.all : f;
+          _editingIndex = null;
         }),
         child: Container(
           padding:
@@ -692,6 +701,7 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
     }
 
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         if (valid > 0) ...[
           badge('$valid 正常', ac.success, _PreviewFilter.valid),
@@ -799,13 +809,10 @@ class _QuestionCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: ac.card,
         borderRadius: BorderRadius.circular(MaoRadius.small),
-        border: hasError ? Border.all(color: ac.danger.withOpacity(0.4)) : null,
-        boxShadow: [
-          BoxShadow(
-              color: ac.border.withOpacity(0.03),
-              blurRadius: 6,
-              offset: const Offset(0, 1)),
-        ],
+        border: Border.all(
+          color: hasError ? ac.danger.withOpacity(0.55) : ac.border,
+          width: MaoLine.width,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

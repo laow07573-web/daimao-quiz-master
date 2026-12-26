@@ -4,6 +4,10 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:pointycastle/digests/sha256.dart' as pc_sha256;
+import 'package:pointycastle/key_derivators/api.dart' show Pbkdf2Parameters;
+import 'package:pointycastle/key_derivators/pbkdf2.dart';
+import 'package:pointycastle/macs/hmac.dart' as pc_hmac;
 
 /// 局域网同步识别码（2026-10-08 用户定稿的两种形式）。
 ///
@@ -173,16 +177,38 @@ class SyncCode {
     return false;
   }
 
+  static const int _tempChallengePbkdf2Iterations = 10000;
+
+  /// 判断归一化后的码是否为短临时数字码（如 8 位纯数字）。
+  static bool _isShortTempCode(String normalized) =>
+      normalized.length <= 10 && RegExp(r'^\d+$').hasMatch(normalized);
+
   /// 双向握手：服务端用持有的码对 (clientNonce, serverNonce) 出具所有权证明，
   /// 不暴露原始识别码。客户端验过证明后才允许推送数据库快照。
+  ///
+  /// 对短 8 位数字临时码使用 PBKDF2-HMAC-SHA256（10,000 次迭代 + 双 nonce 盐），
+  /// 将离线穷举成本放大约 10,000 倍，阻止同网段抓包秒破临时码。
   static String signChallenge({
     required String code,
     required String clientNonce,
     required String serverNonce,
   }) {
+    final normalized = normalize(code);
+    final cNonce = clientNonce.trim();
+    final sNonce = serverNonce.trim();
+    if (_isShortTempCode(normalized)) {
+      final salt = utf8.encode('maojuan.sync.challenge.v2\n$cNonce\n$sNonce');
+      final derivator =
+          PBKDF2KeyDerivator(pc_hmac.HMac(pc_sha256.SHA256Digest(), 64))
+            ..init(Pbkdf2Parameters(salt, _tempChallengePbkdf2Iterations, 32));
+      final derived = derivator.process(utf8.encode(normalized));
+      return derived
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+    }
     final mac = Hmac(sha256, signingKey(code));
     return mac
-        .convert(utf8.encode('CHALLENGE\n${clientNonce.trim()}\n${serverNonce.trim()}'))
+        .convert(utf8.encode('CHALLENGE\n$cNonce\n$sNonce'))
         .toString();
   }
 
@@ -418,6 +444,37 @@ class SyncAuthGate {
   /// 来源地址 → 失败时间列表（窗口内）
   final Map<String, List<DateTime>> _failures = {};
 
+  /// 来源地址 → /sync/challenge 请求时间列表（防高频预言机枚举）
+  final Map<String, List<DateTime>> _challengeHits = {};
+
+  static const int maxChallengesPerMinute = 20;
+  static const Duration _challengeWindow = Duration(minutes: 1);
+
+  /// 校验来源是否允许发起 `/sync/challenge`（拒绝已封禁 IP + 每 IP 频次限流）。
+  bool allowChallenge(String sourceIp, {DateTime? now}) {
+    final at = now ?? DateTime.now();
+    _pruneFailures(at);
+    if (!isSourceAllowed(sourceIp, now: at)) return false;
+    if (_isBlocked(sourceIp, at)) return false;
+    final cutoff = at.subtract(_challengeWindow);
+    final hits = _challengeHits.putIfAbsent(sourceIp, () => <DateTime>[]);
+    hits.removeWhere((t) => t.isBefore(cutoff));
+    if (hits.length >= maxChallengesPerMinute) {
+      return false;
+    }
+    hits.add(at);
+    if (_challengeHits.length > _maxTrackedFailureIps) {
+      _challengeHits.remove(_challengeHits.keys.first);
+    }
+    return true;
+  }
+
+  /// 仅在识别码校验与请求签名双双通过后调用，清零该来源的失败计数。
+  void recordAuthSuccess(String sourceIp) {
+    if (sourceIp.isEmpty) return;
+    _clearFailures(sourceIp);
+  }
+
   /// 最近窗口内用过的签名 nonce（防重放），值 = 过期时间
   final Map<String, DateTime> _seenNonces = {};
 
@@ -508,7 +565,6 @@ class SyncAuthGate {
       }
       // 首次认证绑定地址；之后地址变了（DHCP）重新绑定，但必须是认证过的码
       _peerIps[p] = sourceIp;
-      _clearFailures(sourceIp);
       return const SyncAuthDecision.allow();
     }
 
@@ -519,7 +575,6 @@ class SyncAuthGate {
         _recordFailure(sourceIp, at);
         return const SyncAuthDecision.reject('source not on local network');
       }
-      _clearFailures(sourceIp);
       return const SyncAuthDecision.allow();
     }
 
@@ -536,7 +591,6 @@ class SyncAuthGate {
         _recordFailure(sourceIp, at);
         return const SyncAuthDecision.reject('source not on local network');
       }
-      _clearFailures(sourceIp);
       return const SyncAuthDecision.allow();
     }
 
@@ -563,7 +617,8 @@ class SyncAuthGate {
       // 容量上限防护（防 nonce 洪泛 OOM）：淘汰最早插入的条目
       _seenNonces.remove(_seenNonces.keys.first);
     }
-    _seenNonces[key] = at.add(SyncCode.signatureTtl);
+    // 与 verifyExchange 接受窗口一致：signatureTtl + clockSkew（180s），避免时钟超前签名重放缺口
+    _seenNonces[key] = at.add(SyncCode.signatureTtl + SyncCode.clockSkew);
     return true;
   }
 

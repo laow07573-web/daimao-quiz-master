@@ -12,11 +12,14 @@ library;
 
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/quiz_session.dart';
 import '../../services/theme_service.dart';
 import '../../utils/design_tokens.dart';
+import '../../utils/responsive.dart';
 
 // ════════════════════════════════════════════════════════════
 // 表面 / 卡片
@@ -62,6 +65,7 @@ class MJSurface extends StatefulWidget {
 
 class _MJSurfaceState extends State<MJSurface> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -69,19 +73,29 @@ class _MJSurfaceState extends State<MJSurface> {
     final interactive = widget.onTap != null;
     final allowHover = widget.hoverable ?? interactive;
     final hovered = interactive && allowHover && _hovered;
+    final showFocus = interactive &&
+        _focused &&
+        FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
 
     final Color bg;
     switch (widget.tone) {
       case MJTone.base:
         bg = hovered ? ac.surfaceAlt : ac.surface;
       case MJTone.alt:
-        bg = ac.surfaceAlt;
+        bg = hovered
+            ? Color.alphaBlend(ac.textPrimary.withOpacity(0.035), ac.surfaceAlt)
+            : ac.surfaceAlt;
       case MJTone.plain:
-        bg = Colors.transparent;
+        bg = hovered
+            ? ac.textPrimary.withOpacity(0.03)
+            : Colors.transparent;
     }
 
-    // 悬停：细线转墨色（平涂，不做位移/缩放）
-    final borderColor = hovered ? ac.textPrimary : ac.border;
+    // 悬停：细线转墨色（平涂，不做位移/缩放）；键盘聚焦显示 1.5px 强调框
+    final borderColor = showFocus
+        ? ac.accent
+        : (hovered ? ac.textPrimary : ac.border);
+    final borderWidth = showFocus ? 1.5 : MaoLine.width;
 
     Widget content = widget.child;
     if (widget.accentEdge) {
@@ -114,29 +128,54 @@ class _MJSurfaceState extends State<MJSurface> {
         widget.radius ?? (ac.isTelemetry ? 20.0 : 0.0);
     final radius =
         effectiveRadius > 0 ? BorderRadius.circular(effectiveRadius) : null;
-
-    Widget panel = AnimatedContainer(
-      duration: MaoMotion.effective(context, MaoMotion.stateChange),
-      curve: MaoMotion.press,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: radius,
-        border: Border.all(color: borderColor, width: MaoLine.width),
-      ),
-      child: radius != null
-          ? ClipRRect(borderRadius: radius, child: content)
-          : content,
+    final boxDecoration = BoxDecoration(
+      color: bg,
+      borderRadius: radius,
+      border: Border.all(color: borderColor, width: borderWidth),
     );
+    final innerChild = (radius != null && widget.accentEdge)
+        ? ClipRRect(borderRadius: radius, child: content)
+        : content;
+    final animateHover =
+        interactive && allowHover && isDesktopPlatform(context);
+
+    Widget panel = animateHover
+        ? AnimatedContainer(
+            duration: MaoMotion.effective(context, MaoMotion.hover),
+            curve: MaoMotion.press,
+            decoration: boxDecoration,
+            child: innerChild,
+          )
+        : Container(
+            decoration: boxDecoration,
+            child: innerChild,
+          );
 
     if (interactive) {
       // 瑞士版式：不用 Material 水波纹——平涂界面里涟漪会破坏「印刷」感。
-      // 反馈只有两件事：细线转墨色、底色抬一档（都在 DecoratedBox 上完成）。
+      // 反馈只有细线转墨色/底色抬一档；同时接入 FocusableActionDetector 支持桌面键盘 Tab + Enter/Space。
       panel = MaoPressScale(
         scale: 0.985,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
+        child: FocusableActionDetector(
+          mouseCursor: SystemMouseCursors.click,
+          onShowHoverHighlight: (v) {
+            if (_hovered != v) setState(() => _hovered = v);
+          },
+          onShowFocusHighlight: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          shortcuts: const {
+            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+          },
+          actions: {
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                widget.onTap?.call();
+                return null;
+              },
+            ),
+          },
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: widget.onTap,
@@ -482,15 +521,19 @@ class MaoPressScale extends StatefulWidget {
     required this.child,
     this.scale = 0.97,
     this.enabled = true,
+    this.haptic = false,
   });
 
   final Widget child;
 
-  /// 按下时的缩放。0.95–0.98 是体感"轻按"的区间，别更小。
+  /// 按下时的缩放。0.95–0.99 是体感"轻按"的区间，别更小。
   final double scale;
 
   /// 禁用态（例如无 onPressed 的按钮）不做反馈
   final bool enabled;
+
+  /// 按下时是否触发轻触觉反馈（仅移动端生效）
+  final bool haptic;
 
   @override
   State<MaoPressScale> createState() => _MaoPressScaleState();
@@ -498,32 +541,100 @@ class MaoPressScale extends StatefulWidget {
 
 class _MaoPressScaleState extends State<MaoPressScale> {
   bool _down = false;
+  bool _isMouse = false;
+  int? _activePointer;
+  Offset? _downPos;
 
   @override
   void didUpdateWidget(covariant MaoPressScale oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!widget.enabled && _down) {
       _down = false;
+      _isMouse = false;
+      _activePointer = null;
+      _downPos = null;
     }
   }
 
-  void _set(bool value) {
-    if (!mounted || _down == value) return;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if ((!widget.enabled || MaoMotion.reduced(context)) && _down) {
+      _down = false;
+      _isMouse = false;
+      _activePointer = null;
+      _downPos = null;
+    }
+  }
+
+  void _set(bool value, {int? pointer, Offset? pos, bool? isMouse}) {
+    if (!mounted) return;
+    if (value) {
+      _activePointer = pointer;
+      _downPos = pos;
+      if (isMouse != null) _isMouse = isMouse;
+    } else {
+      _activePointer = null;
+      _downPos = null;
+    }
+    if (_down == value) return;
     setState(() => _down = value);
   }
 
   @override
   Widget build(BuildContext context) {
-    // 尊重系统「减弱动态效果」：不做缩放，但也不影响任何功能
-    final active = widget.enabled && !MaoMotion.reduced(context);
+    final animate = widget.enabled && !MaoMotion.reduced(context);
+    if (!animate) {
+      return widget.child;
+    }
+    final isCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    final effectiveDown = _down && isCurrent;
+    // 触控保持 65ms/220ms 丝滑阻尼手感；鼠标左键更利落克制（60ms/120ms，幅度减半）
+    final dur = _isMouse
+        ? (effectiveDown
+            ? const Duration(milliseconds: 60)
+            : const Duration(milliseconds: 120))
+        : (effectiveDown
+            ? const Duration(milliseconds: 65)
+            : MaoMotion.pressRelease);
+    final curve = effectiveDown ? MaoMotion.mechanical : MaoMotion.fluidOut;
+    final targetScale = _isMouse
+        ? 1.0 - (1.0 - widget.scale) * 0.45
+        : widget.scale;
     return Listener(
-      onPointerDown: active ? (_) => _set(true) : null,
-      onPointerUp: active ? (_) => _set(false) : null,
-      onPointerCancel: active ? (_) => _set(false) : null,
+      onPointerDown: (e) {
+        if (_activePointer != null) return;
+        // 忽略鼠标右键/中键（防止右键菜单触发卡片缩小）
+        if (e.kind == PointerDeviceKind.mouse &&
+            e.buttons != kPrimaryMouseButton) {
+          return;
+        }
+        if (widget.haptic) MaoHaptics.selection();
+        _set(
+          true,
+          pointer: e.pointer,
+          pos: e.position,
+          isMouse: e.kind == PointerDeviceKind.mouse,
+        );
+      },
+      onPointerMove: (e) {
+        if (_down &&
+            _activePointer == e.pointer &&
+            _downPos != null &&
+            (e.position - _downPos!).distance > 24) {
+          _set(false);
+        }
+      },
+      onPointerUp: (e) {
+        if (_activePointer == e.pointer) _set(false);
+      },
+      onPointerCancel: (e) {
+        if (_activePointer == e.pointer) _set(false);
+      },
       child: AnimatedScale(
-        scale: (active && _down) ? widget.scale : 1,
-        duration: MaoMotion.effective(context, MaoMotion.tap),
-        curve: MaoMotion.press,
+        scale: effectiveDown ? targetScale : 1,
+        duration: MaoMotion.effective(context, dur),
+        curve: curve,
         child: widget.child,
       ),
     );
@@ -621,7 +732,17 @@ class MJButton extends StatelessWidget {
         borderRadius: btnRadius,
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: onPressed,
+          onTap: onPressed == null
+              ? null
+              : () {
+                  if (kind == MJButtonKind.primary ||
+                      kind == MJButtonKind.danger) {
+                    MaoHaptics.light();
+                  } else {
+                    MaoHaptics.selection();
+                  }
+                  onPressed!();
+                },
           borderRadius: btnRadius,
           // 按压水波取前景色的透明层：实底按钮上是提亮，描边/幽灵按钮上不再隐形
           splashColor: fg.withOpacity(0.06),
@@ -670,21 +791,19 @@ class MJIconButton extends StatelessWidget {
         width: 34,
         height: 34,
         child: Material(
-          color: Colors.transparent,
+          color: on ? ac.accentSoft : Colors.transparent,
           borderRadius: btnRadius,
           clipBehavior: Clip.antiAlias,
           child: InkWell(
-            onTap: onPressed,
+            onTap: onPressed == null
+                ? null
+                : () {
+                    MaoHaptics.selection();
+                    onPressed!();
+                  },
             borderRadius: btnRadius,
             splashColor: ac.accent.withOpacity(0.08),
-            child: AnimatedContainer(
-              duration: MaoMotion.effective(context, MaoMotion.stateChange),
-              curve: MaoMotion.standard,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: on ? ac.accentSoft : Colors.transparent,
-                borderRadius: btnRadius,
-              ),
+            child: Center(
               child: Icon(icon, size: size, color: color),
             ),
           ),
@@ -844,8 +963,7 @@ class _MJSegmentedControlState<T> extends State<MJSegmentedControl<T>> {
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final vernier = MaoMotion.effective(context, MaoMotion.vernier);
-    final stateDur = MaoMotion.effective(context, MaoMotion.stateChange);
+    final vernier = MaoMotion.effective(context, const Duration(milliseconds: 240));
     final outerRadius =
         ac.isTelemetry ? BorderRadius.circular(14) : MaoRadius.controlBorder;
     final innerRadius =
@@ -865,62 +983,57 @@ class _MJSegmentedControlState<T> extends State<MJSegmentedControl<T>> {
             borderRadius: outerRadius,
             border: Border.all(color: ac.border, width: MaoLine.width),
           ),
-          child: Stack(
-            children: [
-              if (_thumbRect != null)
-                AnimatedPositioned(
-                  duration: vernier,
-                  curve: MaoMotion.vernierCurve,
-                  left: _thumbRect!.left,
-                  top: _thumbRect!.top,
-                  width: _thumbRect!.width,
-                  height: _thumbRect!.height,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: ac.accent,
-                        borderRadius: innerRadius,
+          child: RepaintBoundary(
+            child: Stack(
+              children: [
+                if (_thumbRect != null)
+                  AnimatedPositioned(
+                    duration: vernier,
+                    curve: MaoMotion.fluidOut,
+                    left: _thumbRect!.left,
+                    top: _thumbRect!.top,
+                    width: _thumbRect!.width,
+                    height: _thumbRect!.height,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: ac.accent,
+                          borderRadius: innerRadius,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              Row(
-                key: _rowKey,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < widget.segments.length; i++)
-                    Flexible(
-                      child: Material(
-                        key: _itemKeys[i],
-                        color: _thumbRect == null &&
-                                widget.segments[i].$1 == widget.value
-                            ? ac.accent
-                            : Colors.transparent,
-                        borderRadius: innerRadius,
-                        child: InkWell(
-                          onTap: () => widget.onChanged(widget.segments[i].$1),
+                Row(
+                  key: _rowKey,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < widget.segments.length; i++)
+                      Flexible(
+                        child: Material(
+                          key: _itemKeys[i],
+                          color: _thumbRect == null &&
+                                  widget.segments[i].$1 == widget.value
+                              ? ac.accent
+                              : Colors.transparent,
                           borderRadius: innerRadius,
-                          splashColor: ac.accent.withOpacity(0.06),
-                          highlightColor: ac.accent.withOpacity(0.04),
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal:
-                                  widget.dense ? MaoSpace.xs + 2 : MaoSpace.sm,
-                              vertical: widget.dense
-                                  ? MaoSpace.xs - 2
-                                  : MaoSpace.xs,
-                            ),
-                            child: AnimatedDefaultTextStyle(
-                              duration: stateDur,
-                              curve: MaoMotion.standard,
-                              style: MaoType.captionStyle.copyWith(
-                                color: widget.segments[i].$1 == widget.value
-                                    ? ac.onAccent
-                                    : ac.textSecondary,
-                                fontWeight:
-                                    widget.segments[i].$1 == widget.value
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
+                          child: InkWell(
+                            onTap: () {
+                              if (widget.segments[i].$1 != widget.value) {
+                                MaoHaptics.selection();
+                              }
+                              widget.onChanged(widget.segments[i].$1);
+                            },
+                            borderRadius: innerRadius,
+                            splashColor: ac.accent.withOpacity(0.06),
+                            highlightColor: ac.accent.withOpacity(0.04),
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: widget.dense
+                                    ? MaoSpace.xs + 2
+                                    : MaoSpace.sm,
+                                vertical: widget.dense
+                                    ? MaoSpace.xs - 2
+                                    : MaoSpace.xs,
                               ),
                               child: FittedBox(
                                 fit: BoxFit.scaleDown,
@@ -929,16 +1042,26 @@ class _MJSegmentedControlState<T> extends State<MJSegmentedControl<T>> {
                                   textAlign: TextAlign.center,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
+                                  style: MaoType.captionStyle.copyWith(
+                                    color:
+                                        widget.segments[i].$1 == widget.value
+                                            ? ac.onAccent
+                                            : ac.textSecondary,
+                                    fontWeight:
+                                        widget.segments[i].$1 == widget.value
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
           ),
         );
       },
@@ -1005,11 +1128,28 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
     duration: widget.duration,
+    value: 1.0,
   );
-  late final Animation<double> _curved = CurvedAnimation(
+  late final CurvedAnimation _curved = CurvedAnimation(
     parent: _ctrl,
-    curve: MaoMotion.standard,
+    curve: MaoMotion.fluidOut,
   );
+  Animation<double>? _scaleAnim;
+  double? _cachedScaleFrom;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncScaleAnim();
+  }
+
+  void _syncScaleAnim() {
+    if (widget.scaleFrom == _cachedScaleFrom) return;
+    _cachedScaleFrom = widget.scaleFrom;
+    _scaleAnim = widget.scaleFrom == null
+        ? null
+        : Tween<double>(begin: widget.scaleFrom!, end: 1.0).animate(_curved);
+  }
 
   @override
   void didChangeDependencies() {
@@ -1018,8 +1158,6 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
     _ctrl.duration = eff;
     if (eff == Duration.zero) {
       _ctrl.value = 1.0;
-    } else if (!_ctrl.isAnimating && _ctrl.value == 0.0) {
-      _ctrl.forward(from: 0.0);
     }
   }
 
@@ -1028,6 +1166,7 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
     super.didUpdateWidget(oldWidget);
     final eff = MaoMotion.effective(context, widget.duration);
     _ctrl.duration = eff;
+    _syncScaleAnim();
     if (oldWidget.switchKey != widget.switchKey) {
       if (eff == Duration.zero) {
         _ctrl.value = 1.0;
@@ -1039,6 +1178,7 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
 
   @override
   void dispose() {
+    _curved.dispose();
     _ctrl.dispose();
     super.dispose();
   }
@@ -1058,16 +1198,16 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
       animation: _curved,
       child: child,
       builder: (context, cached) {
+        if (!_ctrl.isAnimating && _ctrl.value >= 1.0) return cached!;
         final v = _curved.value;
         final dx = beginOffset.dx * (1 - v);
         final dy = beginOffset.dy * (1 - v);
         return Transform.translate(offset: Offset(dx, dy), child: cached);
       },
     );
-    if (widget.scaleFrom != null) {
+    if (_scaleAnim != null) {
       out = ScaleTransition(
-        scale: Tween<double>(begin: widget.scaleFrom!, end: 1.0)
-            .animate(_curved),
+        scale: _scaleAnim!,
         child: out,
       );
     }
@@ -1080,7 +1220,7 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
     return ClipRect(
       child: AnimatedSize(
         duration: motion,
-        curve: MaoMotion.standard,
+        curve: MaoMotion.fluidOut,
         alignment: Alignment.topCenter,
         child: out,
       ),
@@ -1088,8 +1228,9 @@ class _MJSwitchFadeState extends State<MJSwitchFade>
   }
 }
 
-/// 统一折叠/展开揭露原语：平滑过渡高度 + 淡入淡出，全程尊重「减弱动态效果」。
-class MJCollapse extends StatelessWidget {
+/// 统一折叠/展开揭露原语：用 SizeTransition + RepaintBoundary 平滑过渡高度，
+/// 收起完成后才卸载子组件，全程零 saveLayer 透明层，尊重「减弱动态效果」。
+class MJCollapse extends StatefulWidget {
   const MJCollapse({
     super.key,
     required this.expanded,
@@ -1104,31 +1245,105 @@ class MJCollapse extends StatelessWidget {
   final Alignment alignment;
 
   @override
-  Widget build(BuildContext context) {
-    final eff = MaoMotion.effective(context, duration);
-    // 减弱动态效果（时长为 0）时绕开 AnimatedSize，避免 Flutter SDK 的
-    // RenderAnimatedSize 在 performLayout 内以 Duration.zero 自触发 markNeedsLayout。
-    if (eff == Duration.zero) {
-      return expanded ? child : const SizedBox.shrink();
+  State<MJCollapse> createState() => _MJCollapseState();
+}
+
+class _MJCollapseState extends State<MJCollapse>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: widget.duration,
+    value: widget.expanded ? 1.0 : 0.0,
+  );
+  late final CurvedAnimation _curved = CurvedAnimation(
+    parent: _ctrl,
+    curve: MaoMotion.fluidOut,
+    reverseCurve: MaoMotion.exitCurve.flipped,
+  );
+  bool _hasMounted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _hasMounted = widget.expanded;
+    _ctrl.addStatusListener(_onStatus);
+  }
+
+  bool _suppressStatusSetState = false;
+
+  void _onStatus(AnimationStatus status) {
+    if (_suppressStatusSetState) return;
+    if (status == AnimationStatus.dismissed && !widget.expanded && mounted) {
+      setState(() {});
     }
-    return ClipRect(
-      child: AnimatedSize(
-        duration: eff,
-        curve: MaoMotion.standard,
-        alignment: alignment,
-        child: AnimatedOpacity(
-          opacity: expanded ? 1.0 : 0.0,
-          duration: eff,
-          curve: MaoMotion.standard,
-          child: expanded ? child : const SizedBox(width: double.infinity),
-        ),
-      ),
+  }
+
+  void _snapValue(double v) {
+    _suppressStatusSetState = true;
+    try {
+      _ctrl.value = v;
+    } finally {
+      _suppressStatusSetState = false;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final eff = MaoMotion.effective(context, widget.duration);
+    _ctrl.duration = eff;
+    if (eff == Duration.zero) {
+      _snapValue(widget.expanded ? 1.0 : 0.0);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant MJCollapse oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final eff = MaoMotion.effective(context, widget.duration);
+    _ctrl.duration = eff;
+    if (oldWidget.expanded != widget.expanded) {
+      if (widget.expanded) _hasMounted = true;
+      if (eff == Duration.zero) {
+        _snapValue(widget.expanded ? 1.0 : 0.0);
+      } else if (widget.expanded) {
+        _ctrl.forward();
+      } else {
+        _ctrl.reverse();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.removeStatusListener(_onStatus);
+    _curved.dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final eff = MaoMotion.effective(context, widget.duration);
+    if (eff == Duration.zero) {
+      return widget.expanded ? widget.child : const SizedBox.shrink();
+    }
+    if (!widget.expanded && _ctrl.isDismissed) {
+      return const SizedBox.shrink();
+    }
+    if (!_hasMounted) return const SizedBox.shrink();
+    final axisAlign = widget.alignment.y.clamp(-1.0, 1.0);
+    return SizeTransition(
+      sizeFactor: _curved,
+      axisAlignment: axisAlign,
+      child: RepaintBoundary(child: widget.child),
     );
   }
 }
 
 /// 设置/导航类列表行：左图标 + 标题/副标题 + 右箭头或自定义尾部。
-class MJListRow extends StatelessWidget {
+/// 交互态含轻微按压缩放（0.992）与桌面悬停微底色 + 箭头 2px 右移。
+class MJListRow extends StatefulWidget {
   const MJListRow({
     super.key,
     required this.title,
@@ -1149,12 +1364,20 @@ class MJListRow extends StatelessWidget {
   final bool dense;
 
   @override
+  State<MJListRow> createState() => _MJListRowState();
+}
+
+class _MJListRowState extends State<MJListRow> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final interactive = widget.onTap != null;
     final row = Row(
       children: [
-        if (leading != null) ...[
-          leading!,
+        if (widget.leading != null) ...[
+          widget.leading!,
           const SizedBox(width: MaoSpace.sm),
         ],
         Expanded(
@@ -1162,37 +1385,58 @@ class MJListRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(title,
+              Text(widget.title,
                   style: MaoType.h3Style.copyWith(color: ac.textPrimary)),
-              if (subtitle != null) ...[
+              if (widget.subtitle != null) ...[
                 const SizedBox(height: 2),
-                Text(subtitle!,
+                Text(widget.subtitle!,
                     style:
                         MaoType.captionStyle.copyWith(color: ac.textSecondary)),
               ],
             ],
           ),
         ),
-        if (trailing != null) trailing!,
-        if (chevron) ...[
+        if (widget.trailing != null) widget.trailing!,
+        if (widget.chevron) ...[
           const SizedBox(width: MaoSpace.xs),
-          Icon(Icons.chevron_right_sharp, size: 18, color: ac.textTertiary),
+          Icon(
+            Icons.chevron_right_sharp,
+            size: 18,
+            color: (_hovered && interactive)
+                ? ac.textPrimary
+                : ac.textTertiary,
+          ),
         ],
       ],
     );
 
-    return Material(
+    final inner = Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: onTap,
+        onTap: widget.onTap == null
+            ? null
+            : () {
+                MaoHaptics.selection();
+                widget.onTap!();
+              },
         splashColor: ac.accent.withOpacity(0.05),
+        hoverColor: ac.textPrimary.withOpacity(0.03),
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: MaoSpace.md,
-            vertical: dense ? MaoSpace.xs : MaoSpace.sm,
+            vertical: widget.dense ? MaoSpace.xs : MaoSpace.sm,
           ),
           child: row,
         ),
+      ),
+    );
+    if (!interactive) return inner;
+    return MaoPressScale(
+      scale: 0.992,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: inner,
       ),
     );
   }
@@ -1402,7 +1646,7 @@ class MJDivider extends StatelessWidget {
 /// 可点选的标签（筛选项、周期切换等）。
 ///
 /// 与 [MJTag] 的区别：MJTag 是只读徽标，MJChip 有选中态与点击反馈。
-class MJChip extends StatelessWidget {
+class MJChip extends StatefulWidget {
   const MJChip({
     super.key,
     required this.label,
@@ -1417,46 +1661,73 @@ class MJChip extends StatelessWidget {
   final bool dense;
 
   @override
+  State<MJChip> createState() => _MJChipState();
+}
+
+class _MJChipState extends State<MJChip> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final stateDur = MaoMotion.effective(context, MaoMotion.stateChange);
+    final hoverDur = MaoMotion.effective(context, MaoMotion.hover);
     final chipRadius =
         ac.isTelemetry ? BorderRadius.circular(999) : MaoRadius.chipBorder;
+    final interactive = widget.onTap != null;
+    final hovered = interactive && _hovered;
+    final bg = widget.selected
+        ? (hovered
+            ? Color.alphaBlend(ac.onAccent.withOpacity(0.08), ac.accent)
+            : ac.accent)
+        : (hovered ? ac.surfaceAlt : ac.surface);
+    final borderColor = widget.selected
+        ? ac.accent
+        : (hovered ? ac.textSecondary : ac.border);
     return MaoPressScale(
-      enabled: onTap != null,
+      enabled: interactive,
       scale: 0.96,
       child: Material(
         color: Colors.transparent,
         borderRadius: chipRadius,
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: onTap,
+          onTap: interactive
+              ? () {
+                  MaoHaptics.selection();
+                  widget.onTap!();
+                }
+              : null,
+          onHover: interactive
+              ? (v) {
+                  if (_hovered != v) setState(() => _hovered = v);
+                }
+              : null,
           borderRadius: chipRadius,
           splashColor: ac.accent.withOpacity(0.08),
           child: AnimatedContainer(
-            duration: stateDur,
+            duration: hoverDur,
             curve: MaoMotion.standard,
             padding: EdgeInsets.symmetric(
-              horizontal: dense ? MaoSpace.xs + 2 : MaoSpace.sm,
-              vertical: dense ? 4 : 6,
+              horizontal: widget.dense ? MaoSpace.xs + 2 : MaoSpace.sm,
+              vertical: widget.dense ? 4 : 6,
             ),
             decoration: BoxDecoration(
-              color: selected ? ac.accent : ac.surface,
+              color: bg,
               borderRadius: chipRadius,
               border: Border.all(
-                color: selected ? ac.accent : ac.border,
+                color: borderColor,
                 width: MaoLine.width,
               ),
             ),
             child: AnimatedDefaultTextStyle(
-              duration: stateDur,
+              duration: hoverDur,
               curve: MaoMotion.standard,
               style: MaoType.microStyle.copyWith(
-                color: selected ? ac.onAccent : ac.textSecondary,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: widget.selected ? ac.onAccent : ac.textSecondary,
+                fontWeight: widget.selected ? FontWeight.w600 : FontWeight.w500,
               ),
               child: Text(
-                label,
+                widget.label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -1466,6 +1737,58 @@ class MJChip extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 全站统一丝滑底部弹层入口（iOS / ColorOS 式非对称进出场：进 300ms / 出 170ms）。
+/// 由 Flutter [ModalBottomSheetRoute] 通过 `sheetAnimationStyle` 自主托管控制器生命周期，
+/// 彻底杜绝外部控制器在路由提前销毁、卡顿或后台切换时的 Ticker 泄漏。
+Future<T?> showMaoBottomSheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  Color? backgroundColor,
+  double? elevation,
+  ShapeBorder? shape,
+  Clip? clipBehavior,
+  BoxConstraints? constraints,
+  Color? barrierColor,
+  bool isScrollControlled = false,
+  bool useRootNavigator = false,
+  bool isDismissible = true,
+  bool enableDrag = true,
+  bool? showDragHandle,
+  bool useSafeArea = false,
+  Offset? anchorPoint,
+}) {
+  MaoHaptics.light();
+  final desktop = isDesktopPlatform(context);
+  final animStyle = MaoMotion.reduced(context)
+      ? AnimationStyle.noAnimation
+      : AnimationStyle(
+          duration: MaoMotion.sheetEnter,
+          reverseDuration: MaoMotion.sheetExit,
+          curve: MaoMotion.fluidOut,
+          reverseCurve: MaoMotion.exitCurve,
+        );
+
+  return showModalBottomSheet<T>(
+    context: context,
+    builder: builder,
+    backgroundColor: backgroundColor,
+    elevation: elevation,
+    shape: shape,
+    clipBehavior: clipBehavior,
+    constraints: constraints ??
+        BoxConstraints(maxWidth: isWideLayout(context) ? 560 : kSheetMaxWidth),
+    barrierColor: barrierColor ?? MaoScrim.modal,
+    isScrollControlled: isScrollControlled,
+    useRootNavigator: useRootNavigator,
+    isDismissible: isDismissible,
+    enableDrag: enableDrag,
+    showDragHandle: showDragHandle ?? !desktop,
+    useSafeArea: useSafeArea,
+    anchorPoint: anchorPoint,
+    sheetAnimationStyle: animStyle,
+  );
 }
 
 /// 底部弹层容器：顶部 12 圆角 + 发丝边 + 可选标题。
@@ -1491,84 +1814,60 @@ class MJSheet extends StatelessWidget {
     Widget? trailing,
     double maxWidth = 480,
   }) {
-    // 弹层进出场统一：默认 250/200ms 不走 MaoMotion——自带 controller
-    // 压到「进 MaoMotion.slow / 出 MaoMotion.exit」，与全站节奏一致。
-    final enter = MaoMotion.effective(context, MaoMotion.slow);
-    final exit = MaoMotion.effective(context, MaoMotion.exit);
-    final controller = AnimationController(
-      // 静态入口没有 State 提供 vsync：借 Navigator（SDK 自建弹层 controller
-      // 同款做法，见 BottomSheet.createAnimationController）
-      vsync: Navigator.of(context, rootNavigator: true),
-      duration: enter,
-      reverseDuration: exit,
-    );
-    // 外部传入的 controller 路由不代管回收，且 popped Future 早于出场动画
-    // 结束就返回——因此等出场落定（dismissed）后再 dispose。
-    var disposed = false;
-    void disposeOnce() {
-      if (disposed) return;
-      disposed = true;
-      controller.dispose();
-    }
-
-    controller.addStatusListener((status) {
-      if (status == AnimationStatus.dismissed) {
-        // 状态回调正遍历监听表，dispose 挪到微任务执行
-        Future<void>.microtask(disposeOnce);
-      }
-    });
-    return showModalBottomSheet<T>(
+    return showMaoBottomSheet<T>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       constraints: BoxConstraints(maxWidth: maxWidth),
-      transitionAnimationController: controller,
-      // 2026-10-08 真机 BUG 修复：主题里 bottomSheetTheme.showDragHandle = true，
-      // 而这里把弹层背景设成了透明（真正的底色由 MJSheet 自己的 Container 画）。
-      // Flutter 的拖拽手柄是渲染在「我们的 Container 之上」的，于是手柄那一横条
-      // 处在一片透明区域里 —— 真机表现为弹层顶部有一条能看见下层页面的透明带。
-      // MJSheet 自带标题栏，不需要框架手柄；显式关掉，让 Container 铺满整层。
+      // MJSheet 自带标题栏与 grab pill，显式关闭框架手柄避免顶部出现透明带。
       showDragHandle: false,
       builder: (_) => MJSheet(title: title, trailing: trailing, child: child),
-    ).whenComplete(() {
-      // 安全兜底：若路由被 removeRoute/pushAndRemoveUntil 或 Duration.zero 直接撤掉、
-      // 未经历 dismissed 状态，延迟到退场窗口后回收，避免 Ticker/Controller 泄漏。
-      if (!disposed) {
-        Future<void>.delayed(
-          exit + const Duration(milliseconds: 60),
-          disposeOnce,
-        );
-      }
-    });
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final desktop = isDesktopPlatform(context);
     final size = MediaQuery.sizeOf(context);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final sheetRadius = BorderRadius.vertical(
       top: Radius.circular(ac.isTelemetry ? 24 : MaoRadius.large),
     );
-    return Container(
-      constraints: BoxConstraints(maxHeight: size.height * 0.9),
-      decoration: BoxDecoration(
-        color: ac.surface,
-        borderRadius: sheetRadius,
-        border: Border.all(color: ac.border, width: MaoLine.width),
-      ),
-      child: SafeArea(
-        top: false,
-        child: AnimatedPadding(
-          duration: MaoMotion.effective(context, MaoMotion.tap),
-          curve: Curves.easeOut,
-          padding: EdgeInsets.only(bottom: bottomInset),
+    return RepaintBoundary(
+      child: Container(
+        constraints: BoxConstraints(maxHeight: size.height * 0.9),
+        decoration: BoxDecoration(
+          color: ac.surface,
+          borderRadius: sheetRadius,
+          border: Border.all(color: ac.border, width: MaoLine.width),
+        ),
+        child: SafeArea(
+          top: false,
           child: Padding(
-            padding: const EdgeInsets.all(MaoSpace.lg),
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: Padding(
+            padding: EdgeInsets.fromLTRB(
+                MaoSpace.lg,
+                desktop ? MaoSpace.md : MaoSpace.sm,
+                MaoSpace.lg,
+                MaoSpace.lg),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (!desktop)
+                  Center(
+                    child: Container(
+                      width: 32,
+                      height: 3.5,
+                      margin: const EdgeInsets.only(bottom: MaoSpace.sm),
+                      decoration: BoxDecoration(
+                        color: ac.border,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                  ),
                 if (title != null) ...[
                   Row(
                     children: [
@@ -1577,7 +1876,16 @@ class MJSheet extends StatelessWidget {
                             style: MaoType.h2Style
                                 .copyWith(color: ac.textPrimary)),
                       ),
-                      if (trailing != null) trailing!,
+                      if (trailing != null)
+                        trailing!
+                      else if (desktop)
+                        IconButton(
+                          tooltip: '关闭',
+                          visualDensity: VisualDensity.compact,
+                          icon: Icon(Icons.close,
+                              size: 18, color: ac.textSecondary),
+                          onPressed: () => Navigator.of(context).maybePop(),
+                        ),
                     ],
                   ),
                   const SizedBox(height: MaoSpace.md),
@@ -1592,6 +1900,7 @@ class MJSheet extends StatelessWidget {
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -1603,35 +1912,216 @@ Future<T?> showMaoDialog<T>({
   bool barrierDismissible = true,
   String? barrierLabel,
   bool useRootNavigator = true,
+  double maxWidth = 560,
 }) {
-  final window = MaoMotion.effective(context, MaoMotion.normal);
-  final exit = MaoMotion.effective(context, MaoMotion.exit);
+  final window = MaoMotion.effective(context, MaoMotion.dialogEnter);
+  final exit = MaoMotion.effective(context, MaoMotion.dialogExit);
   return showGeneralDialog<T>(
     context: context,
     useRootNavigator: useRootNavigator,
     barrierDismissible: barrierDismissible,
     barrierLabel: barrierLabel ?? '关闭对话框',
-    barrierColor: Colors.black54,
+    barrierColor: MaoScrim.modal,
     transitionDuration: window,
     transitionBuilder: (context, animation, secondary, child) {
       if (window == Duration.zero) return child;
-      final isReverse = animation.status == AnimationStatus.reverse;
-      final curve = isReverse
-          ? MaoExitCurve(window: window, motion: exit)
-          : MaoMotion.standard;
-      final opacity = animation.drive(CurveTween(curve: curve));
-      final scale = animation.drive(
-        Tween<double>(begin: 0.96, end: 1.0).chain(CurveTween(curve: curve)),
-      );
-      return FadeTransition(
-        opacity: opacity,
-        child: ScaleTransition(
-          scale: scale,
-          child: child,
-        ),
+      return _MaoDialogTransition(
+        animation: animation,
+        window: window,
+        exit: exit,
+        child: child,
       );
     },
-    pageBuilder: (dialogCtx, _, __) => builder(dialogCtx),
+    pageBuilder: (dialogCtx, _, __) {
+      final content = builder(dialogCtx);
+      if (MediaQuery.sizeOf(dialogCtx).width > maxWidth) {
+        return Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: content,
+          ),
+        );
+      }
+      return content;
+    },
+  );
+}
+
+class _MaoDialogTransition extends StatefulWidget {
+  const _MaoDialogTransition({
+    required this.animation,
+    required this.window,
+    required this.exit,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Duration window;
+  final Duration exit;
+  final Widget child;
+
+  @override
+  State<_MaoDialogTransition> createState() => _MaoDialogTransitionState();
+}
+
+class _MaoDialogTransitionState extends State<_MaoDialogTransition> {
+  static final CurveTween _enterCurveTween =
+      CurveTween(curve: MaoMotion.fluidOut);
+
+  late bool _isReverse;
+  late Animation<double> _opacity;
+  late Animation<double> _scale;
+  late Animation<Offset> _slide;
+
+  @override
+  void initState() {
+    super.initState();
+    _isReverse = widget.animation.status == AnimationStatus.reverse;
+    widget.animation.addStatusListener(_onStatus);
+    _rebuildAnimations();
+  }
+
+  void _onStatus(AnimationStatus status) {
+    final next = status == AnimationStatus.reverse;
+    if (next == _isReverse || !mounted) return;
+    setState(() {
+      _isReverse = next;
+      _rebuildAnimations();
+    });
+  }
+
+  void _rebuildAnimations() {
+    final curveTween = _isReverse
+        ? CurveTween(
+            curve: MaoExitCurve(
+              window: widget.window,
+              motion: widget.exit,
+              curve: MaoMotion.exitCurve,
+            ),
+          )
+        : _enterCurveTween;
+    _opacity = widget.animation.drive(curveTween);
+    _scale = widget.animation.drive(
+      Tween<double>(begin: _isReverse ? 0.96 : 0.93, end: 1.0)
+          .chain(curveTween),
+    );
+    _slide = widget.animation.drive(
+      Tween<Offset>(
+        begin: _isReverse ? Offset.zero : const Offset(0, 0.02),
+        end: Offset.zero,
+      ).chain(curveTween),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _MaoDialogTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final animChanged = oldWidget.animation != widget.animation;
+    if (animChanged) {
+      oldWidget.animation.removeStatusListener(_onStatus);
+      widget.animation.addStatusListener(_onStatus);
+      _isReverse = widget.animation.status == AnimationStatus.reverse;
+    }
+    if (animChanged ||
+        oldWidget.window != widget.window ||
+        oldWidget.exit != widget.exit) {
+      _rebuildAnimations();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.animation.removeStatusListener(_onStatus);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacity,
+      child: SlideTransition(
+        position: _slide,
+        child: ScaleTransition(
+          scale: _scale,
+          child: RepaintBoundary(child: widget.child),
+        ),
+      ),
+    );
+  }
+}
+
+/// 桌面右键菜单项定义。
+class MaoMenuItem<T> {
+  const MaoMenuItem({
+    required this.value,
+    required this.label,
+    this.icon,
+    this.danger = false,
+  });
+
+  final T value;
+  final String label;
+  final IconData? icon;
+  final bool danger;
+}
+
+/// 鼠标锚定的平面右键菜单（平涂、1px 描边、零阴影）。
+Future<T?> showMaoContextMenu<T>({
+  required BuildContext context,
+  required Offset globalPosition,
+  required List<MaoMenuItem<T>> items,
+}) {
+  if (items.isEmpty) return Future<T?>.value(null);
+  final ac = AppThemeColors.of(context);
+  final overlay =
+      Overlay.of(context).context.findRenderObject() as RenderBox?;
+  final overlaySize = overlay?.size ?? MediaQuery.sizeOf(context);
+  final position = RelativeRect.fromRect(
+    Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
+    Offset.zero & overlaySize,
+  );
+  final menuRadius = ac.isTelemetry
+      ? BorderRadius.circular(12)
+      : MaoRadius.controlBorder;
+  return showMenu<T>(
+    context: context,
+    position: position,
+    color: ac.surface,
+    surfaceTintColor: Colors.transparent,
+    elevation: 0,
+    shape: RoundedRectangleBorder(
+      borderRadius: menuRadius,
+      side: BorderSide(color: ac.border, width: MaoLine.width),
+    ),
+    items: [
+      for (final item in items)
+        PopupMenuItem<T>(
+          value: item.value,
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: MaoSpace.sm),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (item.icon != null) ...[
+                Icon(
+                  item.icon,
+                  size: 16,
+                  color: item.danger ? ac.danger : ac.textSecondary,
+                ),
+                const SizedBox(width: MaoSpace.xs),
+              ],
+              Text(
+                item.label,
+                style: MaoType.bodyStyle.copyWith(
+                  fontSize: 13,
+                  height: 1.2,
+                  color: item.danger ? ac.danger : ac.textPrimary,
+                ),
+              ),
+            ],
+          ),
+        ),
+    ],
   );
 }
 
@@ -1654,37 +2144,10 @@ class MJDialog extends StatelessWidget {
     required Widget content,
     List<Widget> actions = const [],
   }) {
-    // 弹窗进出场统一：默认 200ms zoom 不走 MaoMotion——改「淡入 + 0.98→1
-    // 微放大」落定，进 MaoMotion.normal / 出 MaoMotion.exit。
-    final window = MaoMotion.effective(context, MaoMotion.normal);
-    final exit = MaoMotion.effective(context, MaoMotion.exit);
-    return showGeneralDialog<T>(
+    return showMaoDialog<T>(
       context: context,
-      barrierDismissible: true,
       barrierLabel: title,
-      transitionDuration: window,
-      transitionBuilder: (context, animation, secondary, child) {
-        // 用无状态 CurveTween 替代在 transitionBuilder 内反复 new CurvedAnimation，
-        // 避免每帧向 route.animation 注册不释放的状态监听器。
-        final isReverse = animation.status == AnimationStatus.reverse;
-        final curve = isReverse
-            ? (window == Duration.zero
-                ? MaoMotion.standard
-                : MaoExitCurve(window: window, motion: exit))
-            : MaoMotion.standard;
-        final opacity = animation.drive(CurveTween(curve: curve));
-        final scale = animation.drive(
-          Tween<double>(begin: 0.98, end: 1).chain(CurveTween(curve: curve)),
-        );
-        return FadeTransition(
-          opacity: opacity,
-          child: ScaleTransition(
-            scale: scale,
-            child: child,
-          ),
-        );
-      },
-      pageBuilder: (dialogCtx, animation, secondary) =>
+      builder: (_) =>
           MJDialog(title: title, content: content, actions: actions),
     );
   }
@@ -1994,34 +2457,39 @@ class _MaoSkeletonSweepPainter extends CustomPainter {
     required this.animation,
     required this.base,
     required this.highlight,
-  }) : super(repaint: animation);
+  })  : _basePaint = Paint()..color = base,
+        _outerPaint = Paint()..color = highlight.withOpacity(0.32),
+        _corePaint = Paint()..color = highlight.withOpacity(0.62),
+        super(repaint: animation);
 
   final Animation<double> animation;
   final Color base;
   final Color highlight;
+  final Paint _basePaint;
+  final Paint _outerPaint;
+  final Paint _corePaint;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final rect = Offset.zero & size;
-    canvas.drawRect(rect, Paint()..color = base);
+    canvas.drawRect(rect, _basePaint);
 
+    // 复用 Paint 并用双层平涂扫光替代每帧 LinearGradient.createShader()，消除 Skia shader 分配开销
     final t = animation.value;
     final bandW = math.max(28.0, size.width * 0.34);
+    final coreW = bandW * 0.44;
     final cx = -bandW + (size.width + bandW * 2) * t;
-    final shaderRect = Rect.fromLTWH(cx - bandW / 2, 0, bandW, size.height);
-    final paint = Paint()
-      ..shader = LinearGradient(
-        colors: [
-          highlight.withOpacity(0),
-          highlight,
-          highlight.withOpacity(0),
-        ],
-        stops: const [0.0, 0.5, 1.0],
-      ).createShader(shaderRect);
     canvas.save();
     canvas.clipRect(rect);
-    canvas.drawRect(shaderRect, paint);
+    canvas.drawRect(
+      Rect.fromLTWH(cx - bandW / 2, 0, bandW, size.height),
+      _outerPaint,
+    );
+    canvas.drawRect(
+      Rect.fromLTWH(cx - coreW / 2, 0, coreW, size.height),
+      _corePaint,
+    );
     canvas.restore();
   }
 
@@ -2161,23 +2629,23 @@ class MaoInkLine extends StatelessWidget {
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
     final target = reveal ? 1.0 : 0.0;
+    final lineChild = SizedBox(
+      width: axis == Axis.vertical ? thickness : double.infinity,
+      height: axis == Axis.horizontal ? thickness : double.infinity,
+      child: ColoredBox(color: color ?? ac.textPrimary),
+    );
     return TweenAnimationBuilder<double>(
       tween: Tween<double>(begin: reveal ? 0.0 : 1.0, end: target),
       duration: MaoMotion.effective(context, duration),
       curve: MaoMotion.inkCurve,
-      builder: (context, t, _) {
+      child: lineChild,
+      builder: (context, t, cached) {
         final v = t.clamp(0.0, 1.0);
-        return Align(
+        return Transform.scale(
+          scaleX: axis == Axis.horizontal ? v : 1.0,
+          scaleY: axis == Axis.vertical ? v : 1.0,
           alignment: alignment,
-          child: FractionallySizedBox(
-            widthFactor: axis == Axis.horizontal ? v : null,
-            heightFactor: axis == Axis.vertical ? v : null,
-            child: SizedBox(
-              width: axis == Axis.vertical ? thickness : double.infinity,
-              height: axis == Axis.horizontal ? thickness : double.infinity,
-              child: ColoredBox(color: color ?? ac.textPrimary),
-            ),
-          ),
+          child: cached,
         );
       },
     );
@@ -2206,19 +2674,21 @@ class MaoStampMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final reduced = MaoMotion.reduced(context);
-    return TweenAnimationBuilder<double>(
-      key: ValueKey(isCheck),
-      tween: Tween<double>(begin: reduced ? 1.0 : 0.0, end: 1.0),
-      duration: MaoMotion.effective(context, duration),
-      curve: MaoMotion.mechanical,
-      builder: (context, t, _) => SizedBox.square(
-        dimension: size,
-        child: CustomPaint(
-          painter: _MaoStampMarkPainter(
-            isCheck: isCheck,
-            progress: t.clamp(0.0, 1.0),
-            color: color,
-            strokeWidth: strokeWidth,
+    return RepaintBoundary(
+      child: TweenAnimationBuilder<double>(
+        key: ValueKey(isCheck),
+        tween: Tween<double>(begin: reduced ? 1.0 : 0.0, end: 1.0),
+        duration: MaoMotion.effective(context, duration),
+        curve: MaoMotion.mechanical,
+        builder: (context, t, _) => SizedBox.square(
+          dimension: size,
+          child: CustomPaint(
+            painter: _MaoStampMarkPainter(
+              isCheck: isCheck,
+              progress: t.clamp(0.0, 1.0),
+              color: color,
+              strokeWidth: strokeWidth,
+            ),
           ),
         ),
       ),
@@ -2250,31 +2720,37 @@ class _MaoStampMarkPainter extends CustomPainter {
       ..strokeJoin = StrokeJoin.miter;
 
     if (isCheck) {
-      final path = Path()
-        ..moveTo(size.width * 0.16, size.height * 0.52)
-        ..lineTo(size.width * 0.42, size.height * 0.78)
-        ..lineTo(size.width * 0.86, size.height * 0.24);
-      _drawPartial(canvas, path, progress, paint);
+      final p0 = Offset(size.width * 0.16, size.height * 0.52);
+      final p1 = Offset(size.width * 0.42, size.height * 0.78);
+      final p2 = Offset(size.width * 0.86, size.height * 0.24);
+      final d1 = (p1 - p0).distance;
+      final d2 = (p2 - p1).distance;
+      final total = d1 + d2;
+      if (total <= 0) return;
+      final drawLen = total * progress;
+      if (drawLen <= d1) {
+        final f = (drawLen / d1).clamp(0.0, 1.0);
+        canvas.drawLine(p0, Offset.lerp(p0, p1, f)!, paint);
+      } else {
+        final f = ((drawLen - d1) / d2).clamp(0.0, 1.0);
+        final path = Path()
+          ..moveTo(p0.dx, p0.dy)
+          ..lineTo(p1.dx, p1.dy)
+          ..lineTo(
+            p1.dx + (p2.dx - p1.dx) * f,
+            p1.dy + (p2.dy - p1.dy) * f,
+          );
+        canvas.drawPath(path, paint);
+      }
     } else {
-      final p1 = Path()
-        ..moveTo(size.width * 0.22, size.height * 0.22)
-        ..lineTo(size.width * 0.78, size.height * 0.78);
-      final p2 = Path()
-        ..moveTo(size.width * 0.78, size.height * 0.22)
-        ..lineTo(size.width * 0.22, size.height * 0.78);
+      final a0 = Offset(size.width * 0.22, size.height * 0.22);
+      final a1 = Offset(size.width * 0.78, size.height * 0.78);
+      final b0 = Offset(size.width * 0.78, size.height * 0.22);
+      final b1 = Offset(size.width * 0.22, size.height * 0.78);
       final t1 = (progress / 0.55).clamp(0.0, 1.0);
       final t2 = ((progress - 0.35) / 0.65).clamp(0.0, 1.0);
-      if (t1 > 0) _drawPartial(canvas, p1, t1, paint);
-      if (t2 > 0) _drawPartial(canvas, p2, t2, paint);
-    }
-  }
-
-  void _drawPartial(Canvas canvas, Path path, double t, Paint paint) {
-    for (final metric in path.computeMetrics()) {
-      final len = metric.length * t;
-      if (len > 0) {
-        canvas.drawPath(metric.extractPath(0, len), paint);
-      }
+      if (t1 > 0) canvas.drawLine(a0, Offset.lerp(a0, a1, t1)!, paint);
+      if (t2 > 0) canvas.drawLine(b0, Offset.lerp(b0, b1, t2)!, paint);
     }
   }
 
@@ -2309,34 +2785,37 @@ class MaoShake extends StatefulWidget {
 
 class _MaoShakeState extends State<MaoShake>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: widget.duration,
-  );
+  AnimationController? _c;
 
   @override
   void didUpdateWidget(covariant MaoShake oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.shakeKey != null && widget.shakeKey != oldWidget.shakeKey) {
       if (MaoMotion.reduced(context)) return;
-      _c.duration = MaoMotion.effective(context, widget.duration);
-      _c.forward(from: 0);
+      final ctrl = _c ??= AnimationController(
+        vsync: this,
+        duration: widget.duration,
+      );
+      ctrl.duration = MaoMotion.effective(context, widget.duration);
+      ctrl.forward(from: 0);
     }
   }
 
   @override
   void dispose() {
-    _c.dispose();
+    _c?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final ctrl = _c;
+    if (ctrl == null) return widget.child;
     return AnimatedBuilder(
-      animation: _c,
+      animation: ctrl,
       child: widget.child,
       builder: (context, child) {
-        final t = _c.value;
+        final t = ctrl.value;
         if (t <= 0 || t >= 1) return child!;
         // 2 个周期的衰减正弦波，收尾自然归零
         final dx = math.sin(t * math.pi * 4) * (1 - t) * widget.amplitude;
@@ -2493,4 +2972,113 @@ class _MaoPaperCatPainter extends CustomPainter {
   @override
   bool shouldRepaint(_MaoPaperCatPainter old) =>
       old.color != color || old.accent != accent;
+}
+
+/// 轻量级错落进场原语（Mao Motion 4.0）：
+/// 使用 [FadeTransition] + GPU 位移（避免逐帧重建 Opacity），按 [MaoMotion.staggerMax] 封顶。
+class MaoStaggeredEntrance extends StatelessWidget {
+  const MaoStaggeredEntrance({
+    super.key,
+    required this.index,
+    required this.child,
+    this.offsetY = 12.0,
+    this.duration = const Duration(milliseconds: 320),
+  });
+
+  final int index;
+  final Widget child;
+  final double offsetY;
+  final Duration duration;
+
+  @override
+  Widget build(BuildContext context) {
+    if (index >= MaoMotion.staggerMax || MaoMotion.reduced(context)) {
+      return child;
+    }
+    return _MaoStaggeredEntranceBody(
+      index: index,
+      offsetY: offsetY,
+      duration: duration,
+      child: child,
+    );
+  }
+}
+
+class _MaoStaggeredEntranceBody extends StatefulWidget {
+  const _MaoStaggeredEntranceBody({
+    required this.index,
+    required this.child,
+    required this.offsetY,
+    required this.duration,
+  });
+
+  final int index;
+  final Widget child;
+  final double offsetY;
+  final Duration duration;
+
+  @override
+  State<_MaoStaggeredEntranceBody> createState() =>
+      _MaoStaggeredEntranceBodyState();
+}
+
+class _MaoStaggeredEntranceBodyState extends State<_MaoStaggeredEntranceBody>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final CurvedAnimation _anim;
+  bool _started = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final delayMs = widget.index < MaoMotion.staggerMax
+        ? widget.index * MaoMotion.stagger.inMilliseconds
+        : 0;
+    final total = widget.duration + Duration(milliseconds: delayMs);
+    final startFrac =
+        total.inMilliseconds > 0 ? delayMs / total.inMilliseconds : 0.0;
+    _ctrl = AnimationController(vsync: this, duration: total);
+    _anim = CurvedAnimation(
+      parent: _ctrl,
+      curve: Interval(startFrac, 1.0, curve: MaoMotion.fluidOut),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (MaoMotion.reduced(context)) {
+      _ctrl.value = 1.0;
+    } else {
+      _ctrl.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bounded = RepaintBoundary(child: widget.child);
+    return FadeTransition(
+      opacity: _anim,
+      child: AnimatedBuilder(
+        animation: _anim,
+        child: bounded,
+        builder: (context, cached) {
+          if (_ctrl.isCompleted) return cached!;
+          return Transform.translate(
+            offset: Offset(0, widget.offsetY * (1.0 - _anim.value)),
+            child: cached,
+          );
+        },
+      ),
+    );
+  }
 }

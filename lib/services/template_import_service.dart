@@ -1056,19 +1056,26 @@ class TemplateImportService {
           .where((e) => e.isNotEmpty)
           .map(double.tryParse)
           .toList();
-      if (nums.length < 4 || nums.take(4).any((v) => v == null)) continue;
+      if (nums.length < 4 ||
+          nums.take(4).any((v) => v == null || !v.isFinite)) {
+        continue;
+      }
       final x = nums[0]!;
       final y = nums[1]!;
       final w = nums[2]!;
       final h = nums[3]!;
       if (w <= 0 || h <= 0) continue;
-      final imageIdx = nums.length >= 5 && nums[4] != null ? nums[4]!.round() : 0;
+      final clampedX = x.clamp(0.0, 0.99);
+      final clampedY = y.clamp(0.0, 0.99);
+      final rawIdx = nums.length >= 5 ? nums[4] : null;
+      final imageIdx =
+          (rawIdx != null && rawIdx.isFinite) ? rawIdx.round() : 0;
       boxes.add(OcclusionBox(
         id: 'occ_${++idx}',
-        x: x.clamp(0.0, 1.0),
-        y: y.clamp(0.0, 1.0),
-        w: w.clamp(0.01, 1.0 - x.clamp(0.0, 0.99)),
-        h: h.clamp(0.01, 1.0 - y.clamp(0.0, 0.99)),
+        x: clampedX,
+        y: clampedY,
+        w: w.clamp(0.01, 1.0 - clampedX),
+        h: h.clamp(0.01, 1.0 - clampedY),
         label: label,
         imageIndex: imageIdx < 0 ? 0 : imageIdx,
       ));
@@ -1098,7 +1105,7 @@ class TemplateImportService {
         final i = header.indexOf(name);
         if (i >= 0) return i;
       }
-      return fallback;
+      return -1;
     }
 
     final cType = colOfAny(['题型'], 0);
@@ -1383,7 +1390,11 @@ class TemplateImportService {
         continue;
       }
       final m = RegExp(r'^([A-Za-z])[.、．:：]\s*(.+)$').firstMatch(line);
-      if (m != null && title != null) {
+      if (m != null &&
+          title != null &&
+          answer == null &&
+          analysis == null &&
+          (activeField == null || activeField == 'title')) {
         options.add(m.group(2)!.trim());
         activeField = null;
         continue;
@@ -1450,15 +1461,23 @@ class TemplateImportService {
     }
     if (hasOcclusion) return 'image_occlusion';
     if (title.isNotEmpty && ClozeParser.hasClozeSyntax(title)) return 'cloze';
-    if (optionCount >= 2) return 'single_choice';
+    if (optionCount >= 2) {
+      final choiceAns = _normalizeAnswer(answer, optionCount, type: 'multi_choice');
+      final letters = choiceAns
+          .split(',')
+          .where((s) => RegExp(r'^[A-Z]$').hasMatch(s))
+          .toSet();
+      if (letters.length >= 2) return 'multi_choice';
+      return 'single_choice';
+    }
     if (_looksTrueFalse(answer)) return 'true_false';
     return 'fill_blank';
   }
 
   static bool _looksTrueFalse(String raw) {
-    const trues = ['对', '正确', '是', 'true', 'T', '√', '✓'];
-    const falses = ['错', '错误', '否', 'false', 'F', '×', '✗'];
-    final a = raw.trim();
+    const trues = ['对', '正确', '是', 'true', 't', '√', '✓'];
+    const falses = ['错', '错误', '否', 'false', 'f', '×', '✗'];
+    final a = raw.trim().toLowerCase();
     return trues.contains(a) || falses.contains(a);
   }
 
@@ -1476,10 +1495,13 @@ class TemplateImportService {
         type == 'jian_da' ||
         type == 'jie_da';
     if (preserveRaw) return a;
-    const trues = ['对', '正确', '是', 'true', 'T', '√', '✓'];
-    const falses = ['错', '错误', '否', 'false', 'F', '×', '✗'];
-    if (trues.contains(a)) return '对';
-    if (falses.contains(a)) return '错';
+    if (type == 'true_false' || (type.isEmpty && optionCount == 0)) {
+      const trues = ['对', '正确', '是', 'true', 't', '√', '✓'];
+      const falses = ['错', '错误', '否', 'false', 'f', '×', '✗'];
+      final lower = a.toLowerCase();
+      if (trues.contains(lower)) return '对';
+      if (falses.contains(lower)) return '错';
+    }
     if (optionCount == 0) return a;
     final parts = a
         .toUpperCase()
@@ -1547,7 +1569,23 @@ class TemplateImportService {
       final doc = XmlDocument.parse(
           _decode(_readArchiveBytes(shared, _maxZipXmlBytes)));
       for (final si in doc.findAllElements('si')) {
-        sharedList.add(si.findAllElements('t').map((e) => e.innerText).join());
+        // 忽略 Excel 日文/中文输入法注音节点 <rPh>，避免把拼音/假名拼进正文
+        final sb = StringBuffer();
+        for (final node in si.descendants.whereType<XmlElement>()) {
+          if (node.name.local != 't') continue;
+          var inRph = false;
+          XmlNode? p = node.parent;
+          while (p is XmlElement) {
+            if (p.name.local == 'rPh') {
+              inRph = true;
+              break;
+            }
+            if (identical(p, si)) break;
+            p = p.parent;
+          }
+          if (!inRph) sb.write(node.innerText);
+        }
+        sharedList.add(sb.toString());
       }
     }
     if (sheet == null) return const [];
@@ -1564,6 +1602,11 @@ class TemplateImportService {
         String value = '';
         if (type == 'inlineStr') {
           value = c.findAllElements('t').map((e) => e.innerText).join();
+        } else if (type == 'b') {
+          final v = c.findElements('v').isEmpty
+              ? ''
+              : c.findElements('v').first.innerText.trim();
+          value = v == '1' ? 'TRUE' : (v == '0' ? 'FALSE' : v);
         } else if (type == 's') {
           final v = c.findElements('v').isEmpty
               ? ''

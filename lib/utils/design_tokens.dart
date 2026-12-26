@@ -1,4 +1,9 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 // 猫卷设计令牌「Mao Des 2.0 · 精密暗色」
 //
@@ -226,8 +231,9 @@ class MaoWorkbench {
   /// 书架与主区之间的槽宽
   static const double gap = 32;
 
-  /// 宽屏主区断点（低于此值书架/主区上下堆叠）
-  static const double stackBreakpoint = 1180;
+  /// 宽屏主区断点（低于此值书架/主区上下堆叠；扣除左右 2×24dp 留白后，
+  /// 850 对应窗口 ≥ 900dp 即进入左右并排，覆盖半屏桌面与平板横屏）
+  static const double stackBreakpoint = 850;
 }
 
 /// 12 栏模块化网格：瑞士国际主义的地基。
@@ -313,6 +319,9 @@ class MaoScrim {
   /// 互动式引导遮罩（约 70% 黑，明暗主题通用：暗色下四周沉到近纯黑，
   /// 高亮洞成为屏幕上唯一亮着的地方）
   static const Color guide = Color(0xB3000000);
+
+  /// 模态弹层/对话框/侧边抽屉统一压暗遮罩（约 42% 黑）
+  static const Color modal = Color(0x6B000000);
 }
 
 /// 层次模型：瑞士版式**只用平涂与细线**——没有阴影、没有渐变。
@@ -386,6 +395,9 @@ class MaoMotion {
 
   /// L0 直接反馈：按压、悬停、印章压实。手指下的回应必须几乎无延迟。
   static const Duration tap = Duration(milliseconds: 80);
+
+  /// 桌面悬停反馈：严格落在 90–120ms 区间，仅用于颜色/透明度/描边过渡。
+  static const Duration hover = Duration(milliseconds: 100);
 
   /// L1 状态变化：颜色、描边、开关、选中态、勾叉印记。
   static const Duration stateChange = Duration(milliseconds: 130);
@@ -472,8 +484,22 @@ class MaoMotion {
   /// 游标制动：快启长刹、零过冲，用于游标滑块/Tab/数字滚停（Mao Motion 3.0）
   static const Curve vernierCurve = Cubic(0.16, 1.00, 0.30, 1.00);
 
+  /// L0 按压回弹：松手用比按下更柔和的指数衰减尾段（iOS/ColorOS 指尖释放手感）
+  static const Duration pressRelease = Duration(milliseconds: 220);
+
+  /// 底部弹层进出场（非对称：进场舒展、出场利落）
+  static const Duration sheetEnter = Duration(milliseconds: 300);
+  static const Duration sheetExit = Duration(milliseconds: 170);
+
+  /// 对话框进出场
+  static const Duration dialogEnter = Duration(milliseconds: 240);
+  static const Duration dialogExit = Duration(milliseconds: 140);
+
   /// 落墨揭露：稳健推进、利落收尾，用于发丝线/红边/页面叠层（Mao Motion 3.0）
   static const Curve inkCurve = Cubic(0.22, 1.00, 0.36, 1.00);
+
+  /// 丝滑减速曲线（Mao Motion 4.2）：软化起速避免首帧掉帧瞬移感，零过冲、长刹丝滑。
+  static const Curve fluidOut = Cubic(0.28, 0.94, 0.42, 1.00);
 
   /// 标准曲线：进入/落定（L0~L2 默认）
   static const Curve standard = inkCurve;
@@ -500,4 +526,94 @@ class MaoMotion {
   /// 尊重系统「减弱动态效果」：开启时返回零时长（照常 setState，只是不演）
   static Duration effective(BuildContext context, Duration duration) =>
       reduced(context) ? Duration.zero : duration;
+}
+
+/// 真实弹簧物理预设（Mao Motion 4.0）：
+/// 供跟手拖拽回弹、卡片松手落定等连续手势驱动使用，模拟 iOS / ColorOS 惯性阻尼手感。
+class MaoSpring {
+  const MaoSpring._();
+
+  /// 利落回弹：高频快稳（阻尼略低于临界但不明显晃动），用于按钮/卡片归位
+  static const SpringDescription snappy =
+      SpringDescription(mass: 1, stiffness: 520, damping: 32);
+
+  /// 丝滑跟手：标准页面/弹层阻尼
+  static const SpringDescription fluid =
+      SpringDescription(mass: 1, stiffness: 360, damping: 27);
+
+  /// 舒缓落定：大面积容器与沉降
+  static const SpringDescription gentle =
+      SpringDescription(mass: 1, stiffness: 260, damping: 25);
+
+  /// 敏捷响应：Tab / 游标 / 拖拽越界回弹
+  static const SpringDescription responsive =
+      SpringDescription(mass: 1, stiffness: 440, damping: 29);
+}
+
+/// 统一触感反馈（仅 iOS / Android 生效，桌面端与测试环境安全静默）。
+class MaoHaptics {
+  const MaoHaptics._();
+
+  static bool get _supported =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+
+  static void selection() {
+    if (!_supported) return;
+    try {
+      HapticFeedback.selectionClick();
+    } catch (_) {}
+  }
+
+  static void light() {
+    if (!_supported) return;
+    try {
+      HapticFeedback.lightImpact();
+    } catch (_) {}
+  }
+
+  static void medium() {
+    if (!_supported) return;
+    try {
+      HapticFeedback.mediumImpact();
+    } catch (_) {}
+  }
+
+  static void heavy() {
+    if (!_supported) return;
+    try {
+      HapticFeedback.heavyImpact();
+    } catch (_) {}
+  }
+}
+
+/// 全局弹性滚动行为：
+/// 移动端启用 iOS/ColorOS 式无水波/无拉伸伪影的柔和回弹物理；桌面端保持克制 Clamping。
+class MaoScrollBehavior extends MaterialScrollBehavior {
+  const MaoScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+      };
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) {
+    final platform = Theme.of(context).platform;
+    if (platform == TargetPlatform.android || platform == TargetPlatform.iOS) {
+      return const BouncingScrollPhysics(
+        decelerationRate: ScrollDecelerationRate.fast,
+      );
+    }
+    return const ClampingScrollPhysics();
+  }
+
+  @override
+  Widget buildOverscrollIndicator(
+    BuildContext context,
+    Widget child,
+    ScrollableDetails details,
+  ) =>
+      child;
 }

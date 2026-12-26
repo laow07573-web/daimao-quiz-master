@@ -49,18 +49,6 @@ class StatsService {
   /// 假期日跳过不中断不计数，与首页连续打卡口径一致）
   Future<int> getPeriodLongestStreak(String period) async {
     final now = DateTime.now();
-    final int days;
-    switch (period) {
-      case 'week':
-        days = now.weekday;
-        break;
-      case 'month':
-        days = now.day;
-        break;
-      default:
-        days = 3650;
-    }
-    final daily = await _db.getDailyStats(days);
     // 假期冻结：O(1) 日历日区间判定，不再逐日展开成 Set（避免跨年长假占内存或 DST 偏移）
     DateTime? vacStart;
     DateTime? vacEnd;
@@ -81,6 +69,43 @@ class StatsService {
       final d = DateTime(dt.year, dt.month, dt.day);
       return !d.isBefore(vacStart) && !d.isAfter(vacEnd);
     }
+
+    if (period != 'week' && period != 'month') {
+      final active = await _db.getActiveDailyTotals();
+      if (active.isEmpty) return 0;
+      var best = 0;
+      var run = 0;
+      DateTime? prev;
+      for (final entry in active.entries) {
+        final dt = DateTime.tryParse(entry.key);
+        if (dt == null) continue;
+        final d = DateTime(dt.year, dt.month, dt.day);
+        if (inVacation(d)) continue;
+        if (prev != null) {
+          var gap = DateTime(prev.year, prev.month, prev.day + 1);
+          var broken = false;
+          while (gap.isBefore(d)) {
+            if (!inVacation(gap)) {
+              broken = true;
+              break;
+            }
+            gap = DateTime(gap.year, gap.month, gap.day + 1);
+          }
+          if (broken) run = 0;
+        }
+        if (entry.value >= 50) {
+          run++;
+          if (run > best) best = run;
+        } else {
+          run = 0;
+        }
+        prev = d;
+      }
+      return best;
+    }
+
+    final int days = period == 'week' ? now.weekday : now.day;
+    final daily = await _db.getDailyStats(days);
 
     var best = 0;
     var run = 0;

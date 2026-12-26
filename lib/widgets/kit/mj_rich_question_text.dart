@@ -127,12 +127,24 @@ class _QuestionImageBlock extends StatelessWidget {
         tag: _tag,
         child: ClipRRect(
           borderRadius: MaoRadius.cardBorder,
-          child: Image.memory(
-            img.content,
-            fit: BoxFit.contain,
-            width: double.infinity,
-            gaplessPlayback: true,
-            errorBuilder: (_, __, ___) => _missing(ac),
+          child: Builder(
+            builder: (ctx) {
+              final resolvedImg = img!;
+              final targetCacheW = (MediaQuery.sizeOf(ctx).width *
+                      MediaQuery.devicePixelRatioOf(ctx))
+                  .round()
+                  .clamp(480, 1440);
+              final needsResize =
+                  resolvedImg.width <= 0 || resolvedImg.width > targetCacheW;
+              return Image.memory(
+                resolvedImg.content,
+                fit: BoxFit.contain,
+                width: double.infinity,
+                cacheWidth: needsResize ? targetCacheW : null,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _missing(ac),
+              );
+            },
           ),
         ),
       ),

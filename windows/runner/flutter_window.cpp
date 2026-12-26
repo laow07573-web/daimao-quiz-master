@@ -1,5 +1,6 @@
 ﻿#include "flutter_window.h"
 
+#include <cmath>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -33,8 +34,9 @@ void FlutterWindow::CleanupPenHook() {
   if (g_flutter_window == this) {
     g_flutter_window = nullptr;
   }
-  // 必须在销毁 flutter_controller_ 之前释放 pen_channel_，避免悬空 BinaryMessenger*。
+  // Release channels before destroying flutter_controller_ to avoid dangling BinaryMessenger*.
   pen_channel_.reset();
+  window_channel_.reset();
 }
 
 bool FlutterWindow::OnCreate() {
@@ -58,6 +60,12 @@ bool FlutterWindow::OnCreate() {
   pen_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "flashcard/pen",
       &flutter::StandardMethodCodec::GetInstance());
+
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "flashcard/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  SetupWindowChannel();
 
   // 笔的事件（WM_POINTER）只会送到落点所在的窗口，也就是 Flutter 的视图
   // 子窗口，而不是顶层窗口。这里把子窗口原来的窗口过程换成自己的，旁听笔压
@@ -95,6 +103,58 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::SetupWindowChannel() {
+  if (!window_channel_) {
+    return;
+  }
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "setTheme") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (!args) {
+            result->Error("INVALID_ARGS", "Expected map arguments");
+            return;
+          }
+          auto get_bool = [&](const char* key, bool fallback) {
+            auto it = args->find(flutter::EncodableValue(key));
+            if (it != args->end()) {
+              if (const auto* v = std::get_if<bool>(&it->second)) {
+                return *v;
+              }
+            }
+            return fallback;
+          };
+          auto get_color = [&](const char* key, COLORREF fallback) -> COLORREF {
+            auto it = args->find(flutter::EncodableValue(key));
+            if (it != args->end()) {
+              int rgb = 0;
+              if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+                rgb = *v32;
+              } else if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+                rgb = static_cast<int>(*v64);
+              } else {
+                return fallback;
+              }
+              return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            }
+            return fallback;
+          };
+          const bool is_dark = get_bool("isDark", false);
+          const COLORREF caption = get_color("captionRgb", RGB(242, 239, 233));
+          const COLORREF text = get_color("textRgb", RGB(17, 17, 17));
+          const COLORREF border = get_color("borderRgb", RGB(214, 211, 204));
+          const COLORREF bg = get_color("bgRgb", caption);
+          ApplyWindowTheme(is_dark, caption, text, border, bg);
+          result->Success();
+          return;
+        }
+        result->NotImplemented();
+      });
+}
+
 void FlutterWindow::SendPenPressure(double pressure) {
   if (!pen_channel_) {
     return;
@@ -103,7 +163,39 @@ void FlutterWindow::SendPenPressure(double pressure) {
       "pressure", std::make_unique<flutter::EncodableValue>(pressure));
 }
 
+void FlutterWindow::SendPenUp() {
+  if (!pen_channel_) {
+    return;
+  }
+  pen_channel_->InvokeMethod("penUp", nullptr);
+}
+
+void FlutterWindow::SendPenEraser(bool active) {
+  if (!pen_channel_) {
+    return;
+  }
+  pen_channel_->InvokeMethod(
+      "eraser", std::make_unique<flutter::EncodableValue>(active));
+}
+
 void FlutterWindow::OnPenMessage(UINT const message, WPARAM const wparam) {
+  if (message == WM_POINTERUP || message == WM_POINTERLEAVE ||
+      message == WM_POINTERCAPTURECHANGED) {
+    const UINT32 pointer_id = GET_POINTERID_WPARAM(wparam);
+    POINTER_INPUT_TYPE pointer_type = PT_POINTER;
+    const bool is_pen =
+        GetPointerType(pointer_id, &pointer_type) && pointer_type == PT_PEN;
+    const bool had_active_pen =
+        last_pen_pressure_ >= 0.0 || last_pen_eraser_;
+    if (is_pen ||
+        ((message == WM_POINTERCAPTURECHANGED || message == WM_POINTERLEAVE) &&
+         had_active_pen)) {
+      last_pen_pressure_ = -1.0;
+      last_pen_eraser_ = false;
+      SendPenUp();
+    }
+    return;
+  }
   if (message != WM_POINTERDOWN && message != WM_POINTERUPDATE) {
     return;
   }
@@ -116,8 +208,13 @@ void FlutterWindow::OnPenMessage(UINT const message, WPARAM const wparam) {
   if (!GetPointerPenInfo(pointer_id, &pen_info)) {
     return;
   }
-  // 仅当笔尖真实接触板面且驱动报告有效压感时上报，避免悬停 120–240Hz 推送 0.0
-  // 造成 MethodChannel 洪泛并覆盖 1 秒内的鼠标落笔压感。
+  // Report eraser/inverted flag transitions even before nib contacts surface.
+  const bool is_eraser =
+      (pen_info.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
+  if (is_eraser != last_pen_eraser_) {
+    last_pen_eraser_ = is_eraser;
+    SendPenEraser(is_eraser);
+  }
   if ((pen_info.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) == 0) {
     return;
   }
@@ -130,6 +227,12 @@ void FlutterWindow::OnPenMessage(UINT const message, WPARAM const wparam) {
   } else if (pressure > 1.0) {
     pressure = 1.0;
   }
+  // Delta-throttle unchanged pressure updates to reduce MethodChannel traffic.
+  if (message == WM_POINTERUPDATE && last_pen_pressure_ >= 0.0 &&
+      std::fabs(pressure - last_pen_pressure_) < 0.004) {
+    return;
+  }
+  last_pen_pressure_ = pressure;
   SendPenPressure(pressure);
 }
 
@@ -160,6 +263,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_APPCOMMAND:
+      if (GET_APPCOMMAND_LPARAM(lparam) == APPCOMMAND_BROWSER_BACKWARD &&
+          window_channel_) {
+        window_channel_->InvokeMethod("navigateBack", nullptr);
+        return TRUE;
+      }
+      break;
     case WM_FONTCHANGE:
       if (flutter_controller_ && flutter_controller_->engine()) {
         flutter_controller_->engine()->ReloadSystemFonts();

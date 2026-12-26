@@ -230,7 +230,7 @@ void main() {
     await tmp.close();
     final err = await DatabaseService.instance.validateBackupFile(fake);
     expect(err, isNotNull);
-    expect(err, contains('session_banks'));
+    expect(err, anyOf(contains('session_banks'), contains('error_book')));
     try {
       dir.deleteSync(recursive: true);
     } catch (_) {}

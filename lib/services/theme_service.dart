@@ -640,9 +640,74 @@ class ThemeService extends ChangeNotifier {
         TargetPlatform.linux: _MaoPageTransitionsBuilder(),
       }),
 
-      // ---- 水波反馈颜色 ----
-      splashColor: c.accent.withOpacity(0.10),
-      highlightColor: c.accent.withOpacity(0.06),
+      // ---- 开关 / 勾选：iOS / ColorOS 式清脆对比与 1px 描边 ----
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) return c.textTertiary;
+          if (states.contains(WidgetState.selected)) return c.onAccent;
+          return c.textSecondary;
+        }),
+        trackColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) return c.surfaceAlt;
+          if (states.contains(WidgetState.selected)) return c.accent;
+          return c.surfaceAlt;
+        }),
+        trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return Colors.transparent;
+          return c.border;
+        }),
+        trackOutlineWidth: const WidgetStatePropertyAll(MaoLine.width),
+      ),
+      checkboxTheme: CheckboxThemeData(
+        fillColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return c.accent;
+          return Colors.transparent;
+        }),
+        checkColor: WidgetStatePropertyAll(c.onAccent),
+        side: BorderSide(color: c.border, width: 1.2),
+        shape: RoundedRectangleBorder(borderRadius: chipRadius),
+      ),
+
+      // ---- 水波 / 悬停 / 聚焦反馈颜色（柔化触控 sheen，清晰键盘聚焦态） ----
+      splashColor: c.accent.withOpacity(0.06),
+      highlightColor: c.accent.withOpacity(0.035),
+      hoverColor: c.textPrimary.withOpacity(0.045),
+      focusColor: c.accent.withOpacity(0.10),
+      scrollbarTheme: ScrollbarThemeData(
+        radius: Radius.circular(c.isTelemetry ? 999 : 0),
+        thickness: WidgetStateProperty.resolveWith((s) =>
+            (s.contains(WidgetState.hovered) || s.contains(WidgetState.dragged))
+                ? 8.0
+                : 6.0),
+        thumbColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.dragged)
+                ? c.textSecondary
+                : (s.contains(WidgetState.hovered)
+                    ? c.textTertiary
+                    : c.border)),
+        trackColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.hovered)
+                ? c.surfaceAlt.withOpacity(0.45)
+                : Colors.transparent),
+        trackBorderColor: const WidgetStatePropertyAll(Colors.transparent),
+        interactive: true,
+        crossAxisMargin: 2,
+        mainAxisMargin: 2,
+      ),
+      tooltipTheme: TooltipThemeData(
+        waitDuration: const Duration(milliseconds: 420),
+        showDuration: const Duration(milliseconds: 1600),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        textStyle: MaoType.captionStyle.copyWith(
+          fontFamily: 'MiSans',
+          color: c.textPrimary,
+        ),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: chipRadius,
+          border: Border.all(color: c.border, width: MaoLine.width),
+        ),
+      ),
       // InkSparkle 的粒子水波与「发丝线 + 明度分层」的精密语言冲突，
       // 归一到 InkSplash：一层安静的圆形水波即可。
       splashFactory: InkSplash.splashFactory,
@@ -712,18 +777,6 @@ class MaoExitCurve extends Curve {
 class _MaoPageTransitionsBuilder extends PageTransitionsBuilder {
   const _MaoPageTransitionsBuilder();
 
-  /// Flutter 页面路由（MaterialRouteTransitionMixin）固定的转场窗口。
-  /// SDK 未导出该常量；[MaoMotion.nestedPage] 与它取同值（300ms），
-  /// 所以整窗即运动窗，不需要再拿 Interval 去截。
-  static const Duration _routeWindow = MaoMotion.nestedPage;
-
-  /// 进入位移：0.035 屏（落纸稳停，不做整屏横推）。
-  static const Offset _enterOffset = Offset(0, 0.035);
-
-  /// 动作窗口占整窗比例：前 ~68% 以落墨曲线完成位移与落定，
-  /// 尾段彻底稳停——点开二级页立刻可读。
-  static const Interval _window = Interval(0, 0.68, curve: MaoMotion.inkCurve);
-
   @override
   Widget buildTransitions<T>(
     PageRoute<T> route,
@@ -735,29 +788,184 @@ class _MaoPageTransitionsBuilder extends PageTransitionsBuilder {
     // 尊重系统「减弱动态效果」：直接落位，不演转场
     if (MaoMotion.reduced(context)) return child;
 
-    // 用无状态 CurveTween 替代每帧新建 CurvedAnimation，避免向 route.animation 泄漏状态监听。
-    // 注意：MaoExitCurve 本身已针对 t 从 1→0 的退场方向设计，绝不能再调用 .flipped
-    // （否则前 ~178ms 全部冻结在 1.0，随后突然消失）。
-    final isReverse = animation.status == AnimationStatus.reverse;
-    final enterCurve = isReverse
-        ? MaoExitCurve(
-            window: _routeWindow,
-            motion: MaoMotion.exit,
-            curve: MaoMotion.exitCurve,
-          )
-        : _window;
-    final enterOpacity = animation.drive(CurveTween(curve: enterCurve));
-    final enterPosition = animation.drive(
-      Tween<Offset>(begin: _enterOffset, end: Offset.zero)
-          .chain(CurveTween(curve: enterCurve)),
-    );
+    final platform = Theme.of(context).platform;
+    final isDesktop = platform == TargetPlatform.windows ||
+        platform == TargetPlatform.macOS ||
+        platform == TargetPlatform.linux;
+    final isWide = isDesktop || MediaQuery.sizeOf(context).width >= 840;
 
-    // 不再在过渡首尾动态切换 Stack/裸 child（会触发整页 GlobalKey 重挂掉帧）。
-    return FadeTransition(
-      opacity: enterOpacity,
+    return _MaoRouteTransition(
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      isDesktop: isDesktop,
+      isWide: isWide,
+      child: child,
+    );
+  }
+}
+
+class _MaoRouteTransition extends StatefulWidget {
+  const _MaoRouteTransition({
+    required this.animation,
+    required this.secondaryAnimation,
+    required this.isDesktop,
+    required this.isWide,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Animation<double> secondaryAnimation;
+  final bool isDesktop;
+  final bool isWide;
+  final Widget child;
+
+  @override
+  State<_MaoRouteTransition> createState() => _MaoRouteTransitionState();
+}
+
+class _MaoRouteTransitionState extends State<_MaoRouteTransition> {
+  /// 与 Flutter MaterialPageRoute 默认 300ms 过渡窗口严格对齐，消除末尾不可见死等。
+  static const Duration _routeWindow = Duration(milliseconds: 300);
+  static const Duration _popMotion = Duration(milliseconds: 165);
+
+  /// 移动端双层平行视差位姿。
+  static const Offset _mobileEnterOffset = Offset(0.16, 0);
+  static const Offset _mobileExitParallax = Offset(-0.065, 0);
+
+  static final CurveTween _enterMotionTween =
+      CurveTween(curve: MaoMotion.fluidOut);
+  static final CurveTween _enterFadeTween =
+      CurveTween(curve: const Interval(0.0, 0.35, curve: Curves.easeOut));
+  static final CurveTween _popExitTween = CurveTween(
+    curve: MaoExitCurve(
+      window: _routeWindow,
+      motion: _popMotion,
+      curve: MaoMotion.exitCurve,
+    ),
+  );
+  static final CurveTween _parallaxTween = CurveTween(curve: MaoMotion.fluidOut);
+  static final CurveTween _parallaxReverseTween =
+      CurveTween(curve: MaoMotion.fluidOut.flipped);
+  static const Animation<double> _unitScale = AlwaysStoppedAnimation<double>(1.0);
+
+  late bool _isReverse;
+  late bool _bgIsReverse;
+  late Animation<double> _enterOpacity;
+  late Animation<Offset> _enterPosition;
+  late Animation<Offset> _bgPosition;
+
+  @override
+  void initState() {
+    super.initState();
+    _isReverse = widget.animation.status == AnimationStatus.reverse;
+    _bgIsReverse = widget.secondaryAnimation.status == AnimationStatus.reverse;
+    _attachListeners(widget.animation, widget.secondaryAnimation);
+    _rebuildAnimations();
+  }
+
+  void _attachListeners(Animation<double> anim, Animation<double> secondary) {
+    anim.addStatusListener(_onStatusChanged);
+    secondary.addStatusListener(_onBgStatusChanged);
+  }
+
+  void _detachListeners(Animation<double> anim, Animation<double> secondary) {
+    anim.removeStatusListener(_onStatusChanged);
+    secondary.removeStatusListener(_onBgStatusChanged);
+  }
+
+  void _onStatusChanged(AnimationStatus status) {
+    final next = status == AnimationStatus.reverse;
+    if (next == _isReverse || !mounted) return;
+    setState(() {
+      _isReverse = next;
+      _rebuildEnterAnimations();
+    });
+  }
+
+  void _onBgStatusChanged(AnimationStatus status) {
+    final next = status == AnimationStatus.reverse;
+    if (next == _bgIsReverse || !mounted) return;
+    setState(() {
+      _bgIsReverse = next;
+      _rebuildBgAnimations();
+    });
+  }
+
+  void _rebuildEnterAnimations() {
+    final motionTween = _isReverse ? _popExitTween : _enterMotionTween;
+    _enterOpacity = widget.animation.drive(
+      _isReverse ? _popExitTween : _enterFadeTween,
+    );
+    _enterPosition = widget.animation.drive(
+      Tween<Offset>(
+        begin: widget.isDesktop
+            ? const Offset(0, 0.018)
+            : (widget.isWide ? const Offset(0, 0.022) : _mobileEnterOffset),
+        end: Offset.zero,
+      ).chain(motionTween),
+    );
+  }
+
+  void _rebuildBgAnimations() {
+    final bgTween = _bgIsReverse ? _parallaxReverseTween : _parallaxTween;
+    _bgPosition = widget.secondaryAnimation.drive(
+      Tween<Offset>(
+        begin: Offset.zero,
+        end: widget.isWide ? Offset.zero : _mobileExitParallax,
+      ).chain(bgTween),
+    );
+  }
+
+  void _rebuildAnimations() {
+    _rebuildEnterAnimations();
+    _rebuildBgAnimations();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MaoRouteTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final animChanged = oldWidget.animation != widget.animation;
+    final bgChanged = oldWidget.secondaryAnimation != widget.secondaryAnimation;
+    if (animChanged || bgChanged) {
+      _detachListeners(oldWidget.animation, oldWidget.secondaryAnimation);
+      _attachListeners(widget.animation, widget.secondaryAnimation);
+      _isReverse = widget.animation.status == AnimationStatus.reverse;
+      _bgIsReverse = widget.secondaryAnimation.status == AnimationStatus.reverse;
+    }
+    if (animChanged ||
+        bgChanged ||
+        oldWidget.isDesktop != widget.isDesktop ||
+        oldWidget.isWide != widget.isWide) {
+      _rebuildAnimations();
+    }
+  }
+
+  @override
+  void dispose() {
+    _detachListeners(widget.animation, widget.secondaryAnimation);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // 始终保持同一组件树结构，避免过渡首尾重挂触发整页 GlobalKey 掉帧。
+    // ScaleTransition 统一使用恒定 1.0 避免 Skia 逐帧缩放重栅格化，同时保留树契约。
+    return ClipRect(
       child: SlideTransition(
-        position: enterPosition,
-        child: child,
+        position: _bgPosition,
+        child: ScaleTransition(
+          scale: _unitScale,
+          child: FadeTransition(
+            opacity: _enterOpacity,
+            child: SlideTransition(
+              position: _enterPosition,
+              child: ScaleTransition(
+                scale: _unitScale,
+                child: widget.child,
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

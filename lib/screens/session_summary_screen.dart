@@ -12,7 +12,6 @@ import '../widgets/kit/mj_kit.dart';
 import '../widgets/ai_response_widget.dart';
 import '../widgets/quiz/question_note_drawer.dart';
 import '../utils/responsive.dart';
-import '../utils/subjective_grader.dart';
 import 'quiz_screen.dart';
 
 class SessionSummaryScreen extends StatefulWidget {
@@ -43,7 +42,7 @@ class _SessionSummaryScreenState extends State<SessionSummaryScreen>
     super.initState();
     _entranceCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 360),
+      duration: const Duration(milliseconds: 440),
     );
     final appState = context.read<AppState>();
     final hasPendingDeferred = appState.pendingDeferredMultimodalCount > 0;
@@ -62,26 +61,35 @@ class _SessionSummaryScreenState extends State<SessionSummaryScreen>
 
   Future<void> _bootstrapSummaryFlow() async {
     final appState = context.read<AppState>();
-    if (appState.pendingDeferredMultimodalCount > 0) {
-      final updated = await appState.processDeferredMultimodalGrades(
-        _session,
-        onProgress: (s) {
-          if (mounted) setState(() => _session = s);
-        },
-      );
-      if (!mounted) return;
-      setState(() => _session = updated);
-    }
-    if (!appState.settings.isConfigured) {
+    try {
+      if (appState.pendingDeferredMultimodalCount > 0) {
+        final updated = await appState.processDeferredMultimodalGrades(
+          _session,
+          onProgress: (s) {
+            if (mounted) setState(() => _session = s);
+          },
+        );
+        if (!mounted) return;
+        setState(() => _session = updated);
+      }
+      if (!appState.settings.isConfigured) {
+        if (mounted) {
+          setState(() {
+            _summaryText = '请先在设置中配置 API Key 后再生成小结。';
+            _loading = false;
+          });
+        }
+        return;
+      }
+      await _generateSummary();
+    } catch (e) {
       if (mounted) {
         setState(() {
-          _summaryText = '请先在设置中配置 API Key 后再生成小结。';
+          _summaryText = '结算处理遇到异常：$e';
           _loading = false;
         });
       }
-      return;
     }
-    await _generateSummary();
   }
 
   @override
@@ -92,6 +100,7 @@ class _SessionSummaryScreenState extends State<SessionSummaryScreen>
       if (MaoMotion.reduced(context)) {
         _entranceCtrl.value = 1.0;
       } else {
+        MaoHaptics.medium();
         _entranceCtrl.forward();
       }
     }
@@ -155,9 +164,9 @@ class _SessionSummaryScreenState extends State<SessionSummaryScreen>
         title: const Text('刷题小结'),
         automaticallyImplyLeading: false,
       ),
-      // 平板适配：内容限宽居中（手机无影响）；P3-① 顶部对齐，避免整页
-      // 垂直居中导致顶部大块空白
+      // 与 QuizScreen 同宽对齐（920dp）；顶部对齐避免整页垂直居中产生大块空白
       body: ResponsivePage(
+        maxWidth: isWideLayout(context) ? 920 : 0,
         alignTop: true,
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
@@ -373,34 +382,66 @@ class _SessionSummaryScreenState extends State<SessionSummaryScreen>
 
               const SizedBox(height: 24),
 
-              // 返回首页按钮
-              MJButton(
-                label: '返回首页',
-                expand: true,
-                onPressed: () {
-                  Navigator.of(context).popUntil((route) => route.isFirst);
-                },
-              ),
-              const SizedBox(height: MaoSpace.xs),
-              MJButton(
-                label: '再来一轮',
-                kind: MJButtonKind.secondary,
-                expand: true,
-                onPressed: () async {
-                  if (_restarting) return;
-                  _restarting = true;
-                  try {
-                    final appState = context.read<AppState>();
-                    final nav = Navigator.of(context);
-                    await appState.startQuiz();
-                    if (appState.quizQuestions.isEmpty) return;
-                    if (!mounted) return;
-                    nav.pushReplacement(
-                      MaterialPageRoute(builder: (_) => const QuizScreen()),
+              // 操作按钮：宽屏并排，窄屏上下堆叠
+              LayoutBuilder(
+                builder: (context, c) {
+                  final homeBtn = MJButton(
+                    label: '返回首页',
+                    expand: true,
+                    onPressed: () {
+                      Navigator.of(context).popUntil((route) => route.isFirst);
+                    },
+                  );
+                  final againBtn = MJButton(
+                    label: '再来一轮',
+                    kind: MJButtonKind.secondary,
+                    expand: true,
+                    onPressed: () async {
+                      if (_restarting) return;
+                      _restarting = true;
+                      try {
+                        final appState = context.read<AppState>();
+                        final nav = Navigator.of(context);
+                        final sessionBankIds = _session.bankIds
+                            .split(',')
+                            .map((s) => int.tryParse(s.trim()))
+                            .whereType<int>()
+                            .toList();
+                        final started = await appState.startQuiz(
+                          bankIds:
+                              sessionBankIds.isNotEmpty ? sessionBankIds : null,
+                        );
+                        if (!started ||
+                            appState.currentSession == null ||
+                            appState.quizQuestions.isEmpty) {
+                          return;
+                        }
+                        if (!mounted) return;
+                        nav.pushReplacement(
+                          MaterialPageRoute(builder: (_) => const QuizScreen()),
+                        );
+                      } finally {
+                        _restarting = false;
+                      }
+                    },
+                  );
+                  if (c.maxWidth >= 560) {
+                    return Row(
+                      children: [
+                        Expanded(child: againBtn),
+                        const SizedBox(width: MaoSpace.sm),
+                        Expanded(child: homeBtn),
+                      ],
                     );
-                  } finally {
-                    _restarting = false;
                   }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      homeBtn,
+                      const SizedBox(height: MaoSpace.xs),
+                      againBtn,
+                    ],
+                  );
                 },
               ),
             ],
@@ -510,7 +551,8 @@ class _SubjectiveGradesReviewSection extends StatelessWidget {
     final graded = <({int index, String title, SubjectiveAiGradeState state})>[];
     for (var i = 0; i < appState.quizQuestions.length; i++) {
       final q = appState.quizQuestions[i];
-      if (!SubjectiveGrader.isSubjectiveType(q.questionType)) continue;
+      // 跳过已在多模态卡片区渲染的题目，但保留复杂 calc 的后台 AI 精批结果
+      if (appState.multimodalContextFor(q.id) != null) continue;
       final g = appState.subjectiveGradeFor(q.id);
       if (g != null) {
         graded.add((index: i + 1, title: q.title, state: g));
@@ -620,14 +662,20 @@ class _MultimodalGradesSummarySection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final appState = context.watch<AppState>();
-    final items = appState.multimodalSessionContexts;
+    final (items, active, done, total) = context.select<
+        AppState,
+        (List<MultimodalAnswerContext>, bool, int, int)>(
+      (s) => (
+        s.multimodalSessionContexts,
+        s.deferredGradingActive,
+        s.deferredGradingDone,
+        s.deferredGradingTotal,
+      ),
+    );
     if (items.isEmpty) return const SizedBox.shrink();
+    final appState = context.read<AppState>();
 
     final ac = AppThemeColors.of(context);
-    final active = appState.deferredGradingActive;
-    final done = appState.deferredGradingDone;
-    final total = appState.deferredGradingTotal;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
@@ -719,7 +767,7 @@ class _MultimodalGradesSummarySection extends StatelessWidget {
         if (file.existsSync()) ...[
           const SizedBox(height: 6),
           GestureDetector(
-            onTap: () => showDialog<void>(
+            onTap: () => showMaoDialog<void>(
               context: context,
               builder: (ctx) => Dialog(
                 backgroundColor: Colors.black,
@@ -746,7 +794,14 @@ class _MultimodalGradesSummarySection extends StatelessWidget {
               borderRadius: BorderRadius.circular(MaoRadius.small),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 130),
-                child: Image.file(file, fit: BoxFit.contain),
+                child: Image.file(
+                  file,
+                  fit: BoxFit.contain,
+                  cacheWidth: (MediaQuery.sizeOf(context).width *
+                          MediaQuery.devicePixelRatioOf(context))
+                      .round()
+                      .clamp(480, 1280),
+                ),
               ),
             ),
           ),
@@ -793,16 +848,18 @@ class _MultimodalGradesSummarySection extends StatelessWidget {
                   dense: true,
                   label: rating == r ? '✓ $label' : label,
                   selected: rating == r,
-                  onTap: () async {
-                    final updated =
-                        await appState.overrideDeferredMultimodalRating(
-                      session,
-                      item.question,
-                      r,
-                      ok,
-                    );
-                    onSessionUpdated(updated);
-                  },
+                  onTap: appState.isOverridingMultimodal(item.questionId)
+                      ? null
+                      : () async {
+                          final updated =
+                              await appState.overrideDeferredMultimodalRating(
+                            session,
+                            item.question,
+                            r,
+                            ok,
+                          );
+                          onSessionUpdated(updated);
+                        },
                 ),
               TextButton.icon(
                 icon: const Icon(Icons.note_add_outlined, size: 15),

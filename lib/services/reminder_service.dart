@@ -270,7 +270,8 @@ class ReminderService {
     final daily = await _db.getDailyStats(1);
     if (daily.isEmpty) return false;
     final last = daily.last;
-    if (last['date'] != dateKeyOf(now)) return false;
+    final d = last['date'];
+    if (d is! DateTime || dateKeyOf(d) != dateKeyOf(now)) return false;
     return ((last['total'] as int?) ?? 0) > 0;
   }
 

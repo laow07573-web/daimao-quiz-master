@@ -99,6 +99,7 @@ class WintabPressure {
   final _WtPacketsGetDart _wtPacketsGet;
   final _WtOpenADart _wtOpenA;
   final _WtCloseDart _wtClose;
+  static _WtGetADart? _wtGetA;
 
   double _last = 0;
   int _lastMs = 0;
@@ -132,8 +133,34 @@ class WintabPressure {
     _lastUpgradeMs = now;
     final hwnd = _foregroundWindowOfThisProcess();
     if (hwnd == 0 || hwnd == _hwnd) return;
-    final newCtx = _wtOpenA(hwnd, _ctx, 1);
-    if (newCtx == nullptr) return;
+    final tempCtx = calloc<Uint8>(_kLogContextBuffer);
+    final actualCtx = calloc<Uint8>(_kLogContextBuffer);
+    Pointer<Void> newCtx = nullptr;
+    try {
+      for (var i = 0; i < _kLogContextBuffer; i++) {
+        tempCtx[i] = _ctx[i];
+      }
+      newCtx = _wtOpenA(hwnd, tempCtx, 1);
+      if (newCtx == nullptr) return;
+      final wtGetA = _wtGetA;
+      if (wtGetA == null || wtGetA(newCtx, actualCtx) == 0) {
+        try {
+          _wtClose(newCtx);
+        } catch (_) {}
+        return;
+      }
+      const desiredPktData = _kPkStatus | _kPkNormalPressure;
+      final actualPktData = actualCtx.cast<Uint32>()[_offPktData ~/ 4];
+      if (actualPktData != desiredPktData) {
+        try {
+          _wtClose(newCtx);
+        } catch (_) {}
+        return;
+      }
+    } finally {
+      calloc.free(tempCtx);
+      calloc.free(actualCtx);
+    }
     try {
       _wtClose(_hctx);
     } catch (_) {}
@@ -180,6 +207,11 @@ class WintabPressure {
     return (raw / maxPressure).clamp(0.0, 1.0).toDouble();
   }
 
+  /// 若当前已有活跃的 Wintab 实例则释放其原生缓冲与上下文（不主动触发探测）。
+  static void disposeIfActive() {
+    _instance?.dispose();
+  }
+
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -204,11 +236,31 @@ class WintabPressure {
       return null;
     }
 
+    final kernel32 = DynamicLibrary.open('kernel32.dll');
+    final getSystemDirectoryW = kernel32.lookupFunction<
+        Uint32 Function(Pointer<Utf16>, Uint32),
+        int Function(Pointer<Utf16>, int)>('GetSystemDirectoryW');
+    final sysBuf = calloc<Uint16>(32768).cast<Utf16>();
+    String? wintabPath;
+    try {
+      final len = getSystemDirectoryW(sysBuf, 32768);
+      if (len > 0 && len < 32768) {
+        final sysDir = sysBuf.toDartString(length: len);
+        wintabPath = '$sysDir\\wintab32.dll';
+      }
+    } finally {
+      calloc.free(sysBuf.cast<Uint16>());
+    }
+    if (wintabPath == null || !File(wintabPath).existsSync()) {
+      _status = '未找到 System32\\wintab32.dll（数位板驱动未安装 Wintab 组件）';
+      return null;
+    }
+
     final DynamicLibrary wintab;
     try {
-      wintab = DynamicLibrary.open('wintab32.dll');
+      wintab = DynamicLibrary.open(wintabPath);
     } catch (_) {
-      _status = '未找到 wintab32.dll（数位板驱动未安装 Wintab 组件）';
+      _status = '无法加载 $wintabPath';
       return null;
     }
 
@@ -220,6 +272,14 @@ class WintabPressure {
         .lookupFunction<_WtPacketsGetNative, _WtPacketsGetDart>('WTPacketsGet');
     final wtClose =
         wintab.lookupFunction<_WtCloseNative, _WtCloseDart>('WTClose');
+    _WtGetADart? wtGetA;
+    try {
+      wtGetA = wintab.lookupFunction<_WtGetANative, _WtGetADart>('WTGetA');
+    } catch (_) {
+      _status = 'wintab32.dll 缺少 WTGetA，放弃以免越界';
+      return null;
+    }
+    _wtGetA = wtGetA;
 
     final user32 = DynamicLibrary.open('user32.dll');
     _getForegroundWindow = user32.lookupFunction<_GetForegroundWindowNative,
@@ -261,7 +321,7 @@ class WintabPressure {
         return null;
       }
 
-      // 改写包字段：只要状态 + 法向压力，绝对模式，100Hz
+      // 改写包字段：只要状态 + 法向压力，绝对模式，100Hz；保留不可变副本供 _upgradeToOwnWindow 使用
       final u32 = ctx.cast<Uint32>();
       const desiredPktData = _kPkStatus | _kPkNormalPressure;
       u32[_offPktRate ~/ 4] = 100;
@@ -269,29 +329,35 @@ class WintabPressure {
       u32[_offPktMode ~/ 4] = 0;
       u32[_offMoveMask ~/ 4] = _kPkNormalPressure;
 
-      hctx = wtOpenA(hwnd, ctx, 1);
+      final openCtx = calloc<Uint8>(_kLogContextBuffer);
+      try {
+        for (var i = 0; i < _kLogContextBuffer; i++) {
+          openCtx[i] = ctx[i];
+        }
+        hctx = wtOpenA(hwnd, openCtx, 1);
+      } finally {
+        calloc.free(openCtx);
+      }
       if (hctx == nullptr) {
         _status = 'WTOpenA 失败（可能无设备或 32/64 位不匹配）';
         return null;
       }
 
-      // 校验驱动实际生效的 lcPktData（防止驱动锁定额外字段导致 WTPacketsGet 越界写）
+      // 严格 fail-closed 校验驱动实际生效的 lcPktData（防止驱动锁定额外字段导致 WTPacketsGet 越界写）
+      final actualCtx = calloc<Uint8>(_kLogContextBuffer);
       try {
-        final wtGetA =
-            wintab.lookupFunction<_WtGetANative, _WtGetADart>('WTGetA');
-        final actualCtx = calloc<Uint8>(_kLogContextBuffer);
-        try {
-          if (wtGetA(hctx, actualCtx) != 0) {
-            final actualPktData = actualCtx.cast<Uint32>()[_offPktData ~/ 4];
-            if (actualPktData != desiredPktData) {
-              _status = '驱动未接受精简包格式（lcPktData=0x${actualPktData.toRadixString(16)}），放弃以免越界';
-              return null;
-            }
-          }
-        } finally {
-          calloc.free(actualCtx);
+        if (wtGetA(hctx, actualCtx) == 0) {
+          _status = 'WTGetA 校验失败，放弃以免越界';
+          return null;
         }
-      } catch (_) {}
+        final actualPktData = actualCtx.cast<Uint32>()[_offPktData ~/ 4];
+        if (actualPktData != desiredPktData) {
+          _status = '驱动未接受精简包格式（lcPktData=0x${actualPktData.toRadixString(16)}），放弃以免越界';
+          return null;
+        }
+      } finally {
+        calloc.free(actualCtx);
+      }
 
       var maxPressure = 1023;
       try {

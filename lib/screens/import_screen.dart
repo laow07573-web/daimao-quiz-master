@@ -370,15 +370,20 @@ class _ImportScreenState extends State<ImportScreen> {
   Widget build(BuildContext context) {
     // v1.0.2 设计审查修复：整页蓝白硬编码 → 主题色（此前切换任意主题都不变）
     final ac = AppThemeColors.of(context);
+    final w = MediaQuery.sizeOf(context).width;
+    final gutter = workbenchPageGutter(context);
+    final maxW = isWideLayout(context)
+        ? 1040.0
+        : (isTablet(context) ? 720.0 : kContentMaxWidth);
+    final titleSpacing = (((w - maxW).clamp(0.0, double.infinity) / 2) +
+            gutter -
+            56.0)
+        .clamp(0.0, double.infinity);
     return Scaffold(
       backgroundColor: ac.background,
       appBar: AppBar(
         title: const Text('导入题库'),
-        titleSpacing:
-            ((MediaQuery.sizeOf(context).width - MaoWorkbench.maxWidth)
-                        .clamp(0.0, double.infinity) /
-                    2) +
-                20,
+        titleSpacing: titleSpacing,
         elevation: 0,
         backgroundColor: ac.navBar,
         foregroundColor: Theme.of(context).appBarTheme.foregroundColor,
@@ -393,10 +398,10 @@ class _ImportScreenState extends State<ImportScreen> {
           // Expanded 里，上方固定内容占满小窗口/手机屏时列表区几乎为 0，
           // 无法滚动查看已选文件名；现在整页可滚动，操作按钮固定在页底。
           return ResponsivePage(
-            maxWidth: MaoWorkbench.maxWidth,
+            maxWidth: maxW,
             alignTop: true,
             child: SingleChildScrollView(
-              padding: const EdgeInsets.all(MaoSpace.md),
+              padding: EdgeInsets.all(gutter),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -413,7 +418,11 @@ class _ImportScreenState extends State<ImportScreen> {
                   // 无条件存在、点了立刻有题可刷、还不依赖 API Key 的入口
                   GuideAnchor(
                     id: GuideAnchorIds.importSample,
-                    child: GestureDetector(
+                    child: MouseRegion(
+                      cursor: isProcessing
+                          ? SystemMouseCursors.basic
+                          : SystemMouseCursors.click,
+                      child: GestureDetector(
                       onTap: isProcessing ? null : _importSample,
                       child: Container(
                         width: double.infinity,
@@ -452,6 +461,7 @@ class _ImportScreenState extends State<ImportScreen> {
                         ),
                       ),
                     ),
+                    ),
                   ),
 
                   const SizedBox(height: 16),
@@ -460,7 +470,11 @@ class _ImportScreenState extends State<ImportScreen> {
                   GuideAnchor(
                     // 引导锚点：AI 解析（选文件）整卡
                     id: GuideAnchorIds.importAi,
-                    child: GestureDetector(
+                    child: MouseRegion(
+                      cursor: isProcessing
+                          ? SystemMouseCursors.basic
+                          : SystemMouseCursors.click,
+                      child: GestureDetector(
                       onTap: isProcessing ? null : _pickFiles,
                       child: Container(
                         width: double.infinity,
@@ -488,6 +502,7 @@ class _ImportScreenState extends State<ImportScreen> {
                           ],
                         ),
                       ),
+                    ),
                     ),
                   ),
 
@@ -810,7 +825,7 @@ class _ImportScreenState extends State<ImportScreen> {
                                     _selectedFiles.where(_isAiDoc).toList();
                                 final hasAi = aiFiles.isNotEmpty;
                                 if (hasAi && !appState.settings.isConfigured) {
-                                  showDialog<void>(
+                                  showMaoDialog<void>(
                                     context: context,
                                     builder: (dlgCtx) => AlertDialog(
                                       title: const Text('需要 API Key'),

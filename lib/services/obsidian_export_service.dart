@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 
 import '../models/question_note.dart';
 import '../utils/cloze_parser.dart';
+import '../utils/draft_image_exporter.dart';
+import '../utils/image_safety.dart';
 import '../utils/question_image_tokens.dart';
 import 'export_storage.dart';
 
@@ -24,6 +26,11 @@ class ObsidianExportService {
 
   static const String vaultRootName = '猫卷笔记库';
 
+  static final RegExp _windowsReservedName = RegExp(
+    r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$',
+    caseSensitive: false,
+  );
+
   /// 将字符串清洗为 Windows/macOS/Android 均安全的文件/目录名。
   static String sanitizeFileName(String raw, {int maxLength = 36}) {
     var clean = raw
@@ -32,43 +39,60 @@ class ObsidianExportService {
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
     clean = clean.replaceAll(RegExp(r'[.\s]+$'), '');
-    if (clean.isEmpty) return '未命名';
     if (clean.length > maxLength) {
       clean = clean.substring(0, maxLength).trim();
+      clean = clean.replaceAll(RegExp(r'[.\s]+$'), '');
+    }
+    if (clean.isEmpty) return '未命名';
+    if (_windowsReservedName.hasMatch(clean)) {
+      clean = '_$clean';
     }
     return clean;
   }
 
   /// 扫描笔记正文中的本地图片链接 `![alt](path)`，重写为 Vault 相对路径
   /// `../../attachments/<name>` 并返回需要打包进 Vault 的附件映射。
+  ///
+  /// 严格限制仅允许导出 `<AppSupport>/note_attachments/` 目录内受信任的合法图片附件
+  /// （防止通过不可信笔记外泄任意本地文件或触发 Windows UNC/SMB 外连）。
   static ({String markdown, Map<String, File> attachments})
-      rewriteLocalImagesForVault(String content, {int questionId = 0}) {
+      rewriteLocalImagesForVault(
+    String content, {
+    int questionId = 0,
+    Directory? allowedAttachmentRoot,
+  }) {
     final attachments = <String, File>{};
+    final usedNames = <String>{};
     final rewritten = content.replaceAllMapped(
       RegExp(r'!\[([^\]]*)\]\(([^)]+)\)'),
       (m) {
         final alt = m.group(1) ?? '';
-        var raw = (m.group(2) ?? '').trim();
+        final raw = (m.group(2) ?? '').trim();
         if (raw.startsWith('http://') ||
             raw.startsWith('https://') ||
             raw.startsWith('../../attachments/')) {
           return m.group(0)!;
         }
-        if (raw.startsWith('file:///') || raw.startsWith('file://')) {
-          try {
-            raw = Uri.parse(raw).toFilePath();
-          } catch (_) {}
-        }
-        final file = File(raw);
-        if (!file.existsSync()) return m.group(0)!;
+        final file = DraftImageExporter.resolveSafeNoteAttachment(
+          raw,
+          allowedRoot: allowedAttachmentRoot,
+        );
+        if (file == null) return m.group(0)!;
         final base = sanitizeFileName(
           p.basenameWithoutExtension(file.path),
           maxLength: 32,
         );
-        final ext = p.extension(file.path).isNotEmpty
-            ? p.extension(file.path).toLowerCase()
-            : '.jpg';
-        final safeName = '${base}_Q$questionId$ext';
+        final extRaw = p.extension(file.path).toLowerCase();
+        final ext =
+            DraftImageExporter.allowedAttachmentExtensions.contains(extRaw)
+                ? extRaw
+                : '.jpg';
+        var safeName = '${base}_Q$questionId$ext';
+        var suffix = 2;
+        while (!usedNames.add(safeName)) {
+          safeName = '${base}_Q${questionId}_$suffix$ext';
+          suffix++;
+        }
         final vaultRelPath = '$vaultRootName/attachments/$safeName';
         attachments[vaultRelPath] = file;
         return '![$alt](../../attachments/$safeName)';
@@ -82,6 +106,7 @@ class ObsidianExportService {
     List<QuestionNoteRecord> notes, {
     DateTime? now,
     Map<String, File>? outAttachments,
+    Directory? allowedAttachmentRoot,
   }) {
     final ts = now ?? DateTime.now();
     final files = <String, String>{};
@@ -122,8 +147,11 @@ class ObsidianExportService {
       noteLinkByQid[qid] = (path: relPath, link: wikiLink);
       bySubject.putIfAbsent(rec.effectiveSubject, () => []).add(rec);
 
-      final rewritten =
-          rewriteLocalImagesForVault(rec.content, questionId: qid);
+      final rewritten = rewriteLocalImagesForVault(
+        rec.content,
+        questionId: qid,
+        allowedAttachmentRoot: allowedAttachmentRoot,
+      );
       if (outAttachments != null) {
         outAttachments.addAll(rewritten.attachments);
       }
@@ -250,11 +278,19 @@ class ObsidianExportService {
   static Future<String> exportAsZip(
     List<QuestionNoteRecord> notes, {
     Directory? targetDir,
+    Directory? allowedAttachmentRoot,
     DateTime? now,
   }) async {
     final ts = now ?? DateTime.now();
+    final rootDir = allowedAttachmentRoot ??
+        await DraftImageExporter.ensureNoteAttachmentsRoot();
     final attachments = <String, File>{};
-    final files = buildVaultFiles(notes, now: ts, outAttachments: attachments);
+    final files = buildVaultFiles(
+      notes,
+      now: ts,
+      outAttachments: attachments,
+      allowedAttachmentRoot: rootDir,
+    );
     final archive = Archive();
     for (final entry in files.entries) {
       final bytes = utf8.encode(entry.value);
@@ -262,6 +298,13 @@ class ObsidianExportService {
     }
     for (final entry in attachments.entries) {
       final bytes = await entry.value.readAsBytes();
+      if (ImageSafety.inspect(
+            bytes,
+            maxBytes: DraftImageExporter.maxAttachmentBytes,
+          ) ==
+          null) {
+        continue;
+      }
       archive.addFile(ArchiveFile(entry.key, bytes.length, bytes));
     }
     final zipBytes = ZipEncoder().encode(archive);
@@ -281,10 +324,18 @@ class ObsidianExportService {
   static Future<String> exportToDirectory(
     List<QuestionNoteRecord> notes,
     Directory parentDir, {
+    Directory? allowedAttachmentRoot,
     DateTime? now,
   }) async {
+    final rootDir = allowedAttachmentRoot ??
+        await DraftImageExporter.ensureNoteAttachmentsRoot();
     final attachments = <String, File>{};
-    final files = buildVaultFiles(notes, now: now, outAttachments: attachments);
+    final files = buildVaultFiles(
+      notes,
+      now: now,
+      outAttachments: attachments,
+      allowedAttachmentRoot: rootDir,
+    );
     for (final entry in files.entries) {
       final segments = entry.key.split('/');
       final fullPath = p.joinAll([parentDir.path, ...segments]);
@@ -295,13 +346,21 @@ class ObsidianExportService {
       await file.writeAsString(entry.value, flush: true);
     }
     for (final entry in attachments.entries) {
+      final bytes = await entry.value.readAsBytes();
+      if (ImageSafety.inspect(
+            bytes,
+            maxBytes: DraftImageExporter.maxAttachmentBytes,
+          ) ==
+          null) {
+        continue;
+      }
       final segments = entry.key.split('/');
       final fullPath = p.joinAll([parentDir.path, ...segments]);
       final dest = File(fullPath);
       if (!dest.parent.existsSync()) {
         dest.parent.createSync(recursive: true);
       }
-      await entry.value.copy(dest.path);
+      await dest.writeAsBytes(bytes, flush: true);
     }
     return p.join(parentDir.path, vaultRootName);
   }

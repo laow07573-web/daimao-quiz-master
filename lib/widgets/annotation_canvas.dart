@@ -1,4 +1,5 @@
 import '../services/theme_service.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../models/ink_annotation.dart';
@@ -33,11 +34,33 @@ class AnnotationCanvas extends StatefulWidget {
 }
 
 class _AnnotationCanvasState extends State<AnnotationCanvas> {
+  // 当前追踪的指针 ID 与落笔时的工具（防止多指误触撕裂笔迹，也防书写中切工具导致同指针立即擦除）
+  int? _activePointer;
+  AnnoTool? _activeTool;
+  // 手写笔防误触（掌压抑制）与倒置/Windows Ink 橡皮端临时擦除
+  bool _stylusDown = false;
+  int _lastStylusMs = 0;
+  bool _tempEraser = false;
   // 选择工具的按下锚点 / 拖动参考点（画布局部坐标）
   Offset? _selectAnchor;
   Offset _lastSelectPos = Offset.zero;
 
   AnnotationController get c => widget.controller;
+
+  @override
+  void didUpdateWidget(covariant AnnotationCanvas oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.interactive && !widget.interactive) {
+      if (_activePointer != null || _selectAnchor != null) {
+        c.cancelStroke();
+        _activePointer = null;
+        _activeTool = null;
+        _selectAnchor = null;
+      }
+      _stylusDown = false;
+      _tempEraser = false;
+    }
+  }
 
   Size get _canvasSize =>
       (context.findRenderObject() as RenderBox?)?.size ?? Size.zero;
@@ -67,14 +90,36 @@ class _AnnotationCanvasState extends State<AnnotationCanvas> {
   }
 
   void _onDown(PointerDownEvent e) {
+    // 鼠标右键/中键不落墨，仅响应主键
+    if (e.kind == PointerDeviceKind.mouse && e.buttons != kPrimaryMouseButton) {
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final isStylus = e.kind == PointerDeviceKind.stylus ||
+        e.kind == PointerDeviceKind.invertedStylus;
+    if (isStylus) {
+      _stylusDown = true;
+      _lastStylusMs = nowMs;
+    } else if (e.kind == PointerDeviceKind.touch &&
+        (_stylusDown || nowMs - _lastStylusMs < 400)) {
+      // 防误触：手写笔落笔期间或刚抬笔 400ms 内忽略手掌触控
+      return;
+    }
+    if (_activePointer != null) return;
+    _activePointer = e.pointer;
+    _tempEraser = e.kind == PointerDeviceKind.invertedStylus ||
+        (isStylus && PenChannel.isEraserActive);
+    _activeTool = _tempEraser ? AnnoTool.eraser : c.tool;
     final size = _canvasSize;
-    switch (c.tool) {
+    switch (_activeTool!) {
       case AnnoTool.pen:
         c.beginStroke(_normalize(e.localPosition), _pressure(e.pressure),
             timeMs: e.timeStamp.inMilliseconds);
       case AnnoTool.eraser:
-        c.eraseAt(e.localPosition, size);
+        c.beginEraseGesture();
+        c.eraseAt(e.localPosition, size, force: _tempEraser);
       case AnnoTool.select:
+        c.beginMoveGesture();
         // down 只记锚点，up 时无位移才算 tap 选择（拖动交给 move 逻辑）；
         // _lastSelectPos 同步到落点（否则首个 move 的 delta 相对 (0,0)，
         // 选中笔迹会被瞬间甩飞）
@@ -84,13 +129,23 @@ class _AnnotationCanvasState extends State<AnnotationCanvas> {
   }
 
   void _onMove(PointerMoveEvent e) {
+    if (_activePointer != e.pointer) return;
+    if (!_tempEraser && _activeTool != c.tool) {
+      // 书写/拖动中途切换工具：终止当前手势并清理残留草稿，需下次落笔才启用新工具
+      c.cancelStroke();
+      _activePointer = null;
+      _activeTool = null;
+      _tempEraser = false;
+      _selectAnchor = null;
+      return;
+    }
     final size = _canvasSize;
-    switch (c.tool) {
+    switch (_activeTool!) {
       case AnnoTool.pen:
         c.extendStroke(_normalize(e.localPosition), _pressure(e.pressure),
             timeMs: e.timeStamp.inMilliseconds);
       case AnnoTool.eraser:
-        c.eraseAt(e.localPosition, size);
+        c.eraseAt(e.localPosition, size, force: _tempEraser);
       case AnnoTool.select:
         if (_selectAnchor == null) return;
         if (c.selectedIndex != null) {
@@ -108,10 +163,21 @@ class _AnnotationCanvasState extends State<AnnotationCanvas> {
   }
 
   void _onUp(PointerUpEvent e) {
-    switch (c.tool) {
+    if (e.kind == PointerDeviceKind.stylus ||
+        e.kind == PointerDeviceKind.invertedStylus) {
+      _stylusDown = false;
+      _lastStylusMs = DateTime.now().millisecondsSinceEpoch;
+    }
+    if (_activePointer != e.pointer) return;
+    final usedTool = _activeTool;
+    _activePointer = null;
+    _activeTool = null;
+    _tempEraser = false;
+    switch (usedTool) {
       case AnnoTool.pen:
         c.endStroke();
       case AnnoTool.eraser:
+      case null:
         break;
       case AnnoTool.select:
         if (_selectAnchor != null) {
@@ -126,53 +192,83 @@ class _AnnotationCanvasState extends State<AnnotationCanvas> {
   }
 
   void _onCancel(PointerCancelEvent e) {
+    if (e.kind == PointerDeviceKind.stylus ||
+        e.kind == PointerDeviceKind.invertedStylus) {
+      _stylusDown = false;
+    }
+    if (_activePointer != null && _activePointer != e.pointer) return;
+    _activePointer = null;
+    _activeTool = null;
+    _tempEraser = false;
     c.cancelStroke();
     _selectAnchor = null;
   }
 
+  MouseCursor _cursorForTool(AnnoTool tool) {
+    switch (tool) {
+      case AnnoTool.pen:
+      case AnnoTool.eraser:
+        return SystemMouseCursors.precise;
+      case AnnoTool.select:
+        return SystemMouseCursors.grab;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
     final canvas = Listener(
       onPointerDown: _onDown,
       onPointerMove: _onMove,
       onPointerUp: _onUp,
       onPointerCancel: _onCancel,
-      child: RepaintBoundary(
-        child: CustomPaint(
-          painter: _InkPainter(c, widget.frameFilter, AppThemeColors.of(context)),
-          size: Size.infinite,
-        ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          RepaintBoundary(
+            child: CustomPaint(
+              painter: _CommittedInkPainter(c, widget.frameFilter, ac),
+              size: Size.infinite,
+            ),
+          ),
+          RepaintBoundary(
+            child: CustomPaint(
+              painter: _LiveInkPainter(c, widget.frameFilter),
+              size: Size.infinite,
+            ),
+          ),
+        ],
       ),
     );
     if (!widget.interactive) return IgnorePointer(child: canvas);
     // v1.27 需求纠偏：批注模式下禁止左右滑动切题——画布不识别横向拖动，
     // 全部指针事件归书写/擦除/选择；切题仅非批注态生效（外层滚动区手势）。
-    return canvas;
+    return AnimatedBuilder(
+      animation: c,
+      builder: (_, child) => MouseRegion(
+        cursor: _cursorForTool(c.tool),
+        child: child,
+      ),
+      child: canvas,
+    );
   }
 }
 
-/// 笔迹渲染器
-class _InkPainter extends CustomPainter {
-  _InkPainter(this.controller, this.frameFilter, this.ac)
+/// 已提交笔迹渲染器（仅在落笔完成/撤销/擦除/选择变化时重绘）
+class _CommittedInkPainter extends CustomPainter {
+  _CommittedInkPainter(this.controller, this.frameFilter, this.ac)
       : super(repaint: controller);
 
-  /// 主题语义色（画布选中框等装饰用）
   final AppThemeColors ac;
-
   final AnnotationController controller;
-
-  /// 只渲染指定坐标基准的笔迹；null = 全部（窄屏单画布）
   final String? frameFilter;
 
   bool _visible(InkStroke s) => frameFilter == null || s.frame == frameFilter;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final strokes = controller.strokes.where(_visible).toList();
-    final live = controller.liveStroke;
-    if (live != null && _visible(live)) strokes.add(live);
-    for (final s in strokes) {
-      _paintStroke(canvas, size, s);
+    for (final s in controller.strokes) {
+      if (_visible(s)) _paintStroke(canvas, size, s);
     }
     // 选中笔迹：虚线包围盒 + 淡蓝底高亮（REQ-010 选择反馈；
     // v1.0.3 增强：细线不明显 → 加粗虚线 + 底色填充）
@@ -300,8 +396,82 @@ class _InkPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_InkPainter oldDelegate) =>
+  bool shouldRepaint(_CommittedInkPainter oldDelegate) =>
       oldDelegate.controller != controller ||
       oldDelegate.frameFilter != frameFilter ||
       oldDelegate.ac != ac;
+}
+
+/// 正在书写笔迹的轻量渲染器（监听独立的 liveListenable，不牵连已提交层）
+class _LiveInkPainter extends CustomPainter {
+  _LiveInkPainter(this.controller, this.frameFilter)
+      : super(repaint: controller.liveListenable);
+
+  final AnnotationController controller;
+  final String? frameFilter;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final live = controller.liveStroke;
+    if (live == null) return;
+    if (frameFilter != null && live.frame != frameFilter) return;
+    final c = Color(live.color);
+    final color = live.penType == PenType.highlighter
+        ? c.withAlpha((255 * kAnnoHighlighterAlpha).round())
+        : c;
+    if (live.pointCount == 1) {
+      final p = live.pointAt(0);
+      canvas.drawCircle(
+        Offset(p.dx * size.width, p.dy * size.height),
+        (live.width / 2).clamp(1.0, 24.0),
+        Paint()
+          ..style = PaintingStyle.fill
+          ..color = color,
+      );
+      return;
+    }
+    if (live.isEmpty) return;
+    if (live.widths != null && live.widths!.length == live.pointCount) {
+      final ws = live.widths!;
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..color = color;
+      var prev = Offset(live.pts[0] * size.width, live.pts[1] * size.height);
+      for (var i = 1; i < live.pointCount; i++) {
+        final cur = Offset(
+            live.pts[i * 2] * size.width, live.pts[i * 2 + 1] * size.height);
+        paint.strokeWidth = ((ws[i - 1] + ws[i]) / 2).clamp(0.6, 64.0);
+        canvas.drawLine(prev, cur, paint);
+        prev = cur;
+      }
+      return;
+    }
+    final path = Path()
+      ..moveTo(live.pts[0] * size.width, live.pts[1] * size.height);
+    var prev = live.pointAt(0);
+    for (var i = 1; i < live.pointCount; i++) {
+      final cur = live.pointAt(i);
+      final mid = Offset((prev.dx + cur.dx) / 2, (prev.dy + cur.dy) / 2);
+      path.quadraticBezierTo(prev.dx * size.width, prev.dy * size.height,
+          mid.dx * size.width, mid.dy * size.height);
+      prev = cur;
+    }
+    path.lineTo(prev.dx * size.width, prev.dy * size.height);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = live.width
+        ..color = color,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_LiveInkPainter oldDelegate) =>
+      oldDelegate.controller != controller ||
+      oldDelegate.frameFilter != frameFilter;
 }

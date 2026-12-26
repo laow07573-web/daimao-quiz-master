@@ -21,6 +21,7 @@ class ImageSafety {
   static const int maxRawImageBytes = 10 * 1024 * 1024;
   static const int maxDecodedEdge = 8192;
   static const int maxDecodedPixels = 25 * 1000 * 1000;
+  static const int maxFrames = 120;
 
   static ImageInspection? inspect(
     Uint8List bytes, {
@@ -40,8 +41,12 @@ class ImageSafety {
           info.height > maxDecodedEdge) {
         return null;
       }
+      final frames = info.numFrames > 0 ? info.numFrames : 1;
+      if (frames > maxFrames) return null;
       final pixels = info.width * info.height;
       if (pixels <= 0 || pixels > maxDecodedPixels) return null;
+      final totalPixels = pixels * frames;
+      if (totalPixels <= 0 || totalPixels > maxDecodedPixels) return null;
       return ImageInspection(mime: mime, width: info.width, height: info.height);
     } catch (_) {
       return null;

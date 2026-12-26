@@ -85,7 +85,7 @@ class PracticeEntryScreen extends StatelessWidget {
   }
 
   void _pickMinutes(BuildContext context) {
-    showModalBottomSheet(
+    showMaoBottomSheet(
       context: context,
       // 平板适配：弹窗限宽居中
       constraints: const BoxConstraints(maxWidth: kSheetMaxWidth),
@@ -121,31 +121,14 @@ class PracticeEntryScreen extends StatelessWidget {
   }
 
   void _showCustomInput(BuildContext context) {
-    final ctrl = TextEditingController();
-    showDialog(
+    showMaoDialog<int>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('自定义时长'),
-        content: TextField(
-            controller: ctrl,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-                hintText: '输入分钟数', border: OutlineInputBorder())),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          FilledButton(
-              onPressed: () {
-                final min = int.tryParse(ctrl.text);
-                if (min != null && min > 0) {
-                  Navigator.pop(ctx);
-                  _start(context, PracticeTiming.timed, min);
-                }
-              },
-              child: const Text('开始')),
-        ],
-      ),
-    ).then((_) => ctrl.dispose());
+      builder: (_) => const _CustomMinutesDialog(),
+    ).then((min) {
+      if (min != null && context.mounted) {
+        _start(context, PracticeTiming.timed, min);
+      }
+    });
   }
 
   /// v1.0.2 统一重构：进入统一答题页（练习模式）
@@ -391,6 +374,53 @@ class _PracticeResultScreenState extends State<PracticeResultScreen> {
               ],
             ]),
       ),
+    );
+  }
+}
+
+class _CustomMinutesDialog extends StatefulWidget {
+  const _CustomMinutesDialog();
+
+  @override
+  State<_CustomMinutesDialog> createState() => _CustomMinutesDialogState();
+}
+
+class _CustomMinutesDialogState extends State<_CustomMinutesDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('自定义时长'),
+      content: TextField(
+        controller: _ctrl,
+        keyboardType: TextInputType.number,
+        decoration: const InputDecoration(
+          hintText: '输入分钟数（1~1440）',
+          border: OutlineInputBorder(),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final min = int.tryParse(_ctrl.text.trim());
+            if (min != null && min > 0) {
+              Navigator.pop(context, min.clamp(1, 1440));
+            }
+          },
+          child: const Text('开始'),
+        ),
+      ],
     );
   }
 }

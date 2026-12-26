@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:image/image.dart' as img;
 import 'package:flashcard_app/models/app_settings.dart';
 import 'package:flashcard_app/models/question.dart';
 import 'package:flashcard_app/models/question_bank.dart';
@@ -16,6 +17,7 @@ import 'package:flashcard_app/services/guide_service.dart';
 import 'package:flashcard_app/services/obsidian_export_service.dart';
 import 'package:flashcard_app/services/sync/sync_engine.dart';
 import 'package:flashcard_app/services/theme_service.dart';
+import 'package:flashcard_app/utils/draft_image_exporter.dart';
 import 'package:flashcard_app/widgets/markdown_note_view.dart';
 import 'package:flashcard_app/widgets/quiz/question_note_drawer.dart';
 import 'package:flutter/material.dart';
@@ -355,7 +357,8 @@ void main() {
           await appState.processDeferredMultimodalGrades(baseSession);
       expect(gradedSession.wrongCount, 1);
       expect(gradedSession.correctCount, 0);
-      expect(await db.isInErrorBook(qids.first), isTrue);
+      // error_book 表代表「手动收藏」，自动判分失败只走 FSRS + answer_records
+      expect(await db.isInErrorBook(qids.first), isFalse);
       expect(await db.getFSRSCard(qids.first), isNotNull);
 
       final overridden = await appState.overrideDeferredMultimodalRating(
@@ -422,6 +425,8 @@ void main() {
 
     testWidgets('MarkdownNoteView 渲染本地图片与缺失占位；抽屉默认附带作答图',
         (tester) async {
+      DraftImageExporter.overrideAttachmentRootForTest = tempDir;
+      addTearDown(() => DraftImageExporter.overrideAttachmentRootForTest = null);
       final pngBytes = base64Decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
       );
@@ -479,8 +484,12 @@ void main() {
     });
 
     test('Obsidian 导出打包本地作答图并重写为 ../../attachments/ 相对路径', () async {
+      final validJpg =
+          img.encodeJpg(img.Image(width: 4, height: 4), quality: 80);
       final imgFile = File('${tempDir.path}/draft_42.jpg')
-        ..writeAsBytesSync([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+        ..writeAsBytesSync(validJpg);
+      DraftImageExporter.overrideAttachmentRootForTest = tempDir;
+      addTearDown(() => DraftImageExporter.overrideAttachmentRootForTest = null);
       final q = Question(
         id: 42,
         bankId: 1,
@@ -499,6 +508,7 @@ void main() {
       final zipPath = await ObsidianExportService.exportAsZip(
         [rec],
         targetDir: tempDir,
+        allowedAttachmentRoot: tempDir,
       );
       final archive = ZipDecoder().decodeBytes(File(zipPath).readAsBytesSync());
       final names = archive.files.map((f) => f.name).toList();
@@ -657,7 +667,8 @@ void main() {
       final fsrsAfter = await db.getFSRSCard(qids.first);
       expect(fsrsAfter?.reviewCount, 0);
       expect(fsrsAfter!.stability, lessThan(fsrsBefore!.stability));
-      expect(await db.isInErrorBook(qids.first), isTrue);
+      // 改判失败只调整 FSRS 与 answer_records，不污染手动收藏 error_book
+      expect(await db.isInErrorBook(qids.first), isFalse);
     });
 
     testWidgets('QuestionNoteDrawer 预览后直接关闭未改动时不静默建笔记，点保存才落库',

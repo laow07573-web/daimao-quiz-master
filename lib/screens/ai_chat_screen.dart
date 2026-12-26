@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/follow_up_message.dart';
 import '../models/question.dart';
@@ -95,7 +98,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Future<void> _clear() async {
     final ac = AppThemeColors.of(context);
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('清空对话'),
@@ -396,7 +399,6 @@ class _ChatBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isUser = message.role == 'user';
-    final maxW = MediaQuery.sizeOf(context).width * 0.76;
 
     final bubble = Container(
       padding: const EdgeInsets.symmetric(
@@ -422,28 +424,35 @@ class _ChatBubble extends StatelessWidget {
 
     return Padding(
       padding: const EdgeInsets.only(bottom: MaoSpace.sm + 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment:
-            isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
-        children: [
-          if (!isUser) ...[
-            Container(
-              width: 26,
-              height: 26,
-              decoration: BoxDecoration(
-                color: ac.accentSoft,
-                borderRadius: BorderRadius.circular(MaoRadius.chip + 2),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final maxW = math.min(constraints.maxWidth * 0.78, 660.0);
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment:
+                isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
+            children: [
+              if (!isUser) ...[
+                Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: ac.accentSoft,
+                    borderRadius: BorderRadius.circular(MaoRadius.chip + 2),
+                  ),
+                  child: Icon(Icons.auto_awesome, size: 14, color: ac.accent),
+                ),
+                const SizedBox(width: MaoSpace.xs),
+              ],
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: maxW),
+                  child: bubble,
+                ),
               ),
-              child: Icon(Icons.auto_awesome, size: 14, color: ac.accent),
-            ),
-            const SizedBox(width: MaoSpace.xs),
-          ],
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxW),
-            child: bubble,
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -600,20 +609,41 @@ class _InputBar extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             Expanded(
-              child: TextField(
-                controller: controller,
-                focusNode: focus,
-                enabled: enabled,
-                minLines: 1,
-                maxLines: 4,
-                textInputAction: TextInputAction.newline,
-                decoration: InputDecoration(
-                  hintText: enabled ? '继续追问…' : 'AI 正在回复…',
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                      horizontal: MaoSpace.sm + 2, vertical: MaoSpace.sm),
+              child: Focus(
+                onKeyEvent: (node, event) {
+                  final composing = controller.value.composing;
+                  final isImeComposing =
+                      composing.isValid && !composing.isCollapsed;
+                  if (enabled &&
+                      !isImeComposing &&
+                      event is KeyDownEvent &&
+                      event.logicalKey == LogicalKeyboardKey.enter &&
+                      !HardwareKeyboard.instance.isShiftPressed &&
+                      (isDesktopPlatform(context) ||
+                          HardwareKeyboard.instance.logicalKeysPressed
+                              .contains(LogicalKeyboardKey.controlLeft) ||
+                          HardwareKeyboard.instance.logicalKeysPressed
+                              .contains(LogicalKeyboardKey.controlRight))) {
+                    onSend();
+                    return KeyEventResult.handled;
+                  }
+                  return KeyEventResult.ignored;
+                },
+                child: TextField(
+                  controller: controller,
+                  focusNode: focus,
+                  enabled: enabled,
+                  minLines: 1,
+                  maxLines: 4,
+                  textInputAction: TextInputAction.newline,
+                  decoration: InputDecoration(
+                    hintText: enabled ? '继续追问…' : 'AI 正在回复…',
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: MaoSpace.sm + 2, vertical: MaoSpace.sm),
+                  ),
+                  style: MaoType.bodyStyle.copyWith(color: ac.textPrimary),
                 ),
-                style: MaoType.bodyStyle.copyWith(color: ac.textPrimary),
               ),
             ),
             const SizedBox(width: MaoSpace.xs),

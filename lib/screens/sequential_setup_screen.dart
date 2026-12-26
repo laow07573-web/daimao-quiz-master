@@ -131,6 +131,39 @@ class _SequentialSetupScreenState extends State<SequentialSetupScreen> {
     });
   }
 
+  /// 预览题目返回后刷新题库元数据，但不重置用户已编辑的区间、分段模式与题号网格展开状态。
+  Future<void> _refreshCurrentBankData(AppState appState, QuestionBank bank) async {
+    final oldTotal = _totalOf(bank);
+    final prevFrom = int.tryParse(_fromCtrl.text.trim());
+    final prevTo = int.tryParse(_toCtrl.text.trim());
+    final history = await appState.getSequentialHistory(bank.id!);
+    if (!mounted || _bankId != bank.id) return;
+    final frequent = await appState.getFrequentRanges(bank.id!, top: 3);
+    if (!mounted || _bankId != bank.id) return;
+    final resume = await appState.getSequentialResumePoint(bank.id!);
+    if (!mounted || _bankId != bank.id) return;
+    final slots = await appState.getBankSequentialOverview(bank.id!);
+    if (!mounted || _bankId != bank.id) return;
+    final newTotal = slots.length;
+    final maxTotal = math.max(1, newTotal);
+    final nextFrom =
+        newTotal == 0 ? 1 : (prevFrom ?? resume ?? 1).clamp(1, maxTotal);
+    final nextTo = newTotal == 0
+        ? 0
+        : (prevTo == null || prevTo == oldTotal)
+            ? newTotal
+            : prevTo.clamp(nextFrom, maxTotal);
+
+    setState(() {
+      _resume = resume;
+      _lastRange = history.isEmpty ? null : history.first;
+      _frequent = frequent;
+      _slots = slots;
+      _fromCtrl.text = '$nextFrom';
+      _toCtrl.text = '$nextTo';
+    });
+  }
+
   void _setRange(int from, int to, {bool? continueFlag}) {
     setState(() {
       if (continueFlag != null) _continueFromLast = continueFlag;
@@ -1105,11 +1138,14 @@ class _SequentialSetupScreenState extends State<SequentialSetupScreen> {
                 label: compact ? '预览' : '预览题目',
                 kind: MJButtonKind.secondary,
                 icon: Icons.visibility_outlined,
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) => BankQuestionsScreen(bank: bank)),
-                ),
+                onPressed: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => BankQuestionsScreen(bank: bank)),
+                  );
+                  if (mounted) await _refreshCurrentBankData(appState, bank);
+                },
               ),
               const SizedBox(width: MaoSpace.sm),
               Expanded(

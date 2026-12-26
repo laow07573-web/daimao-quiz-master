@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:math' as math;
+import '../utils/answer_normalizer.dart';
 import '../utils/design_tokens.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:provider/provider.dart';
@@ -51,8 +54,17 @@ enum QuizMode { normal, memorize, practice }
 /// 「回到首页」、刷题模式是「完成刷题，查看小结」。
 /// 练习模式必须**无条件**显示：提交入口若依赖"当前题是否已作答"，一题不答就
 /// 没有按钮，交白卷这条路径（以及白卷彩蛋）根本走不到——真机反馈正是这个问题。
-bool shouldShowBottomBar({required QuizMode mode, required bool isAnswered}) =>
-    mode == QuizMode.practice || mode == QuizMode.memorize || isAnswered;
+bool shouldShowBottomBar({
+  required QuizMode mode,
+  required bool isAnswered,
+  bool isDeferred = false,
+  bool isSkipped = false,
+}) =>
+    mode == QuizMode.practice ||
+    mode == QuizMode.memorize ||
+    isAnswered ||
+    isDeferred ||
+    isSkipped;
 
 /// 统一答题页（v1.0.2 重构：三模式共用一套结构）
 /// - normal：答完即判 + 自动跳题 + 解析/收藏/重新作答；末题左滑结束会话进小结
@@ -75,7 +87,31 @@ class QuizScreen extends StatefulWidget {
   State<QuizScreen> createState() => _QuizScreenState();
 }
 
-class _QuizScreenState extends State<QuizScreen> {
+class _QuizScreenState extends State<QuizScreen>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _dragOffsetCtrl =
+      AnimationController.unbounded(vsync: this);
+  final FocusNode _quizShortcutFocus = FocusNode();
+
+  void _snapBackDrag({double velocity = 0.0}) {
+    if (MaoMotion.reduced(context)) {
+      _dragOffsetCtrl.stop();
+      _dragOffsetCtrl.value = 0;
+      return;
+    }
+    if (_dragOffsetCtrl.value.abs() < 0.2) {
+      _dragOffsetCtrl.stop();
+      _dragOffsetCtrl.value = 0;
+      return;
+    }
+    final sim = SpringSimulation(
+      MaoSpring.snappy,
+      _dragOffsetCtrl.value,
+      0.0,
+      velocity,
+    );
+    _dragOffsetCtrl.animateWith(sim);
+  }
   final List<TextEditingController> _fillBlankControllers = [];
   // v1.0.2 完善：填空逐空回车跳转下一空
   final List<FocusNode> _fillBlankFocusNodes = [];
@@ -127,6 +163,15 @@ class _QuizScreenState extends State<QuizScreen> {
   final AnnotationController _anno = AnnotationController();
   bool _annotating = false;
   bool _annoPersistent = false;
+  bool _annoDirty = false;
+  int _annoLoadedVersion = 0;
+  int? _annoLoadedQuestionId;
+
+  void _onAnnoChanged() {
+    if (_annoPersistent && _anno.editVersion != _annoLoadedVersion) {
+      _annoDirty = true;
+    }
+  }
   // 每题独立文字笔记（按题持久化，侧滑抽屉 Markdown 录入 + 5 星重要度）
   String _currentQuestionNote = '';
   int _currentQuestionNoteStars = 0;
@@ -136,6 +181,7 @@ class _QuizScreenState extends State<QuizScreen> {
   @override
   void initState() {
     super.initState();
+    _anno.addListener(_onAnnoChanged);
     if (widget.quizMode == QuizMode.memorize) {
       _isMemorizeMode = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -205,12 +251,13 @@ class _QuizScreenState extends State<QuizScreen> {
     _remainingSeconds.dispose();
     // v1.0.3 手写批注：退出页面时持久批注兑底保存（fire-and-forget；
     // 正常路径已在切题/完成处保存，此处只覆盖直接退出页面的场景）
-    if (_annoPersistent &&
-        _anno.strokes.isNotEmpty &&
-        _lastQuestionId != null) {
+    if (_annoPersistent && _annoDirty && _lastQuestionId != null) {
       AnnotationService.instance.save(_lastQuestionId!, _anno.strokes);
     }
+    _anno.removeListener(_onAnnoChanged);
     _anno.dispose();
+    _dragOffsetCtrl.dispose();
+    _quizShortcutFocus.dispose();
     for (final c in _fillBlankControllers) {
       c.dispose();
     }
@@ -254,22 +301,35 @@ class _QuizScreenState extends State<QuizScreen> {
 
         // v1.27 需求纠偏：非批注态左右拖动切题（整个答题区域，速度或位移任一达标）；
         // 批注模式由手势入口直接禁止，不再与画布联动。
-        void doSwipe(DragEndDetails details, double hDrag) {
+        // 返回 bool 表示是否实际触发切题（用于决定瞬间归位还是弹簧回弹）。
+        bool doSwipe(DragEndDetails details, double hDrag) {
           final v = details.primaryVelocity ?? 0.0;
           // v1.0.2 设计审查修复：提交期间禁止切题（防历史槽位写入错位）
-          if (_submitting) return;
+          if (_submitting) return false;
           // v1.0.3 鼠标慢速拖动：速度或累计位移任一达标即切题（鼠标拖动常无速度）
           final byVelocity = v.abs() >= 300;
           final back = v < -300 || (!byVelocity && hDrag < -60);
           final prev = v > 300 || (!byVelocity && hDrag > 60);
           if (back) {
-            // 练习自由前进；刷题/背题需已作答才前进
-            if (isPractice || _isMemorizeMode || isAnswered) {
+            final curQid = appState.currentQuestion?.id;
+            final isDeferred = curQid != null &&
+                (appState.multimodalContextFor(curQid)?.isDeferred ?? false);
+            final isSkipped =
+                appState.isQuestionSkipped(appState.currentQuestionIndex);
+            // 练习/背题自由前进；刷题已作答、暂存多模态或已跳过均可前进
+            if (isPractice ||
+                _isMemorizeMode ||
+                isAnswered ||
+                isDeferred ||
+                isSkipped) {
               _advanceQuestion(appState);
+              return true;
             }
-          } else if (prev) {
+          } else if (prev && appState.hasPrevious) {
             _gotoPrevious(appState);
+            return true;
           }
+          return false;
         }
 
         if (isPractice &&
@@ -280,26 +340,31 @@ class _QuizScreenState extends State<QuizScreen> {
           }
         }
         if (appState.currentQuestion?.id != _lastQuestionId) {
+          if (_dragOffsetCtrl.isAnimating || _dragOffsetCtrl.value != 0.0) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              _dragOffsetCtrl.stop();
+              _dragOffsetCtrl.value = 0;
+            });
+          }
           // v1.0.3 手写批注：切题前保存当前题持久批注（fire-and-forget，
           // save 幂等），随后退出批注态并清空
           // （REQ-003/004：即时批注不落库不跨题）
-          if (_annoPersistent &&
-              _anno.strokes.isNotEmpty &&
-              _lastQuestionId != null) {
+          if (_annoPersistent && _annoDirty && _lastQuestionId != null) {
             AnnotationService.instance.save(_lastQuestionId!, _anno.strokes);
           }
           _annotating = false;
           _annoPersistent = false;
-          _anno.clearAll();
+          _annoDirty = false;
+          _annoLoadedQuestionId = null;
+          _inErrorBook = false;
+          final nextQid = appState.currentQuestion?.id;
           // v1.0.2: 切题清空作答残留（多选状态/填空草稿/简答草稿/追问状态）
+          // 把通知监听器的 clear 操作移出 build() 到帧回调，避免触发 setState-during-build
           _showAnalysis = false;
           _showManualAnalysis = false;
           _showLocalAnalysis = false;
           _selectedOptions.clear();
-          for (final c in _fillBlankControllers) {
-            c.clear();
-          }
-          _textAnswerController.clear();
           _subjectiveDraftAnswer = null;
           _subjectiveEval = null;
           _clozeOrOcclusionCanRate = false;
@@ -308,40 +373,23 @@ class _QuizScreenState extends State<QuizScreen> {
             _materialCollapsed = false;
             _lastMaterialGroupKey = nextGroup;
           }
-          _lastQuestionId = appState.currentQuestion?.id;
+          _lastQuestionId = nextQid;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || _lastQuestionId != nextQid) return;
+            if (!_annoPersistent && !_annotating) {
+              _anno.clearAll();
+            }
+            for (final c in _fillBlankControllers) {
+              c.clear();
+            }
+            _textAnswerController.clear();
+          });
           _currentQuestionNote = '';
           _currentQuestionNoteStars = 0;
-          // v1.0.2 修复：错题本状态移出 build，改在切题时一次性查询
+          // 切题时批量并行查询错题本/笔记/星级/批注，合并为单次 setState 避免连刷 6 次整页重建
           final qid = appState.currentQuestion?.id;
           if (qid != null) {
-            appState.isInErrorBook(qid).then((inBook) {
-              if (mounted && _inErrorBook != inBook) {
-                setState(() => _inErrorBook = inBook);
-              }
-            });
-            DatabaseService.instance.getQuestionNote(qid).then((note) {
-              if (!mounted || appState.currentQuestion?.id != qid) return;
-              if (_currentQuestionNote != note) {
-                setState(() => _currentQuestionNote = note);
-              }
-            });
-            DatabaseService.instance.getQuestionNoteMeta(qid).then((meta) {
-              if (!mounted || appState.currentQuestion?.id != qid) return;
-              if (_currentQuestionNoteStars != meta.clampedStars) {
-                setState(() => _currentQuestionNoteStars = meta.clampedStars);
-              }
-            });
-            // v1.0.3 手写批注：预载新题持久批注（已答/背题进入即可见，REQ-006；
-            // 渲染条件仍控制未作答时不显示）
-            AnnotationService.instance.load(qid).then((strokes) {
-              if (!mounted || _annotating) return;
-              if (appState.currentQuestion?.id != qid) return; // 又切题了
-              if (strokes.isEmpty) return;
-              setState(() {
-                _annoPersistent = true;
-                _anno.loadFrom(strokes);
-              });
-            });
+            unawaited(_loadQuestionMeta(appState, qid));
           }
         }
 
@@ -495,8 +543,10 @@ class _QuizScreenState extends State<QuizScreen> {
                           _currentQuestionNote.isNotEmpty ? ac.accent : null,
                     ),
                     tooltip: _currentQuestionNote.isNotEmpty
-                        ? '本题笔记（已记录）'
-                        : '本题笔记',
+                        ? (isDesktopPlatform(context)
+                            ? '本题笔记（已记录）(N)'
+                            : '本题笔记（已记录）')
+                        : (isDesktopPlatform(context) ? '本题笔记 (N)' : '本题笔记'),
                     onPressed: () => _openQuestionNoteDrawer(
                       question,
                       appState,
@@ -511,7 +561,8 @@ class _QuizScreenState extends State<QuizScreen> {
                   IconButton(
                     icon: Icon(Icons.draw,
                         size: 20, color: _annotating ? ac.accent : null),
-                    tooltip: '手写批注',
+                    tooltip:
+                        isDesktopPlatform(context) ? '手写批注 (A)' : '手写批注',
                     onPressed: () => _toggleAnnotate(appState),
                   ),
                 if (widget.quizMode == QuizMode.memorize)
@@ -588,13 +639,51 @@ class _QuizScreenState extends State<QuizScreen> {
                             // 鼠标慢速拖动：速度为 0 时按累计位移切题（REQ：鼠标左右拖动切题）
                             final dd = _hDragOuter;
                             _hDragOuter = 0;
-                            doSwipe(details, dd);
+                            final switched = doSwipe(details, dd);
+                            if (switched) {
+                              MaoHaptics.light();
+                              _dragOffsetCtrl.stop();
+                              _dragOffsetCtrl.value = 0;
+                            } else {
+                              _snapBackDrag(
+                                velocity: (details.primaryVelocity ?? 0) * 0.15,
+                              );
+                            }
                           },
                           onHorizontalDragUpdate: (details) {
-                            // 非批注态累计横向位移（批注态上方直接 return，不累计）
-                            if (!_annotating) _hDragOuter += details.delta.dx;
+                            // 非批注态跟手阻尼位移（零 setState，GPU Transform.translate 直驱）
+                            if (_annotating || _submitting) return;
+                            _hDragOuter += details.delta.dx;
+                            if (MaoMotion.reduced(context)) return;
+                            final curQid = appState.currentQuestion?.id;
+                            final isDeferred = curQid != null &&
+                                (appState.multimodalContextFor(curQid)
+                                        ?.isDeferred ??
+                                    false);
+                            final isSkipped = appState
+                                .isQuestionSkipped(appState.currentQuestionIndex);
+                            final canNext = isPractice ||
+                                _isMemorizeMode ||
+                                isAnswered ||
+                                isDeferred ||
+                                isSkipped;
+                            final canPrev = appState.hasPrevious;
+                            final absDx = _hDragOuter.abs();
+                            final allowed =
+                                _hDragOuter < 0 ? canNext : canPrev;
+                            final visualDx = allowed
+                                ? _hDragOuter.sign *
+                                    math.min(absDx * 0.45, 96.0)
+                                : _hDragOuter.sign *
+                                    26.0 *
+                                    (1.0 - math.exp(-absDx / 80.0));
+                            _dragOffsetCtrl.stop();
+                            _dragOffsetCtrl.value = visualDx;
                           },
-                          onHorizontalDragCancel: () => _hDragOuter = 0,
+                          onHorizontalDragCancel: () {
+                            _hDragOuter = 0;
+                            _snapBackDrag();
+                          },
                           child: SingleChildScrollView(
                             controller: _scrollController,
                             // v1.0.3 手写批注：批注中锁滚动（画布接管手势）
@@ -610,7 +699,18 @@ class _QuizScreenState extends State<QuizScreen> {
                             // 且快速连滑时每次从 0 重演。
                             // axis 水平 = 保留「从侧边推入」的前后方向感；
                             // animateSize 关掉——那是布局动画，在最热的交互上不该有。
-                            child: MJSwitchFade(
+                            child: AnimatedBuilder(
+                              animation: _dragOffsetCtrl,
+                              builder: (context, child) {
+                                final dx = _dragOffsetCtrl.value;
+                                if (dx == 0) return child!;
+                                return Transform.translate(
+                                  offset: Offset(dx, 0),
+                                  child: child,
+                                );
+                              },
+                              child: RepaintBoundary(
+                                child: MJSwitchFade(
                               switchKey: question.id ?? question.title,
                               axis: Axis.horizontal,
                               slideDistance: 22.0 * _questionSlideDir,
@@ -811,6 +911,8 @@ class _QuizScreenState extends State<QuizScreen> {
                                 ],
                               ),
                             ),
+                              ),
+                            ),
                           ),
                         ),
                         // 全端画布扩区：移动端与桌面端统一使用页面层画布，覆盖整个滚动区
@@ -859,19 +961,29 @@ class _QuizScreenState extends State<QuizScreen> {
                   // 交白卷的彩蛋去哪了」，根因就是这里。
                   // 刷题模式仍是答后才显示（答前显示的是选项区），背题模式始终显示。
                   if (shouldShowBottomBar(
-                      mode: widget.quizMode, isAnswered: isAnswered))
+                    mode: widget.quizMode,
+                    isAnswered: isAnswered,
+                    isDeferred: question.id != null &&
+                        (appState.multimodalContextFor(question.id)
+                                ?.isDeferred ??
+                            false),
+                    isSkipped:
+                        appState.isQuestionSkipped(appState.currentQuestionIndex),
+                  ))
                     _buildBottomBar(appState, ac),
                 ],
               ),
             ),
           ),
         );
-        // v1.0.3 PC 快捷键：桌面平台包 CallbackShortcuts（批注 A/1-4/Q/W/E/R/S/
-        // Delete/Ctrl+Delete/Esc；答题 1-4/Enter/←→）；手机/平板不包，避免误触发。
-        if (!_isDesktop) return page;
+        // 桌面端与外接键盘平板统一启用快捷键（输入焦点位于 TextField 时自动让位）。
         return CallbackShortcuts(
           bindings: _desktopShortcuts(appState),
-          child: Focus(autofocus: true, child: page),
+          child: Focus(
+            focusNode: _quizShortcutFocus,
+            autofocus: true,
+            child: page,
+          ),
         );
       },
     );
@@ -895,33 +1007,81 @@ class _QuizScreenState extends State<QuizScreen> {
     if (isMemorizeState || answered) {
       // 答题后批注（持久）：加载该题已存批注（REQ-006~012）
       _annoPersistent = true;
+      final startEditVersion = _anno.editVersion;
+      _annoLoadedVersion = startEditVersion;
+      _annoDirty = false;
       final qid = appState.currentQuestion?.id;
-      if (qid != null) {
-        final beforeCount = _anno.strokes.length;
+      if (qid != null && _annoLoadedQuestionId != qid) {
         AnnotationService.instance.load(qid).then((strokes) {
           if (!mounted || !_annotating || !_annoPersistent) return;
           if (appState.currentQuestion?.id != qid) return; // 已切题
-          // 若用户在异步载入期间已经落笔，不再用旧快照覆盖新画笔迹
-          if (_anno.strokes.length != beforeCount) return;
+          _annoLoadedQuestionId = qid;
+          // 若用户在异步载入期间已经编辑（落笔/擦除/清空），不再用旧快照覆盖新状态
+          if (_anno.editVersion != startEditVersion) return;
           _anno.loadFrom(strokes);
+          _annoLoadedVersion = _anno.editVersion;
         }).catchError((_) {});
       }
     } else {
       // 答题时批注（即时）：内存态从空白开始，不落库（REQ-002/003）
       _annoPersistent = false;
+      _annoDirty = false;
       _anno.clearAll();
+      _annoLoadedVersion = _anno.editVersion;
     }
-    setState(() => _annotating = true);
+    setState(() {
+      _annotating = true;
+    });
   }
 
-  /// v1.0.3 手写批注：完成编辑。持久批注立即落库
-  /// （切题与 dispose 另有兑底保存，save 幂等）
+  Future<void> _loadQuestionMeta(AppState appState, int qid) async {
+    try {
+      final results = await Future.wait<Object?>([
+        appState.isInErrorBook(qid).then<Object?>((v) => v).catchError((_) => false),
+        DatabaseService.instance.getQuestionNote(qid).then<Object?>((v) => v).catchError((_) => ''),
+        DatabaseService.instance.getQuestionNoteMeta(qid).then<Object?>((v) => v).catchError((_) => null),
+        AnnotationService.instance.load(qid).then<Object?>((v) => v).catchError((_) => const <InkStroke>[]),
+      ]);
+      if (!mounted || appState.currentQuestion?.id != qid) return;
+      final inBook = (results[0] as bool?) ?? false;
+      final note = (results[1] as String?) ?? '';
+      final metaStars = (results[2] as dynamic)?.clampedStars as int? ?? 0;
+      final strokes = (results[3] as List<InkStroke>?) ?? const <InkStroke>[];
+      var changed = false;
+      if (_inErrorBook != inBook) {
+        _inErrorBook = inBook;
+        changed = true;
+      }
+      if (_currentQuestionNote != note) {
+        _currentQuestionNote = note;
+        changed = true;
+      }
+      if (_currentQuestionNoteStars != metaStars) {
+        _currentQuestionNoteStars = metaStars;
+        changed = true;
+      }
+      if (!_annotating) {
+        _annoLoadedQuestionId = qid;
+        if (strokes.isNotEmpty) {
+          _annoPersistent = true;
+          _anno.loadFrom(strokes);
+          changed = true;
+        }
+      }
+      if (changed) setState(() {});
+    } catch (_) {}
+  }
+
+  /// v1.0.3 手写批注：完成编辑。仅当确实修改过持久批注时立即落库
+  /// （切题与 dispose 另有兜底保存，save 幂等）
   void _finishAnnotate(AppState appState) {
     setState(() => _annotating = false);
-    if (_annoPersistent) {
+    if (_annoPersistent && _annoDirty) {
       final qid = appState.currentQuestion?.id;
       if (qid != null) {
         AnnotationService.instance.save(qid, _anno.strokes);
+        _annoDirty = false;
+        _annoLoadedVersion = _anno.editVersion;
       }
     }
   }
@@ -938,7 +1098,7 @@ class _QuizScreenState extends State<QuizScreen> {
   /// Ctrl+Delete 一键清除（弹确认，与工具栏「清全部/清草稿」同逻辑）
   Future<void> _confirmClearByShortcut() async {
     final label = _annoPersistent ? '一键清除旧手写批注' : '清空本次草稿';
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(label),
@@ -953,7 +1113,9 @@ class _QuizScreenState extends State<QuizScreen> {
         ],
       ),
     );
-    if (mounted && ok == true) _anno.clearAll();
+    if (mounted && ok == true) {
+      _anno.clearAll(userAction: true);
+    }
   }
 
   /// 快捷键映射（仅桌面平台）：
@@ -994,7 +1156,7 @@ class _QuizScreenState extends State<QuizScreen> {
               );
             }
           }),
-      // 1-4 双态分发：批注态调色板，非批注态按选项顺序作答
+      // 1-6 双态分发：1-4 批注态调色板，非批注态按选项顺序作答（5/6 供五/六选题）
       const SingleActivator(LogicalKeyboardKey.digit1): () =>
           _digitKey(appState, 0),
       const SingleActivator(LogicalKeyboardKey.digit2): () =>
@@ -1003,6 +1165,10 @@ class _QuizScreenState extends State<QuizScreen> {
           _digitKey(appState, 2),
       const SingleActivator(LogicalKeyboardKey.digit4): () =>
           _digitKey(appState, 3),
+      const SingleActivator(LogicalKeyboardKey.digit5): () =>
+          answerGuarded(() => _answerByShortcut(appState, 4)),
+      const SingleActivator(LogicalKeyboardKey.digit6): () =>
+          answerGuarded(() => _answerByShortcut(appState, 5)),
       const SingleActivator(LogicalKeyboardKey.keyQ): () => guarded(() {
             _anno.setPenType(PenType.fine);
             _anno.setTool(AnnoTool.pen);
@@ -1021,12 +1187,24 @@ class _QuizScreenState extends State<QuizScreen> {
             // 选择工具仅持久批注提供（与工具栏一致）
             if (_annoPersistent) _anno.setTool(AnnoTool.select);
           }),
+      const SingleActivator(LogicalKeyboardKey.keyZ, control: true): () =>
+          guarded(() => _anno.undo()),
+      const SingleActivator(LogicalKeyboardKey.keyY, control: true): () =>
+          guarded(() => _anno.redo()),
+      const SingleActivator(LogicalKeyboardKey.keyZ,
+          control: true, shift: true): () => guarded(() => _anno.redo()),
       const SingleActivator(LogicalKeyboardKey.delete): () =>
           guarded(() => _anno.deleteSelected()),
-      LogicalKeySet(LogicalKeyboardKey.control, LogicalKeyboardKey.delete):
-          () => guarded(_confirmClearByShortcut),
-      const SingleActivator(LogicalKeyboardKey.escape): () =>
-          guarded(() => _finishAnnotate(appState)),
+      const SingleActivator(LogicalKeyboardKey.delete, control: true): () =>
+          guarded(_confirmClearByShortcut),
+      const SingleActivator(LogicalKeyboardKey.escape): () {
+        if (_focusInEditable()) return;
+        if (_annotating) {
+          _finishAnnotate(appState);
+        } else {
+          _handleExit(appState);
+        }
+      },
       const SingleActivator(LogicalKeyboardKey.enter): () =>
           answerGuarded(() => _submitOrAdvance(appState)),
       const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
@@ -1114,7 +1292,11 @@ class _QuizScreenState extends State<QuizScreen> {
     final isAnswered = isPractice
         ? _practiceAnswersMap.containsKey(appState.currentQuestionIndex)
         : appState.lastAnswerRecord != null;
-    if (isAnswered || _memorizeState) {
+    final curQid = q.id;
+    final isDeferred = curQid != null &&
+        (appState.multimodalContextFor(curQid)?.isDeferred ?? false);
+    final isSkipped = appState.isQuestionSkipped(appState.currentQuestionIndex);
+    if (isAnswered || _memorizeState || isDeferred || isSkipped) {
       _advanceQuestion(appState);
       return;
     }
@@ -1140,7 +1322,13 @@ class _QuizScreenState extends State<QuizScreen> {
     final isAnswered = isPractice
         ? _practiceAnswersMap.containsKey(appState.currentQuestionIndex)
         : appState.lastAnswerRecord != null;
-    if (!isPractice && !_memorizeState && !isAnswered) return;
+    final curQid = appState.currentQuestion?.id;
+    final isDeferred = curQid != null &&
+        (appState.multimodalContextFor(curQid)?.isDeferred ?? false);
+    final isSkipped = appState.isQuestionSkipped(appState.currentQuestionIndex);
+    if (!isPractice && !_memorizeState && !isAnswered && !isDeferred && !isSkipped) {
+      return;
+    }
     _advanceQuestion(appState);
   }
 
@@ -1149,6 +1337,15 @@ class _QuizScreenState extends State<QuizScreen> {
   /// 退出即丢）与已作答刷题（确认后走暂停保进度）；背题零落库、普通刷题尚未
   /// 作答都不产生记录，直接退出不打扰
   Future<void> _handleExit(AppState appState) async {
+    if (_submitting) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('正在提交判分，请稍候…'),
+          duration: Duration(seconds: 1),
+        ),
+      );
+      return;
+    }
     final isPractice = widget.quizMode == QuizMode.practice;
     if (!isPractice &&
         !appState.hasSessionAnswers &&
@@ -1169,7 +1366,7 @@ class _QuizScreenState extends State<QuizScreen> {
     }
     if (!isPractice && appState.pendingDeferredMultimodalCount > 0) {
       final pendingCount = appState.pendingDeferredMultimodalCount;
-      final choice = await showDialog<String>(
+      final choice = await showMaoDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('尚有待判分作答'),
@@ -1219,7 +1416,7 @@ class _QuizScreenState extends State<QuizScreen> {
         ? '退出后本次练习记录将不保存。'
         // v1.0.2 七项改进：退出改为暂停，进度保留可下次继续
         : '本次进度将保留，可下次从首页继续。';
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('退出刷题'),
@@ -1283,12 +1480,23 @@ class _QuizScreenState extends State<QuizScreen> {
         ),
       );
     }
-    final correctSet = question.questionType == 'multi_choice'
-        ? question.correctAnswer
-            .split(',')
-            .map((e) => e.trim().toUpperCase())
-            .toSet()
-        : {question.correctAnswer.toUpperCase().trim()};
+    final isTF = question.questionType == 'true_false';
+    final correctSet = isTF
+        ? {
+            QuizService.normalizeTrueFalse(question.correctAnswer) ??
+                question.correctAnswer.trim()
+          }
+        : question.questionType == 'multi_choice'
+            ? normalizeChoiceAnswer(question.correctAnswer)
+                .split(',')
+                .map((e) => e.trim().toUpperCase())
+                .where((e) => e.isNotEmpty)
+                .toSet()
+            : {
+                normalizeChoiceAnswer(question.correctAnswer)
+                    .toUpperCase()
+                    .trim()
+              };
     return Column(
         children: List.generate(options.length, (i) {
       final label = question.questionType == 'true_false'
@@ -1335,15 +1543,18 @@ class _QuizScreenState extends State<QuizScreen> {
   }) {
     final options = question.options;
     final isMulti = question.questionType == 'multi_choice';
-    final correctRaw = question.correctAnswer.toUpperCase().trim();
+    final correctNorm = normalizeChoiceAnswer(question.correctAnswer)
+        .toUpperCase()
+        .trim();
     final correctAnswers = isMulti
-        ? correctRaw.split(',').map((e) => e.trim()).toSet()
-        : {correctRaw};
+        ? correctNorm.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
+        : {correctNorm};
     final lastRecord = appState.lastAnswerRecord;
     final userRaw = lastRecord?.userAnswer ?? '';
+    final userNorm = normalizeChoiceAnswer(userRaw).toUpperCase().trim();
     final userAnswers = isMulti
-        ? userRaw.split(',').map((e) => e.trim().toUpperCase()).toSet()
-        : {userRaw.toUpperCase().trim()};
+        ? userNorm.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
+        : {userNorm};
     final practiceAnswer =
         _practiceAnswersMap[appState.currentQuestionIndex] ?? '';
     final practiceSel = isMulti
@@ -2071,7 +2282,7 @@ class _QuizScreenState extends State<QuizScreen> {
     }
     final ac = AppThemeColors.of(context);
     final hasStrokes = _anno.strokes.isNotEmpty;
-    final choice = await showModalBottomSheet<String>(
+    final choice = await showMaoBottomSheet<String>(
       context: context,
       constraints: const BoxConstraints(maxWidth: kSheetMaxWidth),
       builder: (sheetCtx) => SafeArea(
@@ -2141,6 +2352,7 @@ class _QuizScreenState extends State<QuizScreen> {
     Question q,
     String choice,
   ) async {
+    final submitIndex = appState.currentQuestionIndex;
     try {
       Uint8List? bytes;
       if (choice == 'draft') {
@@ -2156,34 +2368,40 @@ class _QuizScreenState extends State<QuizScreen> {
         questionId: q.id!,
       );
       if (!mounted) return;
-      final typed = _textAnswerController.text.trim();
+      final stillSameQuestion = appState.currentQuestion?.id == q.id;
+      final typed = stillSameQuestion ? _textAnswerController.text.trim() : '';
       if (appState.settings.multimodalGradeTiming ==
           MultimodalGradeTiming.onSummary) {
         appState.queueDeferredMultimodalSubmission(
-          questionIndex: appState.currentQuestionIndex,
+          questionIndex: submitIndex,
           question: q,
           imageBytes: bytes,
           imagePath: path,
           typedAnswer: typed,
         );
-        _textAnswerController.clear();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('已保存作答图，结算时统一判分'),
-            duration: Duration(milliseconds: 1400),
-          ),
-        );
-        _advanceQuestion(appState);
+        if (stillSameQuestion) {
+          _textAnswerController.clear();
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('已保存作答图，结算时统一判分'),
+              duration: Duration(milliseconds: 1400),
+            ),
+          );
+          _advanceQuestion(appState);
+        }
         return;
       }
 
-      _openSubjectiveReview(appState, oral: typed.isEmpty);
+      if (stillSameQuestion) {
+        _openSubjectiveReview(appState, oral: typed.isEmpty);
+      }
       unawaited(
         appState.runInstantMultimodalGrade(
           question: q,
           imageBytes: bytes,
           imagePath: path,
           typedAnswer: typed,
+          questionIndex: submitIndex,
         ),
       );
     } catch (e) {
@@ -2516,10 +2734,13 @@ class _QuizScreenState extends State<QuizScreen> {
           isCorrect: record.isCorrect,
         );
       }
+      final hasLocalAnalysis =
+          (appState.currentQuestion?.analysis?.trim().isNotEmpty ?? false);
       if (record != null &&
           record.isCorrect &&
           !appState.isLastQuestion &&
-          appState.settings.autoAdvanceOnCorrect) {
+          appState.settings.autoAdvanceOnCorrect &&
+          !(appState.settings.autoShowLocalAnalysis && hasLocalAnalysis)) {
         // v1.0.2 修复：延迟自动跳题前比对题号，
         // 用户在窗口内手动跳题或展开本地解析时不重复跳转
         // v1.0.2 UI 审查修复：600 → 800ms，给答案反馈留足节奏
@@ -2528,7 +2749,9 @@ class _QuizScreenState extends State<QuizScreen> {
         if (mounted &&
             appState.currentQuestionIndex == answeredIndex &&
             !_showLocalAnalysis &&
-            !_showAnalysis) {
+            !_showAnalysis &&
+            !_modalOpen &&
+            !_annotating) {
           _advanceQuestion(appState);
         }
       }
@@ -2546,7 +2769,7 @@ class _QuizScreenState extends State<QuizScreen> {
   void _playSound(String asset, AppState appState) {
     if (!appState.settings.soundEnabled) return;
     try {
-      _audioPlayer.play(AssetSource(asset));
+      unawaited(_audioPlayer.play(AssetSource(asset)).catchError((_) {}));
     } catch (_) {}
   }
 
@@ -2628,28 +2851,43 @@ class _QuizScreenState extends State<QuizScreen> {
       }
     } finally {
       _modalOpen = false;
+      if (mounted && !_focusInEditable()) {
+        _quizShortcutFocus.requestFocus();
+      }
     }
   }
 
-  void _showEditDialog(BuildContext context, AppState appState) {
+  Future<void> _showEditDialog(BuildContext context, AppState appState) async {
     final q = appState.currentQuestion;
     if (q == null) return;
-    showMaoDialog(
-      context: context,
-      builder: (ctx) => QuestionEditDialog(
-        question: q,
-        onSave: (r) async {
-          await appState.updateCurrentQuestion(r.title, r.answer, r.type,
-              images: r.images, analysis: r.analysis);
-          if (r.resetRecords) {
-            await appState.resetQuestionRecords(q.id!);
-          }
-          // v1.0.2 设计审查修复：已作答题目修改答案后按新答案重判，
-          // 否则判定显示与落库记录脱节
-          await appState.rejudgeCurrentAnswerAfterEdit();
-        },
-      ),
-    );
+    _modalOpen = true;
+    try {
+      await showMaoDialog(
+        context: context,
+        builder: (ctx) => QuestionEditDialog(
+          question: q,
+          onSave: (r) async {
+            await appState.saveQuestionEdits(
+              q,
+              title: r.title,
+              answer: r.answer,
+              type: r.type,
+              images: r.images,
+              analysis: r.analysis,
+              resetRecords: r.resetRecords,
+            );
+            if (r.resetRecords) return;
+            // v1.0.2 设计审查修复：已作答题目修改答案后按新答案重判，
+            // 否则判定显示与落库记录脱节（仅当编辑的是当前仍在展示的题）
+            if (appState.currentQuestion?.id == q.id) {
+              await appState.rejudgeCurrentAnswerAfterEdit();
+            }
+          },
+        ),
+      );
+    } finally {
+      _modalOpen = false;
+    }
   }
 
   void _showAnswerSheet(
@@ -2661,7 +2899,7 @@ class _QuizScreenState extends State<QuizScreen> {
     //   ② 「无法上下滑动来选择题目」——此前弹层里直接放 AnswerSheetWidget
     //      （内部是 Wrap，不滚动），50 题超出默认高度后被裁掉且滑不动。
     // 改用 DraggableScrollableSheet + 可滚动内容：折叠展开都顺，题目全可见。
-    showModalBottomSheet(
+    showMaoBottomSheet(
       context: context,
       isScrollControlled: true,
       // 平板适配：弹窗限宽居中
@@ -2833,12 +3071,14 @@ class _QuizScreenState extends State<QuizScreen> {
               ],
             ],
             if (qt == 'true_false') ...[
-              Text('你选择了: ${userAnswer == "对" ? "✓ 正确" : "✗ 错误"}',
+              Text(
+                  '你选择了: ${(QuizService.normalizeTrueFalse(userAnswer) ?? userAnswer) == "对" ? "✓ 正确" : "✗ 错误"}',
                   style: TextStyle(
                       fontSize: MaoType.body,
                       color: isCorrect ? ac.success : ac.danger)),
               if (!isCorrect)
-                Text('正确答案: ${correctAnswer == "对" ? "✓ 正确" : "✗ 错误"}',
+                Text(
+                    '正确答案: ${(QuizService.normalizeTrueFalse(correctAnswer) ?? correctAnswer) == "对" ? "✓ 正确" : "✗ 错误"}',
                     style: TextStyle(
                         fontSize: MaoType.body,
                         fontWeight: FontWeight.bold,
@@ -2861,12 +3101,14 @@ class _QuizScreenState extends State<QuizScreen> {
     final userAnswer = lastRecord?.userAnswer ?? '';
     final correctAnswer = question.correctAnswer.toUpperCase().trim();
     final isMulti = question.questionType == 'multi_choice';
+    final userNorm = normalizeChoiceAnswer(userAnswer).toUpperCase().trim();
+    final correctNorm = normalizeChoiceAnswer(correctAnswer).toUpperCase().trim();
     final userAnswers = isMulti
-        ? userAnswer.split(',').map((e) => e.trim().toUpperCase()).toSet()
-        : {userAnswer.toUpperCase().trim()};
+        ? userNorm.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
+        : {userNorm};
     final correctAnswers = isMulti
-        ? correctAnswer.split(',').map((e) => e.trim().toUpperCase()).toSet()
-        : {correctAnswer};
+        ? correctNorm.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
+        : {correctNorm};
 
     final options = question.options;
     if (options.isEmpty) return const SizedBox.shrink();
@@ -3182,12 +3424,11 @@ class _QuizScreenState extends State<QuizScreen> {
         duration: MaoMotion.effective(context, MaoMotion.normal),
         curve: MaoMotion.standard,
         alignment: Alignment.topCenter,
-        child: TweenAnimationBuilder<double>(
-          key: ValueKey(expanded),
-          tween: Tween(begin: 0, end: 1),
-          duration: MaoMotion.effective(context, MaoMotion.normal),
-          curve: MaoMotion.standard,
-          builder: (context, t, child) => Opacity(opacity: t, child: child),
+        child: MJSwitchFade(
+          switchKey: expanded,
+          animateSize: false,
+          slideDistance: 4,
+          duration: MaoMotion.normal,
           child: child,
         ),
       ),
@@ -3278,12 +3519,9 @@ class _QuizScreenState extends State<QuizScreen> {
         padding: const EdgeInsets.fromLTRB(8, 8, 8, 16),
         decoration: BoxDecoration(
           color: ac.background,
-          boxShadow: [
-            BoxShadow(
-                color: ac.border.withOpacity(0.08),
-                blurRadius: 10,
-                offset: const Offset(0, -2)),
-          ],
+          border: Border(
+            top: BorderSide(color: ac.border, width: MaoLine.width),
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -3580,6 +3818,15 @@ class _QuizScreenState extends State<QuizScreen> {
   /// （此前双击会因会话已 reset 抛未捕获 StateError）
   Future<void> _handleEndSession(AppState appState) async {
     if (_ending) return;
+    if (_submitting) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('正在提交判分，请稍候…'),
+          duration: Duration(seconds: 1),
+        ),
+      );
+      return;
+    }
     _ending = true;
     try {
       final skippedCount = appState.skippedQuestionCount;
@@ -3596,7 +3843,7 @@ class _QuizScreenState extends State<QuizScreen> {
       );
     } catch (e) {
       if (!mounted) return;
-      final retry = await showDialog<bool>(
+      final retry = await showMaoDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('保存失败'),
@@ -3639,7 +3886,10 @@ class _AdaptiveOptionsColumn extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, constraints) {
       final w = constraints.maxWidth;
-      final cols = (w / (_cellWidth + _hGap)).floor().clamp(1, children.length);
+      // 仅当容器本身 ≥620dp（如 920dp 独立刷题页）才启用双列；材料题窄右栏保持单列阅读
+      final cols = w < 620
+          ? 1
+          : (w / (_cellWidth + _hGap)).floor().clamp(1, children.length);
       if (cols <= 1) {
         return Column(children: children);
       }

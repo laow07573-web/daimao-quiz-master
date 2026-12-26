@@ -14,6 +14,30 @@
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-26
+
+### 新增
+- **Windows 桌面端与平板端原生体验升级**：
+  - Win32 工作区居中启动与 DWM 标题栏深浅色实时同步（`flashcard/window` 通道）；
+  - 支持鼠标侧键返回、桌面右键平面菜单、悬停/键盘聚焦反馈及全局键盘快捷键（`Ctrl+1~4` 切 Tab、`Ctrl+,` 打开设置、`Esc` 关抽屉等）；
+  - 强化 Wintab / Pointer 笔压与橡皮擦防误触、手写批注 30 步撤销/重做，并优化平板横竖屏双栏与断点适配。
+- **Mao Motion 4.0–4.2 原生丝滑动效与帧率优化**：
+  - 全局减速曲线 `fluidOut` 与弹簧物理预设，移动端双层平行视差转场与有状态过渡动画缓存；
+  - Android 锁定高刷显示模式（API 30+ 同步 `preferredRefreshRate`）并按几何/DPI 变更节流重设。
+
+### 改进
+- **全链路零卡顿重构**：
+  - 组件库消除空闲动画控制器、每帧 `LinearGradient.createShader()` 与多余 `saveLayer`（优化 `MJSurface`、`MaoPressScale`、`MJSwitchFade`、`MJCollapse`、`MJSkeleton`、`MaoStampMark`、`MaoInkLine`、`MaoShake`、`MaoStaggeredEntrance` 与 `TelemetryDotBarChart`）；
+  - `MainShell` 启用 Tab 懒挂载与独立合成层，切回首页不再递增统计版本，`StatsTab` 延后至切页动画完成后刷新并消除历史列表 N+1 SQL 查询；
+  - `HomeScreen` / `QuickStartScreen` / `BankManageScreen` / `SessionSummaryScreen` 改用精确 `Selector` 订阅；`QuizScreen` 并行批量加载切题元数据与 FSRS/统计；`MathTextRenderer.buildInlineSpans` 增加 64 条 LRU 缓存；`SettingsScreen` 采用局部 `_dirtyNotifier` 与独立 1Hz 临时码倒计时组件，输入打字零整页重建；
+  - 移除 `DatabaseService._onOpen` 冗余列检查 PRAGMA，全量测试增至 **1083 项**。
+- **正式版版本号升至 `2.0.1+23`**（`v2.0.1.23`）。
+
+### 修复
+- 完成 v2.0 全量代码审查（P0–P3），修复安全存储、局域网同步校验、答题与多模态状态竞态、导入解析边界等问题。
+- 修复 `StatsService.getPeriodLongestStreak` 跨夏令时日历日期推进、`QuizOptionRow` 在精密仪表风格下左侧竖条圆角裁切与 `QuestionNoteDrawer` 收起动画瞬跳问题。
+- 修复 `ProfileTab` 两个测试在 Linux CI 环境下的 FakeAsync 定时器竞态（`user_feedback_round3_test.dart` / `user_feedback_round4_test.dart`）。
+
 ## [2.0.0] - 2026-12-24
 
 ### 新增

@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show setEquals;
+import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import '../services/theme_service.dart';
@@ -90,13 +90,13 @@ class _YearHeatmapState extends State<YearHeatmap> {
     final weeks = _cachedWeeks;
 
     // 窄屏下 53 列如果强行均分，格子会缩到 2.65px、月份字缩到 2.3px 无法辨识；
-    // 当自然列宽 < 11dp 时自动启用横向滚动（最小格子列宽 11.5dp），
-    // 月份标签跨多列绘制不再压扁进单列。
+    // 当自然列宽 < 10dp 时自动启用横向滚动（默认 1280×800 桌面并排态约 10.5dp 可完整铺开一年；
+    // 360dp 手机约 5.8dp 仍保持横向滚动）。
     return LayoutBuilder(
       builder: (context, constraints) {
         final availW = math.max(0.0, constraints.maxWidth - _labelWidth);
         final naturalCellW = weeks.isEmpty ? 0.0 : availW / weeks.length;
-        final needsScroll = naturalCellW < 11.0;
+        final needsScroll = naturalCellW < 10.0;
         final cellW = needsScroll
             ? 12.0
             : math.min(naturalCellW, _maxCellW);
@@ -458,8 +458,7 @@ class _HeatmapPainter extends CustomPainter {
       old.accent != accent ||
       old.empty != empty ||
       old.dotMatrix != dotMatrix ||
-      old.dailyTotals.length != dailyTotals.length ||
-      !identical(old.dailyTotals, dailyTotals) ||
+      !mapEquals(old.dailyTotals, dailyTotals) ||
       !setEquals(old.vacationDays, vacationDays);
 
   @override

@@ -48,6 +48,7 @@ class DatabaseService {
   static DatabaseService? _instance;
   static Database? _database;
   static Future<Database>? _initFuture;
+  static int _lifecycleEpoch = 0;
   static Completer<void>? _exclusiveOp;
 
   /// 测试用：覆盖数据库文件路径（多测试文件并行时按文件隔离，防互相清库）
@@ -67,6 +68,8 @@ class DatabaseService {
     }
     final gate = Completer<void>();
     _exclusiveOp = gate;
+    _lastLifecycleWasClose = false;
+    _lifecycleEpoch++;
     try {
       return await action();
     } finally {
@@ -77,19 +80,60 @@ class DatabaseService {
     }
   }
 
-  Future<Database> get database async {
-    final op = _exclusiveOp;
-    if (op != null) await op.future;
-    final existing = _database;
-    if (existing != null) return existing;
-    _initFuture ??= _initDatabase().then((db) {
-      _database = db;
-      return db;
-    }).whenComplete(() {
-      _initFuture = null;
-    });
-    return await _initFuture!;
+  /// 关闭当前已打开或正在初始化中的数据库实例（必须在生命周期互斥内调用）。
+  Future<Database?> _drainAndCloseActiveDb() async {
+    final inflight = _initFuture;
+    _initFuture = null;
+    if (inflight != null) {
+      try {
+        final d = await inflight.timeout(const Duration(seconds: 5));
+        if (d.isOpen) await d.close();
+      } catch (_) {}
+    }
+    final db = _database;
+    _database = null;
+    if (db != null && db.isOpen) {
+      await db.close();
+    }
+    return db;
   }
+
+  Future<Database> get database async {
+    while (true) {
+      while (_exclusiveOp != null) {
+        await _exclusiveOp!.future;
+      }
+      final existing = _database;
+      if (existing != null) return existing;
+      final epoch = _lifecycleEpoch;
+      final init = _initFuture ??= _initDatabase().then((db) async {
+        if (epoch != _lifecycleEpoch) {
+          // 期间发生了 close / reset / importBackup：立即关闭旧句柄并结束 inflight，
+          // 绝不在 inflight 内部等待 _exclusiveOp（防止与 _drainAndCloseActiveDb 互等死锁）。
+          if (db.isOpen) await db.close();
+          return db;
+        }
+        _database = db;
+        return db;
+      }).whenComplete(() {
+        if (epoch == _lifecycleEpoch) {
+          _initFuture = null;
+        }
+      });
+      final db = await init;
+      if (epoch != _lifecycleEpoch) {
+        while (_exclusiveOp != null) {
+          await _exclusiveOp!.future;
+        }
+        final replacement = _database;
+        if (replacement != null && replacement.isOpen) return replacement;
+        if (!_lastLifecycleWasClose) continue;
+      }
+      return db;
+    }
+  }
+
+  bool _lastLifecycleWasClose = false;
 
   Future<String> _resolveDbPath() async {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -131,7 +175,12 @@ class DatabaseService {
   /// （例如 v13 老包升级到新增了 chapter/subject 列的 v13 新包），sqflite 不会触发
   /// onUpgrade；这里做一次轻量列检查，发现缺列立即幂等补齐，避免 `no such column`。
   Future<void> _onOpen(Database db) async {
-    await _ensureColumns(db);
+    if (!await _hasCompleteSchema(db)) {
+      await _ensureSchema(db);
+      await _ensureColumns(db);
+      await _ensureV11Tables(db);
+      await _ensureIndexes(db);
+    }
   }
 
   static String _questionNoteKey(int questionId) => 'q_note_$questionId';
@@ -1140,15 +1189,19 @@ class DatabaseService {
   /// 已经是 v11 形态（含 origin_device / device_id 列）就原样保留：重建会给既有行
   /// 换新 uid、把归属一律写成本机——重复执行会破坏同步身份、把他端数据误判为本机。
   Future<void> _ensureV11Tables(Database db) async {
-    final deviceId = await DeviceService.instance.deviceId;
+    String? cachedDeviceId;
+    Future<String> getDeviceId() async =>
+        cachedDeviceId ??= await DeviceService.instance.deviceId;
     const uuid = Uuid();
 
     // 兜底：万一 error_book 已是 v11 形态却缺 uid 列（半迁移），在这里补上——
     // [_createSyncIndexes] 会给 error_book.uid 建唯一索引，缺列会直接报错。
     await _addColumnIfMissing(db, 'error_book', 'uid', 'TEXT');
     if (!(await _tableColumns(db, 'error_book')).contains('origin_device')) {
-      final ebRows =
-          await db.rawQuery('SELECT id, question_id, added_at FROM error_book');
+      final ebRows = await db.rawQuery(
+        'SELECT e.id, e.question_id, e.added_at FROM error_book e '
+        'INNER JOIN questions q ON q.id = e.question_id',
+      );
       await db.execute('DROP TABLE error_book');
       await db.execute('''
         CREATE TABLE IF NOT EXISTS error_book (
@@ -1162,6 +1215,7 @@ class DatabaseService {
         )
       ''');
       if (ebRows.isNotEmpty) {
+        final deviceId = await getDeviceId();
         final batch = db.batch();
         for (final r in ebRows) {
           batch.insert('error_book', {
@@ -1179,7 +1233,9 @@ class DatabaseService {
     if (!(await _tableColumns(db, 'question_annotations'))
         .contains('device_id')) {
       final anRows = await db.rawQuery(
-          'SELECT question_id, data, updated_at FROM question_annotations');
+        'SELECT a.question_id, a.data, a.updated_at FROM question_annotations a '
+        'INNER JOIN questions q ON q.id = a.question_id',
+      );
       await db.execute('DROP TABLE question_annotations');
       await db.execute('''
         CREATE TABLE IF NOT EXISTS question_annotations (
@@ -1192,6 +1248,7 @@ class DatabaseService {
         )
       ''');
       if (anRows.isNotEmpty) {
+        final deviceId = await getDeviceId();
         final batch = db.batch();
         for (final r in anRows) {
           batch.insert('question_annotations', {
@@ -1385,11 +1442,28 @@ class DatabaseService {
   Future<void> upsertErrorBookEntry(
       DatabaseExecutor db, Map<String, dynamic> row) async {
     if (row['question_id'] == null) return;
+    final originDevice = row['origin_device'];
+    if (originDevice is! String || originDevice.trim().isEmpty) return;
+    final uid = row['uid'];
+    if (uid is String && uid.isNotEmpty) {
+      final byUid = await db.query(
+        'error_book',
+        columns: ['id'],
+        where: 'uid = ?',
+        whereArgs: [uid],
+        limit: 1,
+      );
+      if (byUid.isNotEmpty) return;
+    }
     final rows = await db.query('error_book',
         where: 'question_id = ? AND origin_device = ?',
-        whereArgs: [row['question_id'], row['origin_device']]);
+        whereArgs: [row['question_id'], originDevice]);
     if (rows.isEmpty) {
-      await db.insert('error_book', row);
+      await db.insert(
+        'error_book',
+        row,
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
       return;
     }
     // 旧库回填前 uid 可能为空：补上，保证重复推送幂等
@@ -2397,6 +2471,29 @@ class DatabaseService {
     return rows.map((r) => r['name'] as String).toList();
   }
 
+  /// 批量读取多个会话关联的题库名（消除历史列表 N+1 SQL 查询）
+  Future<Map<int, List<String>>> getSessionBankNamesBatch(
+      List<int> sessionIds) async {
+    if (sessionIds.isEmpty) return const {};
+    final db = await database;
+    final placeholders = List.filled(sessionIds.length, '?').join(',');
+    final rows = await db.rawQuery('''
+      SELECT sb.session_id, qb.name FROM session_banks sb
+      JOIN question_banks qb ON qb.id = sb.bank_id
+      WHERE sb.session_id IN ($placeholders)
+      ORDER BY qb.name
+    ''', sessionIds);
+    final result = <int, List<String>>{};
+    for (final r in rows) {
+      final sid = (r['session_id'] as num?)?.toInt();
+      final name = r['name'] as String?;
+      if (sid != null && name != null) {
+        (result[sid] ??= []).add(name);
+      }
+    }
+    return result;
+  }
+
   /// 全部真实会话（按开始时间倒序）。correct/wrong 为派生值
   /// （LEFT JOIN 汇总未隐藏的真实作答），与统计口径一致：
   /// 进程被杀后的未完成会话也能显示真实正确率，隐藏今日后同步剔除。
@@ -2635,8 +2732,11 @@ class DatabaseService {
 
   /// 关闭数据库（若当前无已打开实例则直接返回，不再误开新库或跨 Zone 卡死）
   Future<void> close() async {
-    final op = _exclusiveOp;
-    if (op != null) await op.future;
+    while (_exclusiveOp != null) {
+      await _exclusiveOp!.future;
+    }
+    _lifecycleEpoch++;
+    _lastLifecycleWasClose = true;
     _initFuture = null;
     final db = _database;
     _database = null;
@@ -2649,13 +2749,8 @@ class DatabaseService {
   /// 下次访问自动重建空库
   Future<void> resetDatabase() async {
     await _runLifecycleExclusive(() async {
-      _initFuture = null;
-      final db = _database;
-      _database = null;
+      final db = await _drainAndCloseActiveDb();
       final path = db?.path ?? await _resolveDbPath();
-      if (db != null && db.isOpen) {
-        await db.close();
-      }
       for (final p in [path, '$path-wal', '$path-shm', '$path-journal']) {
         final f = File(p);
         if (f.existsSync()) await f.delete();
@@ -3082,8 +3177,26 @@ class DatabaseService {
       final oldCorrect = (record['is_correct'] as int) == 1;
       if (oldCorrect == isCorrect) return;
 
-      await txn.update('answer_records', {'is_correct': isCorrect ? 1 : 0},
-          where: 'id = ?', whereArgs: [recordId]);
+      final oldAtStr = (record['answered_at'] as String?) ?? '';
+      final oldDt = DateTime.tryParse(oldAtStr);
+      String nextAtStr;
+      if (oldDt != null) {
+        // 同日微增时间戳，确保 LAN 同步按 answered_at 传播改判且不改变日历统计归属日
+        final bumped = oldDt.add(const Duration(milliseconds: 1));
+        final sameDay = bumped.year == oldDt.year &&
+            bumped.month == oldDt.month &&
+            bumped.day == oldDt.day;
+        nextAtStr = sameDay
+            ? bumped.toIso8601String()
+            : oldDt.add(const Duration(microseconds: 1)).toIso8601String();
+      } else {
+        nextAtStr = DateTime.now().toIso8601String();
+      }
+      await txn.update(
+          'answer_records',
+          {'is_correct': isCorrect ? 1 : 0, 'answered_at': nextAtStr},
+          where: 'id = ?',
+          whereArgs: [recordId]);
 
       // 会话统计修正
       final sessionId = record['session_id'];
@@ -3163,6 +3276,23 @@ class DatabaseService {
       WHERE hidden = 1 AND date(answered_at) = date(?)
     ''', [day.toIso8601String()]);
     return (rows.first['cnt'] as int?) ?? 0;
+  }
+
+  /// 稀疏读取全部有作答记录的日期与题量（key: 'YYYY-MM-DD'），
+  /// 避免「全部」周期连击统计分配 3650 天占位列表。
+  Future<Map<String, int>> getActiveDailyTotals() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT date(answered_at) as day, COUNT(*) as total
+      FROM answer_records
+      WHERE hidden = 0 AND source IN ${DatabaseService.sourceFilter}
+      GROUP BY date(answered_at)
+      ORDER BY day ASC
+    ''');
+    return {
+      for (final r in rows)
+        if (r['day'] is String) r['day'] as String: (r['total'] as num?)?.toInt() ?? 0,
+    };
   }
 
   /// 最近 N 天每日刷题量（无记录天补占位 total=0，COUNT 保证 int）
@@ -3719,7 +3849,8 @@ class DatabaseService {
           return '备份包含不允许的触发器或视图，已拒绝导入';
         }
         if (type == 'table') {
-          if (sql.contains('CREATE VIRTUAL TABLE')) {
+          if (RegExp(r'\bVIRTUAL\s+TABLE\b', caseSensitive: false)
+              .hasMatch(sql)) {
             return '备份包含不允许的虚拟表，已拒绝导入';
           }
           if (!name.startsWith('sqlite_') &&
@@ -3740,25 +3871,35 @@ class DatabaseService {
         return '文件不是有效的数据库备份（版本信息缺失或非法）';
       }
       final tables = await tmpDb.rawQuery(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-          "('question_banks','questions','answer_records','settings')");
+          "SELECT name FROM sqlite_master WHERE type='table'");
       final names = tables.map((r) => r['name']).toSet();
-      for (final t in [
+      const coreTables = [
         'question_banks',
         'questions',
         'answer_records',
-        'settings'
-      ]) {
+        'settings',
+        'quiz_sessions',
+        'error_book',
+        'fsrs_cards',
+        'question_annotations',
+        'follow_up_messages',
+        'ai_cache',
+      ];
+      for (final t in coreTables) {
         if (!names.contains(t)) return '备份缺少核心表: $t';
       }
-      // v8 新增表存在性（旧版本备份导入后由 onUpgrade 建表，故只校验 v8 备份）
+      // v8 新增表存在性（旧版本备份导入后由 onUpgrade 建表，故只校验 v8+ 备份）
       if (version >= 8) {
-        final extraTables = await tmpDb.rawQuery(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-            "('session_banks','session_questions')");
-        final extraNames = extraTables.map((r) => r['name']).toSet();
         for (final t in ['session_banks', 'session_questions']) {
-          if (!extraNames.contains(t)) return '备份缺少核心表: $t';
+          if (!names.contains(t)) return '备份缺少核心表: $t';
+        }
+      }
+      if (version >= 12 && !names.contains('question_images')) {
+        return '备份缺少核心表: question_images';
+      }
+      if (version >= 13) {
+        for (final t in ['bank_groups', 'bank_group_refs']) {
+          if (!names.contains(t)) return '备份缺少核心表: $t';
         }
       }
       // v1.0.2 设计审查修复：关键列存在性校验（防 user_version 伪造但缺列的库）。
@@ -3840,13 +3981,8 @@ class DatabaseService {
         final err = await validateBackupFile(effectivePath);
         if (err != null) return err;
         final swapErr = await _runLifecycleExclusive<String?>(() async {
-          _initFuture = null;
-          final db = _database;
-          _database = null;
+          final db = await _drainAndCloseActiveDb();
           final target = db?.path ?? await _resolveDbPath();
-          if (db != null && db.isOpen) {
-            await db.close();
-          }
           // 先复制到临时文件，成功后再替换，避免复制中断产生半写入库
           final tmpPath = '$target.importing';
           await File(effectivePath).copy(tmpPath);
@@ -3858,7 +3994,8 @@ class DatabaseService {
             return '导入失败：临时文件校验未通过（$tmpErr）';
           }
           final backupOld = '$target.pre-import';
-          if (File(target).existsSync()) {
+          final hadOld = File(target).existsSync();
+          if (hadOld) {
             try {
               await File(backupOld).delete();
             } catch (_) {}
@@ -3868,26 +4005,86 @@ class DatabaseService {
             await File(tmpPath).rename(target);
           } catch (e) {
             // 替换失败：还原旧库，数据不丢
-            try {
-              await File(backupOld).rename(target);
-            } catch (_) {}
+            if (hadOld && File(backupOld).existsSync()) {
+              try {
+                await File(backupOld).rename(target);
+              } catch (_) {}
+            }
             try {
               await File(tmpPath).delete();
             } catch (_) {}
             return '导入失败：替换数据库失败（已还原原库）';
           }
-          // 清理旧库残留的 wal/shm/journal（防下次打开读取旧事务日志）
-          for (final p in ['$target-wal', '$target-shm', '$target-journal']) {
-            final f = File(p);
-            if (f.existsSync()) {
+          // 将旧库伴随的 wal/shm/journal 临时移到备份路径（而非提前删除），
+          // 确保新库校验失败回滚时可完整还原未 checkpoint 的旧事务日志。
+          final movedSidecars = <String>[];
+          for (final suffix in ['-wal', '-shm', '-journal']) {
+            final src = File('$target$suffix');
+            final bak = File('$backupOld$suffix');
+            if (src.existsSync()) {
               try {
-                await f.delete();
+                if (bak.existsSync()) await bak.delete();
+                await src.rename(bak.path);
+                movedSidecars.add(suffix);
               } catch (_) {}
             }
           }
+          // 在删除 backupOld 之前必须成功打开并验证新库完整性；失败则回滚旧库与日志
+          Database? reopened;
           try {
-            await File(backupOld).delete();
-          } catch (_) {}
+            reopened = await _initDatabase();
+            if (!await _hasCompleteSchema(reopened)) {
+              throw StateError('新库表结构不完整');
+            }
+            await reopened.rawQuery('SELECT COUNT(*) FROM question_banks');
+            _database = reopened;
+          } catch (e) {
+            try {
+              if (reopened != null && reopened.isOpen) {
+                await reopened.close();
+              }
+            } catch (_) {}
+            _database = null;
+            _initFuture = null;
+            try {
+              if (File(target).existsSync()) await File(target).delete();
+            } catch (_) {}
+            for (final p in ['$target-wal', '$target-shm', '$target-journal']) {
+              final f = File(p);
+              if (f.existsSync()) {
+                try {
+                  await f.delete();
+                } catch (_) {}
+              }
+            }
+            if (hadOld && File(backupOld).existsSync()) {
+              try {
+                await File(backupOld).rename(target);
+              } catch (_) {}
+            }
+            for (final suffix in movedSidecars) {
+              final bak = File('$backupOld$suffix');
+              if (bak.existsSync()) {
+                try {
+                  await bak.rename('$target$suffix');
+                } catch (_) {}
+              }
+            }
+            return '导入失败：无法打开并校验恢复后的数据库（已还原原库：$e）';
+          }
+          if (File(backupOld).existsSync()) {
+            try {
+              await File(backupOld).delete();
+            } catch (_) {}
+          }
+          for (final suffix in movedSidecars) {
+            final bak = File('$backupOld$suffix');
+            if (bak.existsSync()) {
+              try {
+                await bak.delete();
+              } catch (_) {}
+            }
+          }
           return null;
         });
         if (swapErr != null) return swapErr;
@@ -3920,6 +4117,12 @@ class DatabaseService {
               ep.trim().isNotEmpty &&
               !ApiEndpoint.isSafeEndpoint(ep)) {
             await setSetting('api_endpoint', ApiEndpoint.fallback);
+          }
+          final vep = await getSetting('vision_api_endpoint');
+          if (vep != null &&
+              vep.trim().isNotEmpty &&
+              !ApiEndpoint.isSafeEndpoint(vep)) {
+            await setSetting('vision_api_endpoint', '');
           }
         } catch (_) {}
         DebugLogService.instance.log('DB', 'importBackup success');

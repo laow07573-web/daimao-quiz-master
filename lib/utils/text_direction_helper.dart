@@ -12,7 +12,7 @@ bool isRtlCodeUnit(int cu) {
       (cu >= 0x0870 && cu <= 0x089F) || // Arabic Extended-B
       (cu >= 0x08A0 && cu <= 0x08FF) || // Arabic Extended-A
       (cu >= 0xFB50 && cu <= 0xFDFF) || // Arabic Presentation Forms-A
-      (cu >= 0xFE70 && cu <= 0xFEFF); // Arabic Presentation Forms-B
+      (cu >= 0xFE70 && cu <= 0xFEFE); // Arabic Presentation Forms-B (排除 U+FEFF BOM)
 }
 
 /// 判断码元是否属于强从左向右文字区块（拉丁、希腊、西里尔、中日韩文字）。

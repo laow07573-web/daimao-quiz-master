@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../utils/draft_image_exporter.dart';
+import '../utils/image_safety.dart';
 
 /// 纸质草稿拍照 / 相册文件选图服务（零额外三方相机插件依赖）。
 ///
@@ -26,6 +27,10 @@ class CameraCaptureService {
     final file = File(path);
     if (!file.existsSync()) return null;
     try {
+      final len = await file.length();
+      if (len <= 0 || len > ImageSafety.maxRawImageBytes) {
+        throw const FormatException('拍摄图片体积超出安全上限');
+      }
       final raw = await file.readAsBytes();
       return await compute(DraftImageExporter.compressImageForIsolate, raw);
     } finally {
@@ -40,16 +45,24 @@ class CameraCaptureService {
     final res = await FilePicker.platform.pickFiles(
       type: FileType.image,
       allowMultiple: false,
-      withData: true,
+      withData: false,
     );
     if (res == null || res.files.isEmpty) return null;
     final picked = res.files.single;
-    Uint8List? raw = picked.bytes;
-    if (raw == null && picked.path != null && picked.path!.isNotEmpty) {
+    Uint8List? raw;
+    if (picked.path != null && picked.path!.isNotEmpty) {
       final f = File(picked.path!);
-      if (f.existsSync()) {
-        raw = await f.readAsBytes();
+      if (!f.existsSync()) return null;
+      final len = await f.length();
+      if (len <= 0 || len > ImageSafety.maxRawImageBytes) {
+        throw const FormatException('所选图片体积超出安全上限（最大 10 MB）');
       }
+      raw = await f.readAsBytes();
+    } else if (picked.bytes != null && picked.bytes!.isNotEmpty) {
+      if (picked.bytes!.length > ImageSafety.maxRawImageBytes) {
+        throw const FormatException('所选图片体积超出安全上限（最大 10 MB）');
+      }
+      raw = picked.bytes;
     }
     if (raw == null || raw.isEmpty) return null;
     return await compute(DraftImageExporter.compressImageForIsolate, raw);

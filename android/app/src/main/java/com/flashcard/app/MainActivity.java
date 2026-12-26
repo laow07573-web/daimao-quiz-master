@@ -6,9 +6,12 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.view.Display;
+import android.view.WindowManager;
 import androidx.core.content.FileProvider;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
@@ -26,8 +29,107 @@ public class MainActivity extends FlutterActivity {
     private static final int REQ_CAPTURE_PHOTO = 2002;
     private static final int REQ_CAMERA_PERMISSION = 2003;
 
+    private static final String KEY_PENDING_CAPTURE_PATH = "pending_capture_path";
     private MethodChannel.Result pendingCameraResult;
     private File pendingCaptureFile;
+    private MethodChannel.Result pendingNotificationPermissionResult;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            String savedPath = savedInstanceState.getString(KEY_PENDING_CAPTURE_PATH);
+            if (savedPath != null && !savedPath.isEmpty()) {
+                pendingCaptureFile = new File(savedPath);
+            }
+        }
+        pruneStaleCaptureFiles();
+        enableHighRefreshRate();
+    }
+
+    private int lastScreenW = -1;
+    private int lastScreenH = -1;
+    private int lastDensityDpi = -1;
+
+    /// 锁定当前分辨率支持的最高刷新率（如 90Hz/120Hz/144Hz），
+    /// 避免 Android 系统在刷题与手势动画期间降频至 60Hz。
+    private void enableHighRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        try {
+            Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (display == null) return;
+            Display.Mode current = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (current == null || modes == null) return;
+            Display.Mode best = current;
+            for (Display.Mode mode : modes) {
+                if (mode != null
+                        && mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && mode.getRefreshRate() > best.getRefreshRate()) {
+                    best = mode;
+                }
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            boolean changed = false;
+            if (lp.preferredDisplayModeId != best.getModeId()) {
+                lp.preferredDisplayModeId = best.getModeId();
+                changed = true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && Math.abs(lp.preferredRefreshRate - best.getRefreshRate()) > 0.1f) {
+                lp.preferredRefreshRate = best.getRefreshRate();
+                changed = true;
+            }
+            if (changed) {
+                getWindow().setAttributes(lp);
+            }
+            android.content.res.Configuration cfg = getResources().getConfiguration();
+            lastScreenW = cfg.screenWidthDp;
+            lastScreenH = cfg.screenHeightDp;
+            lastDensityDpi = cfg.densityDpi;
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig.screenWidthDp != lastScreenW
+                || newConfig.screenHeightDp != lastScreenH
+                || newConfig.densityDpi != lastDensityDpi) {
+            enableHighRefreshRate();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingCaptureFile != null) {
+            outState.putString(KEY_PENDING_CAPTURE_PATH, pendingCaptureFile.getAbsolutePath());
+        }
+    }
+
+    private void pruneStaleCaptureFiles() {
+        try {
+            File dir = new File(getCacheDir(), "captures");
+            if (!dir.exists() || !dir.isDirectory()) return;
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            long cutoff = System.currentTimeMillis() - 3600_000L;
+            String activePath = pendingCaptureFile != null ? pendingCaptureFile.getAbsolutePath() : null;
+            for (File f : files) {
+                if (activePath != null && f.getAbsolutePath().equals(activePath)) continue;
+                if (f.isFile() && f.getName().startsWith("cap_") && f.lastModified() < cutoff) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     // 局域网同步（v11）：Wi-Fi 默认丢弃广播/多播 UDP 包，
     // 持有 MulticastLock 才能收到对端发现信标（需 CHANGE_WIFI_MULTICAST_STATE）
@@ -111,11 +213,13 @@ public class MainActivity extends FlutterActivity {
                         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                                 == PackageManager.PERMISSION_GRANTED) {
                             result.success(true);
+                        } else if (pendingNotificationPermissionResult != null) {
+                            result.error("BUSY", "通知权限请求正在进行中", null);
                         } else {
+                            pendingNotificationPermissionResult = result;
                             requestPermissions(
                                     new String[]{Manifest.permission.POST_NOTIFICATIONS},
                                     REQ_NOTIFICATION_PERMISSION);
-                            result.success(false);
                         }
                     } else {
                         result.success(true);
@@ -250,6 +354,14 @@ public class MainActivity extends FlutterActivity {
         }
     }
 
+    private void finishNotificationPermissionResult(boolean granted) {
+        MethodChannel.Result r = pendingNotificationPermissionResult;
+        pendingNotificationPermissionResult = null;
+        if (r != null) {
+            r.success(granted);
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(
             int requestCode, String[] permissions, int[] grantResults) {
@@ -261,6 +373,10 @@ public class MainActivity extends FlutterActivity {
             } else {
                 finishCameraResult(null);
             }
+        } else if (requestCode == REQ_NOTIFICATION_PERMISSION) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            finishNotificationPermissionResult(granted);
         }
     }
 
@@ -273,9 +389,14 @@ public class MainActivity extends FlutterActivity {
                     && pendingCaptureFile != null
                     && pendingCaptureFile.exists()
                     && pendingCaptureFile.length() > 0) {
-                String path = pendingCaptureFile.getAbsolutePath();
-                pendingCaptureFile = null;
-                finishCameraResult(path);
+                if (pendingCameraResult != null) {
+                    String path = pendingCaptureFile.getAbsolutePath();
+                    pendingCaptureFile = null;
+                    finishCameraResult(path);
+                } else {
+                    // 进程被系统回收重建后 FlutterEngine 回调通道已丢失，立即清理临时照片防泄漏
+                    cleanupCaptureFile();
+                }
             } else {
                 cleanupCaptureFile();
                 finishCameraResult(null);
@@ -285,8 +406,13 @@ public class MainActivity extends FlutterActivity {
 
     @Override
     protected void onDestroy() {
-        cleanupCaptureFile();
+        // 系统在后台回收 Activity 或配置变更时不要删除正在写入的拍照临时文件；
+        // 遗留文件会在下次启动 onCreate() 的 pruneStaleCaptureFiles() 中清理。
+        if (isFinishing() && !isChangingConfigurations()) {
+            cleanupCaptureFile();
+        }
         finishCameraResult(null);
+        finishNotificationPermissionResult(false);
         try {
             if (multicastLock != null && multicastLock.isHeld()) {
                 multicastLock.release();

@@ -144,6 +144,7 @@ class HomeWorkbenchView extends StatelessWidget {
                 compact ? MaoWorkbench.compactGutter : MaoWorkbench.gutter;
             if (!isWideLayout(context)) {
               return SingleChildScrollView(
+                key: const PageStorageKey<String>('home-workbench-scroll'),
                 padding: const EdgeInsets.fromLTRB(
                     MaoSpace.md, MaoSpace.sm, MaoSpace.md, MaoSpace.xxl),
                 child: _Main(
@@ -168,6 +169,7 @@ class HomeWorkbenchView extends StatelessWidget {
               );
             }
             return SingleChildScrollView(
+              key: const PageStorageKey<String>('home-workbench-scroll'),
               child: Align(
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
@@ -189,6 +191,8 @@ class HomeWorkbenchView extends StatelessWidget {
                             onSelect: onSelectBank,
                             onOpenBankManage: onOpenBankManage,
                             onImport: onImport,
+                            onStartQuiz: onContinue,
+                            onWrongBook: onWrongBook,
                           ),
                         );
                         final main = _Main(
@@ -196,7 +200,16 @@ class HomeWorkbenchView extends StatelessWidget {
                           notices: notices,
                           compact: compact,
                           mobile: false,
-                          leading: null,
+                          leading: stacked
+                              ? GuideAnchor(
+                                  id: GuideAnchorIds.homeShelf,
+                                  child: _MobileShelf(
+                                    data: data,
+                                    onSelect: onSelectBank,
+                                    onOpenBankManage: onOpenBankManage,
+                                  ),
+                                )
+                              : null,
                           onContinue: onContinue,
                           onNewRound: onNewRound,
                           onWrongBook: onWrongBook,
@@ -204,14 +217,7 @@ class HomeWorkbenchView extends StatelessWidget {
                           onRefresh: onRefresh,
                         );
                         if (stacked) {
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              shelf,
-                              const SizedBox(height: MaoSpace.xl),
-                              main,
-                            ],
-                          );
+                          return main;
                         }
                         return Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -244,12 +250,16 @@ class _Shelf extends StatelessWidget {
     required this.onSelect,
     required this.onOpenBankManage,
     required this.onImport,
+    required this.onStartQuiz,
+    required this.onWrongBook,
   });
 
   final WorkbenchData data;
   final ValueChanged<int> onSelect;
   final VoidCallback onOpenBankManage;
   final VoidCallback onImport;
+  final VoidCallback onStartQuiz;
+  final VoidCallback onWrongBook;
 
   @override
   Widget build(BuildContext context) {
@@ -297,6 +307,12 @@ class _Shelf extends StatelessWidget {
             bank: bank,
             selected: bank.id == data.currentBankId,
             onTap: () => onSelect(bank.id),
+            onContextStart: () {
+              onSelect(bank.id);
+              onStartQuiz();
+            },
+            onContextManage: onOpenBankManage,
+            onContextWrongBook: onWrongBook,
           ),
         const SizedBox(height: MaoSpace.md),
         OutlinedButton(
@@ -327,7 +343,9 @@ class _Shelf extends StatelessWidget {
         ),
         const SizedBox(height: MaoSpace.sm),
         _TextAction(
-          label: '全部题库',
+          label: data.banks.length > 8
+              ? '全部题库 (${data.banks.length})'
+              : '全部题库',
           trailingArrow: true,
           expand: true,
           onTap: onOpenBankManage,
@@ -343,12 +361,18 @@ class _ShelfRow extends StatefulWidget {
     required this.selected,
     required this.onTap,
     this.cardMode = false,
+    this.onContextStart,
+    this.onContextManage,
+    this.onContextWrongBook,
   });
 
   final WorkbenchBank bank;
   final bool selected;
   final VoidCallback onTap;
   final bool cardMode;
+  final VoidCallback? onContextStart;
+  final VoidCallback? onContextManage;
+  final VoidCallback? onContextWrongBook;
 
   @override
   State<_ShelfRow> createState() => _ShelfRowState();
@@ -379,15 +403,57 @@ class _ShelfRowState extends State<_ShelfRow> {
       bg = Colors.transparent;
     }
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: AnimatedContainer(
-        key: ValueKey((isTelemetry, widget.cardMode)),
-        duration:
-            MaoMotion.effective(context, const Duration(milliseconds: 160)),
-        curve: const Cubic(0.22, 1, 0.36, 1),
+    Future<void> showContextMenu(Offset globalPos) async {
+      if (!isDesktopPlatform(context)) return;
+      final items = <MaoMenuItem<String>>[
+        if (widget.onContextStart != null)
+          const MaoMenuItem(
+            value: 'start',
+            label: '开始刷题',
+            icon: Icons.play_arrow_outlined,
+          ),
+        if (widget.onContextManage != null)
+          const MaoMenuItem(
+            value: 'manage',
+            label: '管理题库',
+            icon: Icons.folder_outlined,
+          ),
+        if (widget.onContextWrongBook != null)
+          const MaoMenuItem(
+            value: 'wrong',
+            label: '查看错题本',
+            icon: Icons.bookmark_border,
+          ),
+      ];
+      if (items.isEmpty) return;
+      final action = await showMaoContextMenu<String>(
+        context: context,
+        globalPosition: globalPos,
+        items: items,
+      );
+      if (!mounted || action == null) return;
+      switch (action) {
+        case 'start':
+          widget.onContextStart?.call();
+        case 'manage':
+          widget.onContextManage?.call();
+        case 'wrong':
+          widget.onContextWrongBook?.call();
+      }
+    }
+
+    return GestureDetector(
+      onSecondaryTapUp: isDesktopPlatform(context)
+          ? (d) => showContextMenu(d.globalPosition)
+          : null,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          key: ValueKey((isTelemetry, widget.cardMode)),
+          duration: MaoMotion.effective(context, MaoMotion.hover),
+          curve: MaoMotion.fluidOut,
         margin: (isTelemetry && !widget.cardMode)
             ? const EdgeInsets.only(bottom: 6)
             : EdgeInsets.zero,
@@ -416,13 +482,16 @@ class _ShelfRowState extends State<_ShelfRow> {
           clipBehavior: isTelemetry ? Clip.antiAlias : Clip.none,
           child: InkWell(
             borderRadius: isTelemetry ? BorderRadius.circular(14) : null,
-            onTap: widget.onTap,
+            onTap: () {
+              MaoHaptics.selection();
+              widget.onTap();
+            },
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
               child: Row(
                 children: [
                   AnimatedContainer(
-                    duration: MaoMotion.effective(context, MaoMotion.stateChange),
+                    duration: MaoMotion.effective(context, MaoMotion.hover),
                     width: 3,
                     height: 30,
                     color: selected ? ac.accent : ac.border,
@@ -434,8 +503,8 @@ class _ShelfRowState extends State<_ShelfRow> {
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         AnimatedDefaultTextStyle(
-                          duration: MaoMotion.effective(
-                              context, MaoMotion.stateChange),
+                          duration:
+                              MaoMotion.effective(context, MaoMotion.hover),
                           style: MaoType.h3Style.copyWith(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
@@ -450,8 +519,8 @@ class _ShelfRowState extends State<_ShelfRow> {
                         ),
                         const SizedBox(height: 3),
                         AnimatedDefaultTextStyle(
-                          duration: MaoMotion.effective(
-                              context, MaoMotion.stateChange),
+                          duration:
+                              MaoMotion.effective(context, MaoMotion.hover),
                           style: MaoType.captionStyle.copyWith(
                             fontSize: 12,
                             color: sub,
@@ -480,6 +549,7 @@ class _ShelfRowState extends State<_ShelfRow> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -538,6 +608,9 @@ class _MobileShelf extends StatelessWidget {
             child: RepaintBoundary(
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(
+                  parent: AlwaysScrollableScrollPhysics(),
+                ),
                 itemCount: banks.length,
                 separatorBuilder: (_, __) => const SizedBox(width: MaoSpace.xs),
                 itemBuilder: (context, i) {
@@ -892,7 +965,6 @@ class _PrimaryActionState extends State<_PrimaryAction> {
         : 0.0;
     final foreground = noBank ? ac.textPrimary : ac.onAccent;
     final background = noBank ? ac.surfaceAlt : ac.accent;
-    final reduced = MaoMotion.reduced(context);
 
     return MaoPressScale(
       scale: 0.985,
@@ -901,7 +973,9 @@ class _PrimaryActionState extends State<_PrimaryAction> {
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: Material(
-          color: background,
+          color: _hovered && !noBank
+              ? Color.alphaBlend(Colors.black.withOpacity(0.06), background)
+              : background,
           borderRadius: ac.isTelemetry ? BorderRadius.circular(20) : null,
           clipBehavior: ac.isTelemetry ? Clip.antiAlias : Clip.none,
           child: ConstrainedBox(
@@ -953,16 +1027,7 @@ class _PrimaryActionState extends State<_PrimaryAction> {
                           ),
                         ),
                         const SizedBox(width: MaoSpace.sm),
-                        AnimatedSlide(
-                          offset: _hovered && !reduced
-                              ? const Offset(0.20, 0)
-                              : Offset.zero,
-                          duration: MaoMotion.effective(
-                              context, const Duration(milliseconds: 180)),
-                          curve: const Cubic(0.22, 1, 0.36, 1),
-                          child: Icon(Icons.arrow_forward,
-                              size: 24, color: foreground),
-                        ),
+                        Icon(Icons.arrow_forward, size: 24, color: foreground),
                       ],
                     ),
                   ),
@@ -1033,13 +1098,15 @@ class _TextActionState extends State<_TextAction> {
           child: Row(
             mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
             children: [
-              Text(
-                widget.label,
+              AnimatedDefaultTextStyle(
+                duration: MaoMotion.effective(context, MaoMotion.hover),
+                curve: MaoMotion.standard,
                 style: MaoType.captionStyle.copyWith(
                   color: color,
                   fontSize: 12.5,
                   fontWeight: FontWeight.w500,
                 ),
+                child: Text(widget.label),
               ),
               if (widget.expand) const Spacer(),
               if (widget.trailingArrow) ...[
@@ -1077,56 +1144,58 @@ class _TodaySummaryStrip extends StatelessWidget {
         ('${data.streakDays}', '连续天数', ac.accent),
         (_duration(data.weekDurationSeconds), '本周时长', ac.textPrimary),
       ];
-      return MJSurface(
-        radius: 20,
-        padding: EdgeInsets.zero,
-        child: SizedBox(
-          height: alignedHeight ?? 84,
-          child: Row(
-            children: [
-              for (var i = 0; i < tiles.length; i++) ...[
-                if (i > 0)
-                  Container(
-                    width: MaoLine.width,
-                    height: 44,
-                    color: ac.border,
-                  ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: MaoSpace.sm + 2),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: DotMatrixText(
-                            tiles[i].$1,
-                            dotSize: 3.1,
-                            dotGap: 1.0,
-                            charGap: 3.4,
-                            color: tiles[i].$3,
+      return RepaintBoundary(
+        child: MJSurface(
+          radius: 20,
+          padding: EdgeInsets.zero,
+          child: SizedBox(
+            height: alignedHeight ?? 84,
+            child: Row(
+              children: [
+                for (var i = 0; i < tiles.length; i++) ...[
+                  if (i > 0)
+                    Container(
+                      width: MaoLine.width,
+                      height: 44,
+                      color: ac.border,
+                    ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: MaoSpace.sm + 2),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: DotMatrixText(
+                              tiles[i].$1,
+                              dotSize: 3.1,
+                              dotGap: 1.0,
+                              charGap: 3.4,
+                              color: tiles[i].$3,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          tiles[i].$2,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: MaoType.captionStyle.copyWith(
-                            color: ac.textSecondary,
-                            fontSize: 12,
-                            height: 1.1,
+                          const SizedBox(height: 8),
+                          Text(
+                            tiles[i].$2,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: MaoType.captionStyle.copyWith(
+                              color: ac.textSecondary,
+                              fontSize: 12,
+                              height: 1.1,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       );
@@ -1142,53 +1211,55 @@ class _TodaySummaryStrip extends StatelessWidget {
       ),
     ];
 
-    return Container(
-      height: alignedHeight,
-      decoration: BoxDecoration(
-        color: ac.surfaceAlt.withOpacity(0.55),
-        border: Border.all(color: ac.border, width: MaoLine.width),
-      ),
-      padding: EdgeInsets.symmetric(
-        vertical: alignedHeight == null ? MaoSpace.sm + 2 : 0,
-      ),
-      child: Row(
-        children: [
-          for (var i = 0; i < items.length; i++) ...[
-            if (i > 0)
-              Container(width: MaoLine.width, height: 42, color: ac.border),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: MaoSpace.md),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: DefaultTextStyle.merge(
-                        style: MaoType.number(26, weight: FontWeight.w600)
-                            .copyWith(color: items[i].$3),
-                        child: items[i].$1,
+    return RepaintBoundary(
+      child: Container(
+        height: alignedHeight,
+        decoration: BoxDecoration(
+          color: ac.surfaceAlt.withOpacity(0.55),
+          border: Border.all(color: ac.border, width: MaoLine.width),
+        ),
+        padding: EdgeInsets.symmetric(
+          vertical: alignedHeight == null ? MaoSpace.sm + 2 : 0,
+        ),
+        child: Row(
+          children: [
+            for (var i = 0; i < items.length; i++) ...[
+              if (i > 0)
+                Container(width: MaoLine.width, height: 42, color: ac.border),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: MaoSpace.md),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: DefaultTextStyle.merge(
+                          style: MaoType.number(26, weight: FontWeight.w600)
+                              .copyWith(color: items[i].$3),
+                          child: items[i].$1,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      items[i].$2,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: MaoType.captionStyle.copyWith(
-                        color: ac.textSecondary,
-                        fontSize: 12,
-                        height: 1.1,
+                      const SizedBox(height: 5),
+                      Text(
+                        items[i].$2,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: MaoType.captionStyle.copyWith(
+                          color: ac.textSecondary,
+                          fontSize: 12,
+                          height: 1.1,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -1239,153 +1310,96 @@ class _Chapters extends StatelessWidget {
   }
 }
 
-class _ChapterRow extends StatefulWidget {
+class _ChapterRow extends StatelessWidget {
   const _ChapterRow({required this.index, required this.chapter});
 
   final int index;
   final WorkbenchChapter chapter;
 
   @override
-  State<_ChapterRow> createState() => _ChapterRowState();
-}
-
-class _ChapterRowState extends State<_ChapterRow> {
-  bool _hovered = false;
-
-  @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final chapter = widget.chapter;
     final pct = chapter.accuracy.clamp(0.0, 100.0);
     final barColor = pct < 60 ? ac.accent : ac.textPrimary;
 
-    return _Reveal(
-      index: widget.index,
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: AnimatedContainer(
-          duration:
-              MaoMotion.effective(context, const Duration(milliseconds: 150)),
-          curve: const Cubic(0.22, 1, 0.36, 1),
-          constraints: const BoxConstraints(minHeight: 52),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? ac.surfaceAlt.withOpacity(ac.isTelemetry ? 0.65 : 0.45)
-                : Colors.transparent,
-            border: Border(
-              bottom: BorderSide(color: ac.border, width: MaoLine.width),
+    return Container(
+      constraints: const BoxConstraints(minHeight: 52),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: ac.border, width: MaoLine.width),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              chapter.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: MaoType.bodyStyle.copyWith(
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+                color: ac.textPrimary,
+                height: 1.2,
+              ),
             ),
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  chapter.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: MaoType.bodyStyle.copyWith(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: ac.textPrimary,
-                    height: 1.2,
+          const SizedBox(width: MaoSpace.xs + 2),
+          // 内联掌握度微进度条（窄屏收窄到 40dp 避免挤吞章节名；静态绘制零 ticker）
+          SizedBox(
+            width: MediaQuery.sizeOf(context).width < 400 ? 40 : 56,
+            height: 3,
+            child: ClipRRect(
+              borderRadius: ac.isTelemetry
+                  ? BorderRadius.circular(999)
+                  : BorderRadius.zero,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ColoredBox(color: ac.border),
+                  FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: (pct / 100).clamp(0.0, 1.0),
+                    child: ColoredBox(color: barColor),
                   ),
-                ),
+                ],
               ),
-              const SizedBox(width: MaoSpace.xs + 2),
-              // 内联掌握度微进度条（窄屏收窄到 40dp 避免挤吞章节名）
-              SizedBox(
-                width: MediaQuery.sizeOf(context).width < 400 ? 40 : 56,
-                height: 3,
-                child: ClipRRect(
-                  borderRadius: ac.isTelemetry
-                      ? BorderRadius.circular(999)
-                      : BorderRadius.zero,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      ColoredBox(color: ac.border),
-                      TweenAnimationBuilder<double>(
-                        tween: Tween<double>(
-                            begin: 0, end: (pct / 100).clamp(0.0, 1.0)),
-                        duration:
-                            MaoMotion.effective(context, MaoMotion.readout),
-                        curve: MaoMotion.inkCurve,
-                        builder: (context, v, _) => FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: v,
-                          child: ColoredBox(color: barColor),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: MaoSpace.xs),
-              SizedBox(
-                width: 40,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    '${pct.toStringAsFixed(0)}%',
-                    maxLines: 1,
-                    textAlign: TextAlign.right,
-                    style: MaoType.number(12.5, weight: FontWeight.w500)
-                        .copyWith(color: ac.textSecondary),
-                  ),
-                ),
-              ),
-              const SizedBox(width: MaoSpace.xs),
-              SizedBox(
-                width: 54,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    chapter.due > 0 ? '${chapter.due} 到期' : '—',
-                    maxLines: 1,
-                    textAlign: TextAlign.right,
-                    style: MaoType.number(12, weight: FontWeight.w500).copyWith(
-                      color: chapter.due > 0 ? ac.accent : ac.textTertiary,
-                    ),
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
+          const SizedBox(width: MaoSpace.xs),
+          SizedBox(
+            width: 40,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                '${pct.toStringAsFixed(0)}%',
+                maxLines: 1,
+                textAlign: TextAlign.right,
+                style: MaoType.number(12.5, weight: FontWeight.w500)
+                    .copyWith(color: ac.textSecondary),
+              ),
+            ),
+          ),
+          const SizedBox(width: MaoSpace.xs),
+          SizedBox(
+            width: 54,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                chapter.due > 0 ? '${chapter.due} 到期' : '—',
+                maxLines: 1,
+                textAlign: TextAlign.right,
+                style: MaoType.number(12, weight: FontWeight.w500).copyWith(
+                  color: chapter.due > 0 ? ac.accent : ac.textTertiary,
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
-    );
-  }
-}
-
-/// 知识点行入场：淡入 + 5px 上移，按行错落（上限 [MaoMotion.staggerMax] 防长列表卡顿）。
-class _Reveal extends StatelessWidget {
-  const _Reveal({required this.index, required this.child});
-
-  final int index;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    if (index >= MaoMotion.staggerMax || MaoMotion.reduced(context)) {
-      return child;
-    }
-    final ms = 200 + index * MaoMotion.stagger.inMilliseconds;
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: 1),
-      duration: MaoMotion.effective(context, Duration(milliseconds: ms)),
-      curve: const Cubic(0.22, 1, 0.36, 1),
-      builder: (context, value, child) => Opacity(
-        opacity: value,
-        child: Transform.translate(
-          offset: Offset(0, (1 - value) * 5),
-          child: child,
-        ),
-      ),
-      child: child,
     );
   }
 }
@@ -1399,12 +1413,14 @@ class _CountUp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: value.toDouble()),
-      duration: MaoMotion.effective(context, MaoMotion.readout),
-      curve: MaoMotion.lively,
-      builder: (context, current, _) =>
-          Text('${current.round()}', style: style),
+    return RepaintBoundary(
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: value.toDouble()),
+        duration: MaoMotion.effective(context, MaoMotion.readout),
+        curve: MaoMotion.lively,
+        builder: (context, current, _) =>
+            Text('${current.round()}', style: style),
+      ),
     );
   }
 }
@@ -1517,25 +1533,29 @@ class _Rhythm extends StatelessWidget {
             children: [
               SizedBox(
                 height: 132,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    for (var i = 0; i < data.weekDays.length; i++)
-                      Expanded(
-                        child: Padding(
-                          padding: EdgeInsets.only(
-                            left: i == 0 ? 0 : 4,
-                            right: i == 6 ? 0 : 4,
-                          ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              Expanded(
-                                child: LayoutBuilder(
-                                  builder: (ctx, box) {
-                                    final maxBarH = (box.maxHeight - 24)
-                                        .clamp(20.0, 76.0);
-                                    return Column(
+                child: RepaintBoundary(
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween<double>(begin: 0, end: 1),
+                    duration: MaoMotion.effective(
+                      context,
+                      const Duration(milliseconds: 420),
+                    ),
+                    curve: MaoMotion.fluidOut,
+                    builder: (context, progress, _) => Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        for (var i = 0; i < data.weekDays.length; i++)
+                          Expanded(
+                            child: Padding(
+                              padding: EdgeInsets.only(
+                                left: i == 0 ? 0 : 4,
+                                right: i == 6 ? 0 : 4,
+                              ),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  Expanded(
+                                    child: Column(
                                       mainAxisAlignment: MainAxisAlignment.end,
                                       children: [
                                         if (data.weekDays[i].total > 0)
@@ -1559,53 +1579,41 @@ class _Rhythm extends StatelessWidget {
                                               ),
                                             ),
                                           ),
-                                        TweenAnimationBuilder<double>(
-                                          tween: Tween(
-                                            begin: 0,
-                                            end: 6 +
-                                                (data.weekDays[i].total /
-                                                        maxTotal) *
-                                                    (maxBarH - 6),
-                                          ),
-                                          duration: MaoMotion.effective(
-                                            context,
-                                            Duration(
-                                                milliseconds: 420 + i * 30),
-                                          ),
-                                          curve: const Cubic(0.22, 1, 0.36, 1),
-                                          builder: (context, height, _) =>
-                                              Container(
-                                            height: height,
-                                            color: i == today
-                                                ? ac.accent
-                                                : ac.textPrimary
-                                                    .withOpacity(0.24),
-                                          ),
+                                        Container(
+                                          height: (6 +
+                                                  (data.weekDays[i].total /
+                                                          maxTotal) *
+                                                      70) *
+                                              progress,
+                                          color: i == today
+                                              ? ac.accent
+                                              : ac.textPrimary
+                                                  .withOpacity(0.24),
                                         ),
                                       ],
-                                    );
-                                  },
-                                ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    data.weekDays[i].label,
+                                    maxLines: 1,
+                                    style: MaoType.captionStyle.copyWith(
+                                      color: i == today
+                                          ? ac.accent
+                                          : ac.textSecondary,
+                                      fontWeight: i == today
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(height: 8),
-                              Text(
-                                data.weekDays[i].label,
-                                maxLines: 1,
-                                style: MaoType.captionStyle.copyWith(
-                                  color: i == today
-                                      ? ac.accent
-                                      : ac.textSecondary,
-                                  fontWeight: i == today
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      ),
-                  ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(height: MaoSpace.sm + 2),

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'sync_error.dart';
+import 'sync_code.dart';
 import 'sync_models.dart';
 
 /// 局域网设备发现（纯 `dart:io` RawDatagramSocket）——三通道：
@@ -48,6 +49,10 @@ class SyncDiscovery {
   String _selfDeviceId = '';
 
   final Map<String, DiscoveredPeer> _peers = {};
+  final Set<String> _selfVirtualIps = {};
+  DateTime? _lastSelfVirtualRefresh;
+  bool _refreshingSelfVirtual = false;
+  static const Duration _selfVirtualRefreshTtl = Duration(seconds: 30);
 
   /// 构造本机信标（引擎注入：携带最新的同步服务端口与设备名）
   Future<SyncBeacon> Function()? buildBeacon;
@@ -123,7 +128,51 @@ class SyncDiscovery {
     _pruneTimer = Timer.periodic(
         const Duration(seconds: 5), (_) => _pruneAndNotify());
 
+    await _refreshSelfVirtualIps();
     await setBroadcasting(broadcast);
+  }
+
+  static bool _isLocalVirtualIpv4(String raw) {
+    final parsed = InternetAddress.tryParse(raw);
+    if (parsed == null ||
+        parsed.type != InternetAddressType.IPv4 ||
+        parsed.address != raw) {
+      return false;
+    }
+    final bytes = parsed.rawAddress;
+    if (bytes.length != 4) return false;
+    final a = bytes[0];
+    final b = bytes[1];
+    return (a == 169 && b == 254) ||
+        (a == 100 && b >= 64 && b <= 127) ||
+        (a == 198 && (b == 18 || b == 19));
+  }
+
+  /// 收集本机非公网虚拟/TUN IPv4（169.254/16、100.64/10、198.18/15），
+  /// 仅用于识别本机广播经 TUN 网卡回环到自身的情况，绝不放行外部同段地址。
+  Future<void> _refreshSelfVirtualIps() async {
+    if (_refreshingSelfVirtual) return;
+    _refreshingSelfVirtual = true;
+    try {
+      final next = <String>{};
+      final ifaces = await NetworkInterface.list(
+          includeLoopback: false, type: InternetAddressType.IPv4);
+      for (final iface in ifaces) {
+        for (final addr in iface.addresses) {
+          if (addr.type != InternetAddressType.IPv4) continue;
+          if (_isLocalVirtualIpv4(addr.address)) {
+            next.add(addr.address);
+          }
+        }
+      }
+      _selfVirtualIps
+        ..clear()
+        ..addAll(next);
+      _lastSelfVirtualRefresh = DateTime.now();
+    } catch (_) {
+    } finally {
+      _refreshingSelfVirtual = false;
+    }
   }
 
   Future<void> _onSocketEvent(RawSocketEvent event) async {
@@ -155,6 +204,26 @@ class SyncDiscovery {
   /// 单播扫描的关键机制：收到他端信标后单播应答自己的信标，
   /// 使「我扫到对端」与「对端扫到我」双向成立，互不依赖广播可达性
   void handleDatagram(Uint8List data, InternetAddress address) {
+    final String effectiveIp;
+    final InternetAddress replyTarget;
+    if (SyncCode.isAllowedLanIp(address.address)) {
+      effectiveIp = address.address;
+      replyTarget = address;
+    } else if (_selfVirtualIps.contains(address.address)) {
+      // 同机广播经本机 TUN/虚拟网卡（如 Mihomo 198.18.0.1）回环：
+      // 映射为 127.0.0.1 以保证后续直连与 SyncCode.isAllowedLanIp 策略一致。
+      effectiveIp = '127.0.0.1';
+      replyTarget = InternetAddress.loopbackIPv4;
+    } else {
+      if (_isLocalVirtualIpv4(address.address)) {
+        final last = _lastSelfVirtualRefresh;
+        if (last == null ||
+            DateTime.now().difference(last) > const Duration(seconds: 5)) {
+          unawaited(_refreshSelfVirtualIps());
+        }
+      }
+      return;
+    }
     String raw;
     try {
       raw = utf8.decode(data);
@@ -164,10 +233,10 @@ class SyncDiscovery {
     final beacon = SyncBeacon.decode(raw);
     if (beacon == null) return; // 他应用/非法包
     if (beacon.deviceId == _selfDeviceId) return; // 忽略自己的回环
-    _mergeBeacon(beacon, address.address);
+    _mergeBeacon(beacon, effectiveIp);
     // 应答机制：收到他端信标即单播回发自己的信标（节流），
     // 使单向扫描也能双向可见，不依赖双方都在扫描。
-    unawaited(_replyBeaconTo(address));
+    unawaited(_replyBeaconTo(replyTarget));
   }
 
   static const int _maxTrackedPeers = 64;
@@ -187,6 +256,11 @@ class SyncDiscovery {
     }
     _lastReplyAt[target.address] = now;
     try {
+      final last = _lastSelfVirtualRefresh;
+      if (last == null ||
+          DateTime.now().difference(last) > _selfVirtualRefreshTtl) {
+        unawaited(_refreshSelfVirtualIps());
+      }
       final beacon = await builder();
       final data = Uint8List.fromList(utf8.encode(beacon.encode()));
       const ports = [primaryPort, fallbackPort];
@@ -268,6 +342,11 @@ class SyncDiscovery {
     final builder = buildBeacon;
     if (socket == null || builder == null) return;
     try {
+      final last = _lastSelfVirtualRefresh;
+      if (last == null ||
+          DateTime.now().difference(last) > _selfVirtualRefreshTtl) {
+        unawaited(_refreshSelfVirtualIps());
+      }
       final beacon = await builder();
       final data = Uint8List.fromList(utf8.encode(beacon.encode()));
       // 受限广播 + 各接口子网定向广播，发向主/备两个端口
@@ -421,6 +500,8 @@ class SyncDiscovery {
     _broadcasting = false;
     _boundPorts.clear();
     _peers.clear();
+    _selfVirtualIps.clear();
+    _lastSelfVirtualRefresh = null;
     _lastReplyAt.clear();
   }
 }

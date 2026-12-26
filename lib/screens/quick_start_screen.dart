@@ -202,13 +202,39 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
       // 宽屏：左侧导航已给出当前位置，顶部 AppBar 只剩重复标题 → 不挂，
       // 改用内容区的 [MaoPageHeader]，把那一整条高度还给列表。
       appBar: isWideLayout(context) ? null : AppBar(title: const Text('快速开始')),
-      body: Consumer<AppState>(
-        builder: (context, appState, _) {
+      body: Selector<
+          AppState,
+          ({
+            bool importActive,
+            double importProgress,
+            String importStatus,
+            int previewLen,
+            int banksLen,
+            int totalQuestions,
+            String selectedKey,
+            int questionCount,
+            QuizOrderMode orderMode,
+            int statsRev,
+          })>(
+        selector: (_, s) => (
+          importActive: s.importTaskActive,
+          importProgress: s.importProgress,
+          importStatus: s.importStatus,
+          previewLen: s.previewQuestions.length,
+          banksLen: s.banks.length,
+          totalQuestions: s.banks.fold<int>(0, (sum, b) => sum + b.questionCount),
+          selectedKey: s.selectedBankIds.join(','),
+          questionCount: s.selectedQuestionCount,
+          orderMode: s.quizOrderMode,
+          statsRev: s.statsRevision,
+        ),
+        builder: (context, _, __) {
+          final appState = context.read<AppState>();
           return SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: EdgeInsets.zero,
             child: ResponsivePage(
-              maxWidth: MaoWorkbench.maxWidth,
+              maxWidth: isWideLayout(context) ? 1200 : 0,
               child: Padding(
                 padding: EdgeInsets.symmetric(
                   horizontal: workbenchPageGutter(context),
@@ -697,16 +723,9 @@ class _QuickActionTileState extends State<_QuickActionTile> {
                   ),
                 ),
                 const SizedBox(width: MaoSpace.xs + 2),
-                AnimatedSlide(
-                  offset: _hover && !MaoMotion.reduced(context)
-                      ? const Offset(0.16, 0)
-                      : Offset.zero,
-                  duration: d,
-                  curve: MaoMotion.mechanical,
-                  child: Icon(Icons.arrow_forward_sharp,
-                      color: _hover ? ac.textPrimary : ac.textTertiary,
-                      size: 17),
-                ),
+                Icon(Icons.arrow_forward_sharp,
+                    color: _hover ? ac.textPrimary : ac.textTertiary,
+                    size: 17),
               ],
             ),
           ),
@@ -793,18 +812,10 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
       for (final item in _typeOrder)
         if ((_typeCounts[item.$1] ?? 0) > 0) item,
     ];
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.82,
-      ),
-      child: SingleChildScrollView(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
             Text('每轮题数 · 已选 ${widget.appState.selectedBankIds.length} 个题库',
                 style: MaoType.captionStyle.copyWith(color: ac.textSecondary)),
             const SizedBox(height: MaoSpace.sm),
@@ -953,9 +964,7 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
               ),
             ),
           ],
-        ),
-      ),
-    );
+        );
   }
 
   Widget _orderButton({
@@ -989,7 +998,7 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
               borderRadius: btnRadius,
               border: Border.all(
                 color: selected ? ac.accent : ac.border,
-                width: selected ? 1.4 : MaoLine.width,
+                width: MaoLine.width,
               ),
             ),
         child: Column(

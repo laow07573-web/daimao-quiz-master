@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -263,34 +264,28 @@ class SyncEngine extends ChangeNotifier {
     _server.refreshNetworks = () => _authGate.refreshLocalNetworksIfStale();
     _server.onSignatureRejected =
         (sourceIp) => _authGate.recordSignatureFailure(sourceIp);
+    _server.onAuthSuccess = (sourceIp) => _authGate.recordAuthSuccess(sourceIp);
 
     // 0. 双向身份握手：对端先查 /sync/challenge 验证本机确实持有对应识别码，
     //    本机绝不向外泄露识别码本身或任何数据库内容。
-    _server.challengeResponder = (clientNonce, {String sourceIp = ''}) {
-      if (!_authGate.isSourceAllowed(sourceIp)) return null;
+    //    涉及短临时数字码（PBKDF2-HMAC-SHA256 10,000 次）时移至后台 Isolate 计算，防阻塞 UI 帧。
+    _server.challengeResponder = (clientNonce, {String sourceIp = ''}) async {
+      if (!_authGate.allowChallenge(sourceIp)) return null;
       final (_, serverNonce) = SyncCode.newSignatureStamp();
-      final proofs = <String>[
-        for (final code in _acceptedCodes())
-          SyncCode.signChallenge(
-            code: code,
-            clientNonce: clientNonce,
-            serverNonce: serverNonce,
-          ),
-      ];
+      final codes = _acceptedCodes().toList(growable: false);
       final revoked = _authGate.lastRevokedTempCode;
-      final revokedProofs = <String>[
-        if (revoked != null && revoked.isNotEmpty)
-          SyncCode.signChallenge(
-            code: revoked,
-            clientNonce: clientNonce,
-            serverNonce: serverNonce,
-          ),
-      ];
-      return {
-        'server_nonce': serverNonce,
-        'proofs': proofs,
-        if (revokedProofs.isNotEmpty) 'revoked_proofs': revokedProofs,
-      };
+      bool needsIsolate(String code) {
+        final normalized = SyncCode.normalize(code);
+        return normalized.length <= 10 && RegExp(r'^\d+$').hasMatch(normalized);
+      }
+      final useIsolate = codes.any(needsIsolate) ||
+          (revoked != null && revoked.isNotEmpty && needsIsolate(revoked));
+      if (useIsolate) {
+        return await Isolate.run(
+          () => _computeChallengeProofs(codes, revoked, clientNonce, serverNonce),
+        );
+      }
+      return _computeChallengeProofs(codes, revoked, clientNonce, serverNonce);
     };
 
     // 0.5 响应体签名：用本次通过校验的码绑定请求 nonce 签名响应体，防投毒/MITM。
@@ -492,7 +487,7 @@ class SyncEngine extends ChangeNotifier {
     if (_tempCode.isEmpty && _tempExpiry == null) return;
     _tempCode = '';
     _tempExpiry = null;
-    _authGate.setTempCode('', null);
+    _authGate.invalidateTempCode();
     notifyListeners();
   }
 
@@ -1025,4 +1020,34 @@ class SyncEngine extends ChangeNotifier {
     _beaconToken = '';
     _started = false;
   }
+}
+
+/// 计算 `/sync/challenge` 响应证明（纯函数，可在 [Isolate.run] 中安全执行）。
+Map<String, dynamic> _computeChallengeProofs(
+  List<String> codes,
+  String? revoked,
+  String clientNonce,
+  String serverNonce,
+) {
+  final proofs = <String>[
+    for (final code in codes)
+      SyncCode.signChallenge(
+        code: code,
+        clientNonce: clientNonce,
+        serverNonce: serverNonce,
+      ),
+  ];
+  final revokedProofs = <String>[
+    if (revoked != null && revoked.isNotEmpty)
+      SyncCode.signChallenge(
+        code: revoked,
+        clientNonce: clientNonce,
+        serverNonce: serverNonce,
+      ),
+  ];
+  return {
+    'server_nonce': serverNonce,
+    'proofs': proofs,
+    if (revokedProofs.isNotEmpty) 'revoked_proofs': revokedProofs,
+  };
 }

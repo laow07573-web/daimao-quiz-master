@@ -19,8 +19,8 @@ String normalizeChoiceAnswer(String raw) {
   if (s.isEmpty) return s;
   // 单字母（扩展至 A–Z，兼容超 8 选项单选）
   if (RegExp(r'^[A-Za-z]$').hasMatch(s)) return s.toUpperCase();
-  // 纯字母（含连写）：ABD → A,B,D（仅限常见 A–H，避免把 DNA/ATP 等英文词拆成多选）
-  if (RegExp(r'^[A-Ha-h]{2,}$').hasMatch(s)) return _sortLetters(s);
+  // 纯字母（含连写）：ABD → A,B,D（仅限同大小写 A–H，避免把 DNA/ATP/Head 等英文词拆成多选）
+  if (RegExp(r'^(?:[A-H]{2,}|[a-h]{2,})$').hasMatch(s)) return _sortLetters(s);
   // 字母 + 分隔符：A、C / A C / A,I,J（用互斥分支避免 \s 重复嵌套引发指数回溯）
   if (RegExp(r'^[A-Za-z](?:(?:\s*[,，、;；/|]\s*|\s+)[A-Za-z])+$')
       .hasMatch(s)) {
@@ -35,14 +35,15 @@ String? extractChoiceLetters(String raw) {
   final s = raw.trim();
   if (s.isEmpty) return null;
   final patterns = <RegExp>[
-    // 答案：A / 正确答案是B / 答案为 A
+    // 答案：A / 答案：AC / 正确答案是B / 答案为 A和C / A、B及C
     RegExp(
-        r'^(?:正确)?答案\s*(?:是|为)?\s*[:：]?\s*([A-Za-z](?:(?:\s*[,，、;；/|]\s*|\s+)[A-Za-z])*)'),
-    // A. 因为… / A、C。因为… / A) 因为… / A、因为…
+        r'^(?:正确)?答案\s*(?:是|为)?\s*[:：]?\s*((?:[A-H]{2,}|[a-h]{2,}(?!\s*[:：]))|[A-Za-z](?:(?:\s*(?:[,，、;；/|]|和|及)\s*|\s+)[A-Za-z])*)(?![A-Za-z])'),
+    // A. 因为… / A、C。因为… / A) 因为… / A、因为… / A和C。因为…
+    // 多字母连写仅认全大写 [A-H]{2,}，避免把 "Head: injury" / "Age: 20" / "Bad. reason" 误拆为多选。
     // 注意：`、` 同时是选项分隔符，仅当其后不跟选项字母时才视为结尾标点，
     // 避免把纯多选 "A、C" / "A、B、C" 回溯截断掉最后一个选项。
     RegExp(
-        r'^([A-Za-z](?:(?:\s*[,，、;；/|]\s*|\s+)[A-Za-z])*)\s*(?:[.．:：。\)）]|、(?!\s*[A-Za-z]))'),
+        r'^([A-H]{2,}|[A-Za-z](?:(?:\s*(?:[,，、;；/|]|和|及)\s*|\s+)[A-Za-z])*)\s*(?:[.．:：。\)）]|、(?!\s*[A-Za-z]))'),
     // （A）因为…
     RegExp(r'^[（(]\s*([A-Za-z])\s*[)）]'),
   ];

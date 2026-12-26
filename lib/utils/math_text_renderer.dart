@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flutter/material.dart';
 
 import 'math_symbol_normalizer.dart';
@@ -42,13 +44,25 @@ class MathTextRenderer {
       text.contains(r'\[') ||
       text.contains(r'\begin{');
 
+  static const int _maxInlineCacheEntries = 64;
+  static final LinkedHashMap<(String, TextStyle?), List<InlineSpan>>
+      _inlineSpanCache = LinkedHashMap();
+
   /// 将含 LaTeX 公式的文本转为 `InlineSpan` 列表，可直接用于 `Text.rich`。
+  /// 命中 64 条 LRU 缓存时直接返回不可变列表，消除刷题切题与滚动期重复解析。
   static List<InlineSpan> buildInlineSpans(String text, TextStyle? baseStyle) {
     final normalized = MathSymbolNormalizer.containsPua(text)
         ? MathSymbolNormalizer.normalize(text)
         : text;
     if (!containsMath(normalized)) {
       return [TextSpan(text: normalized, style: baseStyle)];
+    }
+
+    final cacheKey = (normalized, baseStyle);
+    final cached = _inlineSpanCache.remove(cacheKey);
+    if (cached != null) {
+      _inlineSpanCache[cacheKey] = cached;
+      return cached;
     }
 
     final spans = <InlineSpan>[];
@@ -76,7 +90,12 @@ class MathTextRenderer {
     if (spans.isEmpty) {
       spans.add(TextSpan(text: normalized, style: baseStyle));
     }
-    return spans;
+    final result = List<InlineSpan>.unmodifiable(spans);
+    _inlineSpanCache[cacheKey] = result;
+    if (_inlineSpanCache.length > _maxInlineCacheEntries) {
+      _inlineSpanCache.remove(_inlineSpanCache.keys.first);
+    }
+    return result;
   }
 
   /// 将纯公式表达式（不含 `$` 定界符）直接转为 `InlineSpan` 列表，
@@ -113,11 +132,13 @@ class MathTextRenderer {
   }
 
   /// 将可读分式 `(分子)/(分母)` 转为 `\frac{分子}{分母}` 以便预览真堆叠分式。
-  /// 带循环上限防止异常括号导致卡死。
+  /// 带循环上限防止异常括号导致卡死；跳过函数调用（`sin(x)/(2)`）、指数（`e^(x)/(2)`）
+  /// 与空括号（`()/()`）。
   static String _formatReadableFractions(String input) {
     var s = input;
-    for (var guard = 0; guard < 8; guard++) {
-      final sepIdx = s.indexOf(')/(');
+    var searchFrom = 0;
+    for (var guard = 0; guard < 16; guard++) {
+      final sepIdx = s.indexOf(')/(', searchFrom);
       if (sepIdx < 0) break;
 
       // 从 sepIdx 处的 ')' 向前匹配对应的 '('
@@ -150,11 +171,23 @@ class MathTextRenderer {
         }
       }
 
-      if (numStart < 0 || denEnd < 0) break;
+      if (numStart < 0 || denEnd < 0) {
+        searchFrom = sepIdx + 3;
+        continue;
+      }
+      // 跳过函数参数或指数括号：sin(x)/(2)、f(x)/(2)、e^(x)/(2) 等
+      if (numStart > 0 && RegExp(r'[A-Za-z^_]').hasMatch(s[numStart - 1])) {
+        searchFrom = sepIdx + 3;
+        continue;
+      }
       final numExpr = s.substring(numStart + 1, sepIdx);
       final denExpr = s.substring(sepIdx + 3, denEnd);
-      if (numExpr.isEmpty || denExpr.isEmpty) break;
+      if (numExpr.isEmpty || denExpr.isEmpty) {
+        searchFrom = sepIdx + 3;
+        continue;
+      }
       s = s.replaceRange(numStart, denEnd + 1, r'\frac{' '$numExpr}{$denExpr}');
+      searchFrom = 0;
     }
     return s;
   }
@@ -467,7 +500,7 @@ class MathTextRenderer {
           final envArg = _readArg(expr, i);
           final envName = envArg.content.trim();
           final endTag = '\\end{$envName}';
-          final endPos = expr.indexOf(endTag, envArg.nextIndex);
+          final endPos = _findBalancedEnvEnd(expr, envName, envArg.nextIndex);
           if (endPos != -1 && _matrixEnvs.contains(envName)) {
             final body = expr.substring(envArg.nextIndex, endPos).trim();
             i = endPos + endTag.length;
@@ -859,14 +892,49 @@ class MathTextRenderer {
     return _readArg(s, start);
   }
 
+  static int _findBalancedEnvEnd(String expr, String envName, int start) {
+    final openTag = '\\begin{$envName}';
+    final closeTag = '\\end{$envName}';
+    var depth = 1;
+    var pos = start;
+    while (pos < expr.length) {
+      final nextOpen = expr.indexOf(openTag, pos);
+      final nextClose = expr.indexOf(closeTag, pos);
+      if (nextClose < 0) return -1;
+      if (nextOpen >= 0 && nextOpen < nextClose) {
+        depth++;
+        pos = nextOpen + openTag.length;
+      } else {
+        depth--;
+        if (depth == 0) return nextClose;
+        pos = nextClose + closeTag.length;
+      }
+    }
+    return -1;
+  }
+
   /// 将简单内部公式转为纯 Unicode 串（供上下标 / 根号内部使用）。
-  static String _toPlainMath(String expr) {
+  static String _toPlainMath(String expr, {int depth = 0}) {
+    if (depth > 8) return expr.replaceAll('{', '').replaceAll('}', '').trim();
     final buf = StringBuffer();
     var i = 0;
     while (i < expr.length) {
       final ch = expr[i];
       if (ch == '{' || ch == '}') {
         i++;
+        continue;
+      }
+      if ((ch == '^' || ch == '_') && i + 1 < expr.length) {
+        final isSuper = ch == '^';
+        final arg = _readArg(expr, i + 1);
+        i = arg.nextIndex;
+        final inner = _toPlainMath(arg.content, depth: depth + 1);
+        final unicode = _toUnicodeScript(inner, isSuper: isSuper);
+        if (unicode != null) {
+          buf.write(unicode);
+        } else {
+          buf.write(isSuper ? '^($inner)' : '_($inner)');
+        }
         continue;
       }
       if (ch == r'\' && i + 1 < expr.length) {
@@ -888,10 +956,41 @@ class MathTextRenderer {
         }
         final cmd = expr.substring(i + 1, end);
         i = end;
-        if (cmd == 'text' || cmd == 'mathrm' || cmd == 'mathbf') {
+        if (cmd == 'frac' || cmd == 'dfrac' || cmd == 'tfrac') {
+          final numArg = _readArg(expr, i);
+          final denArg = _readArg(expr, numArg.nextIndex);
+          i = denArg.nextIndex;
+          final numP = _toPlainMath(numArg.content, depth: depth + 1);
+          final denP = _toPlainMath(denArg.content, depth: depth + 1);
+          buf.write(numP.length == 1 && denP.length == 1
+              ? '$numP/$denP'
+              : '($numP)/($denP)');
+        } else if (cmd == 'sqrt') {
+          String? rootIdx;
+          var pos = _skipSpaces(expr, i);
+          if (pos < expr.length && expr[pos] == '[') {
+            final rb = expr.indexOf(']', pos + 1);
+            if (rb != -1) {
+              rootIdx = _toPlainMath(expr.substring(pos + 1, rb),
+                  depth: depth + 1);
+              pos = rb + 1;
+            }
+          }
+          final radArg = _readArg(expr, pos);
+          i = radArg.nextIndex;
+          if (rootIdx != null) {
+            buf.write(_toUnicodeScript(rootIdx, isSuper: true) ?? rootIdx);
+          }
+          final inner = _toPlainMath(radArg.content, depth: depth + 1);
+          buf.write(inner.length <= 2 ? '√$inner' : '√($inner)');
+        } else if (cmd == 'text' ||
+            cmd == 'mathrm' ||
+            cmd == 'mathbf' ||
+            cmd == 'operatorname' ||
+            cmd == 'boldsymbol') {
           final a = _readArg(expr, i);
           i = a.nextIndex;
-          buf.write(a.content);
+          buf.write(_toPlainMath(a.content, depth: depth + 1));
         } else if (cmd == 'circ') {
           buf.write('°');
         } else {

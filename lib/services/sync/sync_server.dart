@@ -57,7 +57,9 @@ class SyncServer {
 
   static const Duration _bodyReadTimeout = Duration(seconds: 30);
   static const int _maxConcurrentExchanges = 2;
+  static const int _maxConcurrentChallenges = 4;
   int _activeExchanges = 0;
+  int _activeChallenges = 0;
 
   HttpServer? _server;
 
@@ -100,6 +102,9 @@ class SyncServer {
     required List<int> body,
   })? signatureVerifier;
 
+  /// 识别码与请求签名双双通过后回调（用于仅在真正认证成功后清零失败计数）
+  void Function(String sourceIp)? onAuthSuccess;
+
   /// 切网自愈钩子：每次请求前按 TTL 刷新本机局域网网段缓存。
   Future<void> Function()? refreshNetworks;
 
@@ -107,7 +112,7 @@ class SyncServer {
   void Function(String sourceIp)? onSignatureRejected;
 
   /// 双向握手证明生成器（GET /sync/challenge）：返回 null 表示拒绝来源。
-  Map<String, dynamic>? Function(String clientNonce, {String sourceIp})?
+  FutureOr<Map<String, dynamic>?> Function(String clientNonce, {String sourceIp})?
       challengeResponder;
 
   /// 响应体签名器（绑定请求 nonce 与响应字节，使用本次认证通过的码签名）。
@@ -148,13 +153,13 @@ class SyncServer {
       if (bindAddress != null)
         bindAddress
       else ...[
-        InternetAddress.loopbackIPv4,
         ...await _localIpv4Addresses(),
+        InternetAddress.loopbackIPv4,
       ]
     ];
 
-    // 逐个地址尝试：优先共用同一个端口（确保 SyncServer.port 对所有网卡一致），
-    // 每个地址绑一份 server。全部失败再退回通配。
+    // 逐个地址尝试：优先在所有网卡上共用同一个端口（局域网地址排在首位，
+    // 确保 SyncServer.port 与对外广播的 LAN socket 一致），全部失败再退回通配。
     final servers = <HttpServer>[];
     int? chosenPort;
     for (final address in addresses) {
@@ -260,7 +265,17 @@ class SyncServer {
           await _respondJson(request, 400, {'error': 'bad challenge'});
           return;
         }
-        final proof = responder(clientNonce, sourceIp: sourceIp);
+        if (_activeChallenges >= _maxConcurrentChallenges) {
+          await _respondJson(request, 429, {'error': 'too many challenges'});
+          return;
+        }
+        _activeChallenges++;
+        Map<String, dynamic>? proof;
+        try {
+          proof = await responder(clientNonce, sourceIp: sourceIp);
+        } finally {
+          _activeChallenges--;
+        }
         if (proof == null) {
           await _respondJson(request, 403, {'error': 'source not allowed'});
           return;
@@ -347,12 +362,14 @@ class SyncServer {
         }
 
         if (isInfo) {
+          onAuthSuccess?.call(sourceIp);
           await _respondJson(request, 200, {
             'device_id': await DeviceService.instance.deviceId,
             'device_name': await DeviceService.instance.deviceName,
           });
           return;
         }
+        onAuthSuccess?.call(sourceIp);
         await _handleExchange(request, body, scope,
             presentedCode: presented, requestNonce: requestNonce);
       } finally {

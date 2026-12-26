@@ -178,7 +178,7 @@ class SyncBeacon {
       if (parsed is! Map<String, dynamic>) return null;
       if (parsed['app'] != appTag) return null;
       final port = parsed['port'];
-      if (port is! int || port <= 0) return null;
+      if (port is! int || port <= 0 || port > 65535) return null;
       final name = parsed['device_name'];
       final token = parsed[tokenField];
       final legacyId = parsed['device_id'];

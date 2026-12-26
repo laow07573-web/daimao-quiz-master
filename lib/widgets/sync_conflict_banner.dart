@@ -80,7 +80,7 @@ class SyncConflictBanner extends StatelessWidget {
 
   void _showConflictSheet(
       BuildContext context, SyncEngine sync, List<SyncBankConflict> conflicts) {
-    showModalBottomSheet<void>(
+    showMaoBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       // 与全站弹层一致：自带标题栏，不要框架拖拽手柄（否则下方露透明带）

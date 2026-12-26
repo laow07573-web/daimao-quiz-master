@@ -640,21 +640,18 @@ class TelemetryArcGauge extends StatelessWidget {
     super.key,
     required this.ratio,
     this.height = 68,
+    this.animate = true,
   });
 
   final double ratio;
   final double height;
+  final bool animate;
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final dur = MaoMotion.effective(context, MaoMotion.flourish);
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: 0, end: ratio.clamp(0.0, 1.0)),
-      duration: dur,
-      curve: MaoMotion.inkCurve,
-      builder: (context, v, _) {
-        return SizedBox(
+    final clamped = ratio.clamp(0.0, 1.0);
+    Widget buildGauge(double v) => SizedBox(
           height: height,
           width: double.infinity,
           child: RepaintBoundary(
@@ -668,7 +665,13 @@ class TelemetryArcGauge extends StatelessWidget {
             ),
           ),
         );
-      },
+    if (!animate) return buildGauge(clamped);
+    final dur = MaoMotion.effective(context, MaoMotion.flourish);
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0, end: clamped),
+      duration: dur,
+      curve: MaoMotion.inkCurve,
+      builder: (context, v, _) => buildGauge(v),
     );
   }
 }
@@ -761,14 +764,16 @@ class TelemetryDotMatrixGrid extends StatelessWidget {
     return SizedBox(
       height: height,
       width: double.infinity,
-      child: CustomPaint(
-        painter: _DotGridPainter(
-          ratio: ratio.clamp(0.0, 1.0),
-          columns: columns,
-          rows: rows,
-          activeColor: ac.textPrimary,
-          dimColor: ac.textTertiary.withOpacity(0.30),
-          accent: ac.accent,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _DotGridPainter(
+            ratio: ratio.clamp(0.0, 1.0),
+            columns: columns,
+            rows: rows,
+            activeColor: ac.textPrimary,
+            dimColor: ac.textTertiary.withOpacity(0.30),
+            accent: ac.accent,
+          ),
         ),
       ),
     );
@@ -851,12 +856,14 @@ class TelemetryOrbitGauge extends StatelessWidget {
     return SizedBox(
       height: height,
       width: double.infinity,
-      child: CustomPaint(
-        painter: _OrbitGaugePainter(
-          ratio: ratio.clamp(0.0, 1.0),
-          lineColor: ac.textPrimary.withOpacity(0.62),
-          dimColor: ac.textTertiary.withOpacity(0.32),
-          accent: ac.accent,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _OrbitGaugePainter(
+            ratio: ratio.clamp(0.0, 1.0),
+            lineColor: ac.textPrimary.withOpacity(0.62),
+            dimColor: ac.textTertiary.withOpacity(0.32),
+            accent: ac.accent,
+          ),
         ),
       ),
     );
@@ -976,63 +983,40 @@ class TelemetryDotBarChart extends StatelessWidget {
     const maxDots = 7;
 
     final dur = MaoMotion.effective(context, MaoMotion.flourish);
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: 0, end: 1),
-      duration: dur,
-      curve: MaoMotion.inkCurve,
-      builder: (context, progress, _) {
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
+    return RepaintBoundary(
+      child: TweenAnimationBuilder<double>(
+        tween: Tween<double>(begin: 0, end: 1),
+        duration: dur,
+        curve: MaoMotion.inkCurve,
+        builder: (context, progress, _) => Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            for (var i = 0; i < labels.length; i++)
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (var row = maxDots - 1; row >= 0; row--) ...[
-                          Builder(builder: (_) {
-                            final v = i < values.length ? values[i] : 0;
-                            final targetLit = v <= 0
-                                ? 0
-                                : ((v / maxVal) * maxDots)
-                                    .ceil()
-                                    .clamp(1, maxDots);
-                            final lit = (targetLit * progress).round();
-                            final active = row < lit;
-                            final isToday = i == todayIndex;
-                            final Color dotColor;
-                            if (active) {
-                              dotColor = isToday ? ac.accent : ac.textPrimary;
-                            } else {
-                              dotColor = ac.textTertiary.withOpacity(0.22);
-                            }
-                            return SizedBox(
-                              width: 7.5,
-                              height: 11.5,
-                              child: Center(
-                                child: AnimatedContainer(
-                                  duration: MaoMotion.effective(
-                                      context, MaoMotion.tap),
-                                  width: active ? 6.5 : 4.5,
-                                  height: active ? 6.5 : 4.5,
-                                  decoration: BoxDecoration(
-                                    color: dotColor,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                              ),
-                            );
-                          }),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
+            SizedBox(
+              height: maxDots * 11.5,
+              width: double.infinity,
+              child: CustomPaint(
+                painter: _TelemetryDotBarPainter(
+                  count: labels.length,
+                  values: values,
+                  maxVal: maxVal,
+                  maxDots: maxDots,
+                  todayIndex: todayIndex,
+                  progress: progress,
+                  accent: ac.accent,
+                  activeColor: ac.textPrimary,
+                  dimColor: ac.textTertiary.withOpacity(0.22),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (var i = 0; i < labels.length; i++)
+                  Expanded(
+                    child: Text(
                       labels[i],
                       maxLines: 1,
+                      textAlign: TextAlign.center,
                       overflow: TextOverflow.visible,
                       style: MaoType.microStyle.copyWith(
                         color: i == todayIndex ? ac.accent : ac.textSecondary,
@@ -1041,12 +1025,69 @@ class TelemetryDotBarChart extends StatelessWidget {
                         fontSize: 10,
                       ),
                     ),
-                  ],
-                ),
-              ),
+                  ),
+              ],
+            ),
           ],
-        );
-      },
+        ),
+      ),
     );
   }
+}
+
+class _TelemetryDotBarPainter extends CustomPainter {
+  const _TelemetryDotBarPainter({
+    required this.count,
+    required this.values,
+    required this.maxVal,
+    required this.maxDots,
+    required this.todayIndex,
+    required this.progress,
+    required this.accent,
+    required this.activeColor,
+    required this.dimColor,
+  });
+
+  final int count;
+  final List<int> values;
+  final int maxVal;
+  final int maxDots;
+  final int todayIndex;
+  final double progress;
+  final Color accent;
+  final Color activeColor;
+  final Color dimColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (count <= 0 || size.isEmpty) return;
+    final colW = size.width / count;
+    final rowH = size.height / maxDots;
+    final paint = Paint()..style = PaintingStyle.fill;
+    for (var i = 0; i < count; i++) {
+      final v = i < values.length ? values[i] : 0;
+      final targetLit =
+          v <= 0 ? 0 : ((v / maxVal) * maxDots).ceil().clamp(1, maxDots);
+      final lit = (targetLit * progress).round();
+      final isToday = i == todayIndex;
+      final cx = colW * (i + 0.5);
+      for (var row = 0; row < maxDots; row++) {
+        final active = row < lit;
+        paint.color = active ? (isToday ? accent : activeColor) : dimColor;
+        final cy = size.height - rowH * (row + 0.5);
+        canvas.drawCircle(Offset(cx, cy), active ? 3.25 : 2.25, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TelemetryDotBarPainter old) =>
+      old.count != count ||
+      old.maxVal != maxVal ||
+      old.todayIndex != todayIndex ||
+      old.progress != progress ||
+      old.accent != accent ||
+      old.activeColor != activeColor ||
+      old.dimColor != dimColor ||
+      old.values != values;
 }

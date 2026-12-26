@@ -57,16 +57,20 @@ class DeepSeekFileService {
     final uploadResp = await _client.send(uploadReq).timeout(
         const Duration(seconds: 120),
         onTimeout: () => throw DeepSeekFileException('上传超时'));
-    final uploadRaw = await uploadResp.stream
-        .bytesToString()
-        .timeout(const Duration(seconds: 30));
+    final uploadRaw = await uploadResp.stream.bytesToString().timeout(
+          const Duration(seconds: 30),
+          onTimeout: () => throw DeepSeekFileException('读取上传响应超时，请检查网络后重试'),
+        );
     Map? uploadBody;
     try {
       final decoded = jsonDecode(uploadRaw);
       if (decoded is Map) uploadBody = decoded;
     } catch (_) {}
     if (uploadResp.statusCode != 200) {
-      final msg = uploadBody?['error']?['message'] ?? uploadResp.statusCode;
+      final err = uploadBody?['error'];
+      final msg = err is Map
+          ? (err['message'] ?? uploadResp.statusCode)
+          : (err ?? uploadResp.statusCode);
       DebugLogService.instance.log('ONLINE_OCR', 'upload failed: $msg');
       throw DeepSeekFileException('上传失败：$msg');
     }
@@ -116,13 +120,19 @@ class DeepSeekFileService {
           }
           continue;
         }
-        consecutiveTransientErrors = 0;
         Map? data;
         try {
           final decoded = jsonDecode(pollResp.body);
           if (decoded is Map) data = decoded;
         } catch (_) {}
-        if (data == null) continue;
+        if (data == null) {
+          consecutiveTransientErrors++;
+          if (consecutiveTransientErrors >= 10) {
+            throw DeepSeekFileException('DeepSeek 文件服务返回了无效响应（连续 10 次）');
+          }
+          continue;
+        }
+        consecutiveTransientErrors = 0;
         status = (data['status'] as String? ?? '').toLowerCase();
         DebugLogService.instance
             .log('ONLINE_OCR', 'poll: id=$fileId status=$status');

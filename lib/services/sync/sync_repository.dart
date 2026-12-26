@@ -300,8 +300,59 @@ class SyncRepository {
       // 本机当前「指纹 → 题目 id」，覆盖前先算好（删除后就算不出来了）
       final beforeByFingerprint =
           await _fingerprintIndex(txn, localBankId);
+      final savedNotes = <({
+        int oldQid,
+        String? note,
+        String? meta,
+        String? fp,
+      })>[];
 
       if (overwrite) {
+        // 保存本库题目关联的本地笔记与元数据（避免覆盖删题时丢失旧笔记或使新笔记脱钩）
+        final fpByOldQid = <int, String>{};
+        for (final e in beforeByFingerprint.entries) {
+          for (final qid in e.value) {
+            fpByOldQid[qid] = e.key;
+          }
+        }
+        if (fpByOldQid.isNotEmpty) {
+          final keys = <String>[
+            for (final qid in fpByOldQid.keys) ...[
+              'q_note_$qid',
+              'q_note_meta_$qid',
+            ],
+          ];
+          final noteMap = <String, String>{};
+          for (var start = 0; start < keys.length; start += 400) {
+            final end = (start + 400 < keys.length) ? start + 400 : keys.length;
+            final slice = keys.sublist(start, end);
+            final ph = List.filled(slice.length, '?').join(',');
+            final rows = await txn.query(
+              'settings',
+              columns: ['key', 'value'],
+              where: 'key IN ($ph)',
+              whereArgs: slice,
+            );
+            for (final r in rows) {
+              final k = r['key'] as String?;
+              final v = r['value'] as String?;
+              if (k != null && v != null) noteMap[k] = v;
+            }
+          }
+          for (final qid in fpByOldQid.keys) {
+            final note = noteMap['q_note_$qid'];
+            final meta = noteMap['q_note_meta_$qid'];
+            if ((note != null && note.trim().isNotEmpty) || meta != null) {
+              savedNotes.add((
+                oldQid: qid,
+                note: note,
+                meta: meta,
+                fp: fpByOldQid[qid],
+              ));
+            }
+          }
+        }
+
         final collected = await _collectBankLearningRecords(
             txn, localBankId, beforeByFingerprint);
         suppressed = collected.$1;
@@ -364,11 +415,23 @@ class SyncRepository {
           'updated_at': q['updated_at'],
         });
         affected++;
-        // 配图随题：首写槽位生效，不覆盖本机已有槽位
+        // 配图随题：复用与 importSnapshot 相同的严格 base64 + 体积上限 + ImageSafety 校验，
+        // 首写槽位生效，不覆盖本机已有槽位
         for (final img in imagesByQuestion[q['uid']] ?? const []) {
-          final raw = img['content'];
-          final bytes = raw is String ? _tryBase64(raw) : <int>[];
-          if (bytes.isEmpty) continue;
+          final data = img['content'];
+          if (data is! String ||
+              data.isEmpty ||
+              data.length > (ImageSafety.maxRawImageBytes * 4 ~/ 3) + 16) {
+            continue;
+          }
+          Uint8List bytes;
+          try {
+            bytes = base64Decode(data);
+          } catch (_) {
+            continue;
+          }
+          final info = ImageSafety.inspect(bytes);
+          if (info == null) continue;
           // 事务内直接写：这里用 INSERT OR IGNORE 保持「首写槽位生效」，
           // 不调用 mergeQuestionImages（后者是按题覆盖/追加语义，与此处不同）
           await txn.insert(
@@ -376,11 +439,11 @@ class SyncRepository {
             {
               'question_id': qid,
               'position': (img['position'] as num?)?.toInt() ?? 0,
-              'mime': (img['mime'] ?? 'image/jpeg').toString(),
-              'width': (img['width'] as num?)?.toInt() ?? 0,
-              'height': (img['height'] as num?)?.toInt() ?? 0,
+              'mime': info.mime,
+              'width': info.width,
+              'height': info.height,
               'anchor': img['anchor'],
-              'content': Uint8List.fromList(bytes),
+              'content': bytes,
             },
             conflictAlgorithm: ConflictAlgorithm.ignore,
           );
@@ -400,6 +463,84 @@ class SyncRepository {
         final reattached = await _reattachLearningRecords(txn, suppressed, mat);
         final attached = reattached.$1;
         merged = reattached.$2;
+        // 迁移命中指纹的本地笔记到新 question_id；重复指纹合并而不静默覆盖；
+        // 对端已删除且无指纹命中的旧题，清理孤儿 q_note_* / q_note_meta_* 键。
+        final writtenNoteByNewQid = <int, String>{};
+        final writtenMetaByNewQid = <int, String>{};
+        for (final sn in savedNotes) {
+          final newQid = mat[sn.oldQid];
+          if (newQid == null) {
+            if (sn.note != null) {
+              await txn.delete(
+                'settings',
+                where: 'key = ?',
+                whereArgs: ['q_note_${sn.oldQid}'],
+              );
+            }
+            if (sn.meta != null) {
+              await txn.delete(
+                'settings',
+                where: 'key = ?',
+                whereArgs: ['q_note_meta_${sn.oldQid}'],
+              );
+            }
+            continue;
+          }
+          if (sn.note != null) {
+            final prev = writtenNoteByNewQid[newQid];
+            final mergedNote = (prev != null &&
+                    prev.trim().isNotEmpty &&
+                    sn.note!.trim().isNotEmpty &&
+                    prev.trim() != sn.note!.trim())
+                ? '$prev\n\n---\n\n${sn.note!}'
+                : (prev != null && sn.note!.trim().isEmpty ? prev : sn.note!);
+            writtenNoteByNewQid[newQid] = mergedNote;
+            await txn.insert(
+              'settings',
+              {'key': 'q_note_$newQid', 'value': mergedNote},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            if (newQid != sn.oldQid) {
+              await txn.delete(
+                'settings',
+                where: 'key = ?',
+                whereArgs: ['q_note_${sn.oldQid}'],
+              );
+            }
+          }
+          if (sn.meta != null) {
+            final prevMeta = writtenMetaByNewQid[newQid];
+            var mergedMeta = sn.meta!;
+            if (prevMeta != null) {
+              try {
+                final pm = jsonDecode(prevMeta);
+                final cm = jsonDecode(sn.meta!);
+                if (pm is Map && cm is Map) {
+                  final pStars = (pm['stars'] as num?)?.toInt() ?? 0;
+                  final cStars = (cm['stars'] as num?)?.toInt() ?? 0;
+                  mergedMeta = cStars >= pStars ? sn.meta! : prevMeta;
+                } else {
+                  mergedMeta = prevMeta;
+                }
+              } catch (_) {
+                mergedMeta = prevMeta;
+              }
+            }
+            writtenMetaByNewQid[newQid] = mergedMeta;
+            await txn.insert(
+              'settings',
+              {'key': 'q_note_meta_$newQid', 'value': mergedMeta},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            if (newQid != sn.oldQid) {
+              await txn.delete(
+                'settings',
+                where: 'key = ?',
+                whereArgs: ['q_note_meta_${sn.oldQid}'],
+              );
+            }
+          }
+        }
         // 有记录、但对端没有同指纹题 → 无法重挂，数量如实上报
         for (final table in kLearningRecordTables) {
           final fps = suppressedFingerprints[table];
@@ -508,8 +649,8 @@ class SyncRepository {
     for (final entry in before.entries) {
       final newIds = after[entry.key];
       if (newIds == null || newIds.isEmpty) continue;
-      for (final oldId in entry.value) {
-        remap[oldId] = newIds.first; // 同指纹重复题罕见，统一挂到第一道
+      for (var i = 0; i < entry.value.length; i++) {
+        remap[entry.value[i]] = i < newIds.length ? newIds[i] : newIds.last;
       }
     }
     return remap;

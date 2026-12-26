@@ -52,7 +52,7 @@ class MathSymbolNormalizer {
   }
 
   static bool _isBracketPiece(int cu) =>
-      (cu >= 0xF0E6 && cu <= 0xF0FE && cu != 0xF0F2);
+      (cu >= 0xF0E6 && cu <= 0xF0FE && cu != 0xF0F1 && cu != 0xF0F2);
 
   /// 归一化 Windows Symbol / MT Extra 私用区字符为标准 Unicode 数学符号。
   /// 无 PUA 字符时直接返回原字符串（零分配快路径）。
@@ -160,6 +160,16 @@ class MathSymbolNormalizer {
     0xF02D: '−',
     0xF02E: '.',
     0xF02F: '/',
+    0xF030: '0',
+    0xF031: '1',
+    0xF032: '2',
+    0xF033: '3',
+    0xF034: '4',
+    0xF035: '5',
+    0xF036: '6',
+    0xF037: '7',
+    0xF038: '8',
+    0xF039: '9',
     0xF03A: ':',
     0xF03B: ';',
     0xF03C: '<',

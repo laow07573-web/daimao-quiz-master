@@ -568,6 +568,8 @@ class _TrendPainter extends CustomPainter {
     final barWidth = candleWidthFor(slotWidth).clamp(2.5, 18.0);
     final activePts = <(int, Offset, double)>[];
 
+    final barFillPaint = Paint()..style = PaintingStyle.fill;
+    final barCapPaint = Paint()..style = PaintingStyle.fill;
     for (var i = lo; i <= hi; i++) {
       final d = days[i];
       final total = (d['total'] as num?)?.toDouble() ?? 0;
@@ -584,21 +586,21 @@ class _TrendPainter extends CustomPainter {
         x + barWidth / 2,
         vp.rect.bottom,
       );
-      final fillColor = isSelected
+      barFillPaint.color = isSelected
           ? ac.textPrimary.withOpacity(0.82)
           : hitGoal
               ? ac.textPrimary.withOpacity(0.32)
               : ac.textPrimary.withOpacity(0.18);
-      canvas.drawRect(barRect, Paint()..color = fillColor);
+      canvas.drawRect(barRect, barFillPaint);
 
       // 柱顶 1.5px 精密平冠：让矮柱子也有清晰顶边读数
+      barCapPaint.color = isSelected
+          ? ac.textPrimary
+          : ac.textPrimary.withOpacity(hitGoal ? 0.65 : 0.35);
       canvas.drawRect(
         Rect.fromLTRB(barRect.left, topY, barRect.right,
             math.min(topY + 1.5, vp.rect.bottom)),
-        Paint()
-          ..color = isSelected
-              ? ac.textPrimary
-              : ac.textPrimary.withOpacity(hitGoal ? 0.65 : 0.35),
+        barCapPaint,
       );
 
       final acc =
@@ -724,39 +726,34 @@ class _TrendPainter extends CustomPainter {
     _text(canvas, '0%', Offset(vp.rect.right + 8, vp.rect.bottom - 7),
         ac.textTertiary);
 
-    // 6) 横轴日期刻度（按实际绘图区像素宽度动态算最大刻度数，防窄屏标签碰撞重叠）
+    // 6) 横轴日期刻度（按实际绘图区像素宽度动态算最大刻度数，防窄屏标签碰撞重叠；单次 layout）
     final maxTicks = (vp.rect.width / 48).floor().clamp(3, 6);
     final step = math.max(1, (span / (maxTicks - 1)).ceil()).toInt();
     final first = start.ceil(), last = (start + span).floor();
     var lastRightEdge = -1e9;
+    final tickStyle = TextStyle(
+      fontFamily: 'MiSans',
+      fontSize: MaoType.micro,
+      fontFeatures: MaoType.tabular,
+      color: ac.textSecondary,
+    );
     for (var i = math.max(first, lo); i <= math.min(last, hi); i += step) {
       final d = days[i]['date'] as DateTime;
       final label = '${d.month}/${d.day}';
-      final w = _measure(label).width;
+      final tp = TextPainter(
+        text: TextSpan(text: label, style: tickStyle),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final w = tp.width;
       final cx = vp.x(i.toDouble())
           .clamp(vp.rect.left + w / 2, vp.rect.right - w / 2);
       final leftEdge = cx - w / 2;
-      if (leftEdge < lastRightEdge + 6) continue;
-      lastRightEdge = cx + w / 2;
-      _text(canvas, label, Offset(cx, vp.rect.bottom + 6), ac.textSecondary,
-          center: true);
+      if (leftEdge >= lastRightEdge + 6) {
+        lastRightEdge = cx + w / 2;
+        tp.paint(canvas, Offset(cx - w / 2, vp.rect.bottom + 6));
+      }
+      tp.dispose();
     }
-  }
-
-  Size _measure(String s) {
-    final tp = TextPainter(
-      text: TextSpan(
-          text: s,
-          style: TextStyle(
-              fontFamily: 'MiSans',
-              fontSize: MaoType.micro,
-              fontFeatures: MaoType.tabular,
-              color: ac.textSecondary)),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    final size = tp.size;
-    tp.dispose();
-    return size;
   }
 
   void _dash(Canvas c, Offset a, Offset b, Paint p,

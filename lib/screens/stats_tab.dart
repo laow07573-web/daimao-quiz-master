@@ -23,7 +23,10 @@ import 'session_detail_screen.dart';
 /// 统计概览（本周/本月/全部 + 四指标）/ 年度坚持（3 月横排日历 + 图例）/
 /// 近30天趋势（双 Y 轴）/ 正确率排行 / 错题统计 / 历史记录
 class StatsTab extends StatefulWidget {
-  const StatsTab({super.key});
+  const StatsTab({super.key, this.isTransitioning});
+
+  /// 外层切页动画是否仍在进行中；若为 true，延后自动刷新直到动画落定。
+  final bool Function()? isTransitioning;
 
   @override
   State<StatsTab> createState() => StatsTabState();
@@ -54,6 +57,9 @@ class StatsTabState extends State<StatsTab>
 
   bool _loading = true;
   bool _hasLoadedOnce = false;
+  Future<void>? _refreshFuture;
+  bool _refreshQueued = false;
+  bool _revisionRefreshScheduled = false;
   String? _error;
 
   /// 统计概览数字的滚动进度（0→1）。
@@ -73,11 +79,9 @@ class StatsTabState extends State<StatsTab>
       duration: MaoMotion.slow,
       value: 1,
     );
-    // 注意：排行/错题统计/历史记录的数据由 _AccuracyRanking 自己在首次
-    // 构建时按需触发（见其 didChangeDependencies → onLoaded），不要再在这里
-    // 额外调用 _loadRankings，否则进页面会重复查两遍库。
     _loadedStatsRevision = context.read<AppState>().statsRevision;
     _loadAll();
+    _loadRankings();
   }
 
   @override
@@ -86,30 +90,63 @@ class StatsTabState extends State<StatsTab>
     super.dispose();
   }
 
-  /// 供 MainShell 切 Tab 时调用
-  /// v1.0.2 修复：排行/历史/错题统计一并重载（此前只加载一次永不刷新）
-  Future<void> refresh() async {
-    await _loadAll();
-    await _loadRankings();
+  /// 供 MainShell 切 Tab 与页面刷新入口调用（合并并发刷新并按版本号守卫）
+  Future<void> refresh({bool force = false}) {
+    final currentRev = context.read<AppState>().statsRevision;
+    if (!force &&
+        _hasLoadedOnce &&
+        _loadedStatsRevision == currentRev &&
+        !_refreshQueued) {
+      return _refreshFuture ?? Future<void>.value();
+    }
+    if (_refreshFuture != null) {
+      _refreshQueued = true;
+      return _refreshFuture!;
+    }
+    late final Future<void> tracked;
+    tracked = () async {
+      while (mounted) {
+        _refreshQueued = false;
+        _loadedStatsRevision = context.read<AppState>().statsRevision;
+        await _loadAll();
+        if (!mounted) break;
+        await _loadRankings();
+        if (!mounted) break;
+        final latestRev = context.read<AppState>().statsRevision;
+        if (!_refreshQueued && latestRev == _loadedStatsRevision) break;
+      }
+    }().whenComplete(() {
+      if (identical(_refreshFuture, tracked)) {
+        _refreshFuture = null;
+      }
+    });
+    _refreshFuture = tracked;
+    return tracked;
   }
 
   Future<void> _loadAll() async {
-    // 首次进入显示骨架；已有数据刷新时保留旧内容，避免整页闪屏。
+    // 首次进入显示骨架；已有数据刷新时保留旧内容，避免整页闪屏与多余同步 setState。
     if (!_hasLoadedOnce) {
       setState(() {
         _loading = true;
         _error = null;
       });
-    } else {
+    } else if (_error != null) {
       setState(() => _error = null);
     }
+    final period = _period;
     try {
       final appState = context.read<AppState>();
-      final yearly = await appState.getYearlyTotals();
       final trend = await appState.getTrendData(days: 365);
-      final periodStats = await appState.getPeriodStats(_period);
-      final longestStreak = await appState.getPeriodLongestStreak(_period);
-      // 周期切换防竞态
+      final yearly = <String, int>{
+        for (final row in trend)
+          if (row['date'] is DateTime)
+            dateKeyOf(row['date'] as DateTime):
+                (row['total'] as num?)?.toInt() ?? 0,
+      };
+      final periodStats = await appState.getPeriodStats(period);
+      final longestStreak = await appState.getPeriodLongestStreak(period);
+      // 周期切换防竞态：仅在周期仍未改变时更新周期统计
       if (!mounted) return;
       setState(() {
         _yearlyTotals = yearly;
@@ -117,11 +154,14 @@ class StatsTabState extends State<StatsTab>
           for (final d in appState.vacationDateRange) dateKeyOf(d)
         };
         _trendData = trend;
-        _periodQuestions = periodStats.totalQuestions;
-        _periodAccuracy = periodStats.accuracy;
-        _periodDuration = periodStats.totalDurationSeconds;
-        _longestStreak = longestStreak;
+        if (_period == period) {
+          _periodQuestions = periodStats.totalQuestions;
+          _periodAccuracy = periodStats.accuracy;
+          _periodDuration = periodStats.totalDurationSeconds;
+          _longestStreak = longestStreak;
+        }
         _loading = false;
+        _error = null;
         _hasLoadedOnce = true;
       });
     } catch (e) {
@@ -163,13 +203,11 @@ class StatsTabState extends State<StatsTab>
       final kps = await appState.getAccuracyByKnowledgePoint();
       final errors = await appState.getErrorBookStats();
       final sessions = await appState.getRecentSessions(10);
-      // v1.0.2 七项改进：会话关联题库名（历史副标题）
-      final bankNames = <int, List<String>>{};
-      for (final s in sessions) {
-        if (s.id != null) {
-          bankNames[s.id!] = await appState.getSessionBankNames(s.id!);
-        }
-      }
+      // 批量查询会话关联题库名（消除 N+1 SQL 查询）
+      final sessionIds = [for (final s in sessions) if (s.id != null) s.id!];
+      final bankNames = sessionIds.isEmpty
+          ? <int, List<String>>{}
+          : await appState.getSessionBankNamesBatch(sessionIds);
       if (!mounted) return;
       setState(() {
         _bankAccuracy = banks
@@ -209,10 +247,15 @@ class StatsTabState extends State<StatsTab>
     // 仅在统计页处于前台可见时执行，避免 IndexedStack 后台 Tab 在刷题结算转场时抢跑 SQLite + 热力图重建
     final visible =
         (ModalRoute.of(context)?.isCurrent ?? true) && TickerMode.of(context);
+    final transitioning = widget.isTransitioning?.call() ?? false;
     final rev = context.select<AppState, int>((s) => s.statsRevision);
-    if (visible && rev != _loadedStatsRevision) {
-      _loadedStatsRevision = rev;
+    if (visible &&
+        !transitioning &&
+        rev != _loadedStatsRevision &&
+        !_revisionRefreshScheduled) {
+      _revisionRefreshScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        _revisionRefreshScheduled = false;
         if (mounted) refresh();
       });
     }
@@ -227,10 +270,7 @@ class StatsTabState extends State<StatsTab>
                 IconButton(
                   tooltip: '刷新',
                   icon: const Icon(Icons.refresh),
-                  onPressed: () async {
-                    await _loadAll();
-                    await _loadRankings();
-                  },
+                  onPressed: refresh,
                 ),
               ],
             ),
@@ -249,10 +289,7 @@ class StatsTabState extends State<StatsTab>
                     onRetry: _loadAll)
                 : RefreshIndicator(
                     key: const ValueKey('stats-body'),
-                    onRefresh: () async {
-                      await _loadAll();
-                      await _loadRankings();
-                    },
+                    onRefresh: refresh,
                     child: ListView(
                       padding: EdgeInsets.symmetric(
                         horizontal: workbenchPageGutter(context),
@@ -300,7 +337,6 @@ class StatsTabState extends State<StatsTab>
                                   child: _AccuracyRanking(
                                     banks: _bankAccuracy,
                                     kps: _kpAccuracy,
-                                    onLoaded: _loadRankings,
                                   ),
                                 ),
                               ),
@@ -311,7 +347,6 @@ class StatsTabState extends State<StatsTab>
                                   title: '到期与复习',
                                   child: _ErrorStatsSection(
                                     stats: _errorStats,
-                                    onLoaded: _loadRankings,
                                   ),
                                 ),
                               ),
@@ -353,10 +388,7 @@ class StatsTabState extends State<StatsTab>
           IconButton(
             tooltip: '刷新',
             icon: Icon(Icons.refresh, color: ac.textSecondary),
-            onPressed: () async {
-              await _loadAll();
-              await _loadRankings();
-            },
+            onPressed: refresh,
           ),
         ],
       ),
@@ -376,7 +408,8 @@ class StatsTabState extends State<StatsTab>
       // 相同的目标高度，两张卡视觉持平。
       AdaptivePair(
         equalHeight: true,
-        targetHeight: _quarterCardHeight,
+        targetHeight: _quarterCardHeight *
+            MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.35),
         first: _SectionCard(
           anchorId: GuideAnchorIds.statsHeatmap,
           title: '年度坚持',
@@ -402,7 +435,6 @@ class StatsTabState extends State<StatsTab>
             child: _AccuracyRanking(
               banks: _bankAccuracy,
               kps: _kpAccuracy,
-              onLoaded: _loadRankings,
             ),
           ),
         ),
@@ -412,7 +444,6 @@ class StatsTabState extends State<StatsTab>
             title: '到期与复习',
             child: _ErrorStatsSection(
               stats: _errorStats,
-              onLoaded: _loadRankings,
             ),
           ),
         ),
@@ -528,7 +559,7 @@ class StatsTabState extends State<StatsTab>
     final accuracy = (day['accuracy'] as num?)?.toDouble() ?? 0;
     final prev = previousDayTotal([..._trendData], date);
     final delta = prev == null ? null : total - prev.round();
-    showModalBottomSheet<void>(
+    showMaoBottomSheet<void>(
       context: context,
       showDragHandle: true,
       builder: (ctx) => Padding(
@@ -580,7 +611,7 @@ class StatsTabState extends State<StatsTab>
     final label =
         '${parts[0]} 年 ${int.parse(parts[1])} 月 ${int.parse(parts[2])} 日';
     final isVacation = _vacationDays.contains(dateKey);
-    showModalBottomSheet<void>(
+    showMaoBottomSheet<void>(
       context: context,
       showDragHandle: true,
       builder: (ctx) => Padding(
@@ -754,9 +785,10 @@ class StatsTabState extends State<StatsTab>
       _ => 120 * 3600.0,
     };
 
-    return AnimatedBuilder(
-      animation: _overviewCtrl,
-      builder: (context, _) {
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _overviewCtrl,
+        builder: (context, _) {
         final progress = _overviewCtrl.value;
         final shownQ = overviewReadoutValue(_periodQuestions, progress).round();
         final shownAcc = overviewReadoutValue(_periodAccuracy, progress);
@@ -764,7 +796,7 @@ class StatsTabState extends State<StatsTab>
         final shownStreak =
             overviewReadoutValue(_longestStreak, progress).round();
 
-        final wide = isWideLayout(context);
+        final wide = MediaQuery.sizeOf(context).width >= 1080;
         final discTile = SizedBox(
           height: 174,
           child: TelemetryFocalDisc(
@@ -781,6 +813,7 @@ class StatsTabState extends State<StatsTab>
           gauge: TelemetryArcGauge(
             ratio: qTarget > 0 ? (shownQ / qTarget).clamp(0.0, 1.0) : 0,
             height: 62,
+            animate: false,
           ),
         );
 
@@ -868,6 +901,7 @@ class StatsTabState extends State<StatsTab>
           ],
         );
       },
+      ),
     );
   }
 
@@ -1089,23 +1123,10 @@ class _StaggerEnter extends StatelessWidget {
     if (index >= MaoMotion.staggerMax || _staggerPlayed) {
       return child;
     }
-    final delay = MaoMotion.stagger * index;
-    final total = MaoMotion.normal + delay;
-    // 错拍段先保持 t=0（不可见），到点后在剩余时长内落位
-    final delayFrac = delay.inMilliseconds / total.inMilliseconds;
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: 0, end: 1),
-      duration: MaoMotion.effective(context, total),
-      curve: Interval(delayFrac, 1.0, curve: MaoMotion.standard),
-      onEnd: () {
-        if (index == 0) _staggerPlayed = true;
-      },
+    if (index == 0) _staggerPlayed = true;
+    return MaoStaggeredEntrance(
+      index: index,
       child: child,
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child:
-            Transform.translate(offset: Offset(0, 6 * (1 - t)), child: child),
-      ),
     );
   }
 }
@@ -1304,17 +1325,15 @@ class _SectionCard extends StatelessWidget {
   }
 }
 
-/// 正确率排行：按题库 + 按知识点（懒加载）
+/// 正确率排行：按题库 + 按知识点（切换状态本地化，不重建整个 StatsTab）
 class _AccuracyRanking extends StatefulWidget {
   const _AccuracyRanking({
     required this.banks,
     required this.kps,
-    required this.onLoaded,
   });
 
   final List<Map<String, dynamic>> banks;
   final List<Map<String, dynamic>> kps;
-  final Future<void> Function() onLoaded;
 
   @override
   State<_AccuracyRanking> createState() => _AccuracyRankingState();
@@ -1322,38 +1341,30 @@ class _AccuracyRanking extends StatefulWidget {
 
 class _AccuracyRankingState extends State<_AccuracyRanking> {
   bool _byBank = true;
-  bool _loaded = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (!_loaded) {
-      _loaded = true;
-      widget.onLoaded();
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final byBank = _byBank;
     // 排行按正确率降序（同率时作答多的在前）——查询层顺序另有用途，见
     // lib/utils/accuracy_ranking.dart。
-    final data = rankAccuracyRows(_byBank ? widget.banks : widget.kps);
+    final data = rankAccuracyRows(byBank ? widget.banks : widget.kps);
     return Column(
       children: [
         // 维度切换收敛到组件库 MJSegmentedControl（凹槽+滑块，取代手搓按钮对）
         MJSegmentedControl<bool>(
           segments: const [(true, '按题库'), (false, '按知识点')],
-          value: _byBank,
-          onChanged: (v) => setState(() => _byBank = v),
+          value: byBank,
+          onChanged: (v) {
+            if (_byBank != v) setState(() => _byBank = v);
+          },
           dense: true,
         ),
         const SizedBox(height: 10),
-        // 切换过渡收敛到组件库 MJSwitchFade：旧内容立即移除、新内容淡入上移。
-        // 之前用 AnimatedSwitcher 交叉淡入——新旧两份列表同时存在，真机反馈
-        // 「切换存在重叠画面」，且高度不同的两份还会互相挤压。
+        // 切换过渡收敛到组件库 MJSwitchFade（animateSize: false 避免重排抖动）
         MJSwitchFade(
-          switchKey: 'ranking-$_byBank-${data.length}',
+          switchKey: 'ranking-$byBank-${data.length}',
+          animateSize: false,
           child: data.isEmpty
               ? Padding(
                   padding: const EdgeInsets.symmetric(vertical: 16),
@@ -1364,33 +1375,65 @@ class _AccuracyRankingState extends State<_AccuracyRanking> {
               : ClipRect(
                   child: Column(
                     children: [
-                      for (final (i, item) in data.take(8).indexed)
-                        _RankingSlideIn(
-                          key: ValueKey('ranking-$_byBank-$i-${item['name']}'),
-                          replayKey: 'ranking-$_byBank-$i-${item['name']}',
-                          index: i,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 3),
-                            child: Column(
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        '${item['name']}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                            fontSize: MaoType.body,
-                                            color: ac.textPrimary),
-                                      ),
+                      for (final item in data.take(8))
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Column(
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '${item['name']}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.textPrimary),
                                     ),
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      width: 8,
-                                      height: 8,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: accuracyTierColor(
+                                          (item['accuracy'] as num?)
+                                                  ?.toDouble() ??
+                                              0,
+                                          ac),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  MaoNumber(
+                                    (item['accuracy'] as num?)
+                                            ?.toStringAsFixed(1) ??
+                                        '0.0',
+                                    size: MaoType.body,
+                                    weight: FontWeight.w600,
+                                    color: ac.textPrimary,
+                                    suffix: '%',
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 5),
+                              SizedBox(
+                                height: 3,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(
+                                      child: ColoredBox(color: ac.border),
+                                    ),
+                                    FractionallySizedBox(
+                                      alignment: Alignment.centerLeft,
+                                      widthFactor: (((item['accuracy'] as num?)
+                                                      ?.toDouble() ??
+                                                  0) /
+                                              100)
+                                          .clamp(0.0, 1.0)
+                                          .toDouble(),
+                                      child: ColoredBox(
                                         color: accuracyTierColor(
                                             (item['accuracy'] as num?)
                                                     ?.toDouble() ??
@@ -1398,48 +1441,10 @@ class _AccuracyRankingState extends State<_AccuracyRanking> {
                                             ac),
                                       ),
                                     ),
-                                    const SizedBox(width: 6),
-                                    MaoNumber(
-                                      (item['accuracy'] as num?)
-                                              ?.toStringAsFixed(1) ??
-                                          '0.0',
-                                      size: MaoType.body,
-                                      weight: FontWeight.w600,
-                                      color: ac.textPrimary,
-                                      suffix: '%',
-                                    ),
                                   ],
                                 ),
-                                const SizedBox(height: 5),
-                                SizedBox(
-                                  height: 3,
-                                  child: Stack(
-                                    children: [
-                                      Positioned.fill(
-                                        child: ColoredBox(color: ac.border),
-                                      ),
-                                      FractionallySizedBox(
-                                        alignment: Alignment.centerLeft,
-                                        widthFactor:
-                                            (((item['accuracy'] as num?)
-                                                            ?.toDouble() ??
-                                                        0) /
-                                                    100)
-                                                .clamp(0.0, 1.0)
-                                                .toDouble(),
-                                        child: ColoredBox(
-                                          color: accuracyTierColor(
-                                              (item['accuracy'] as num?)
-                                                      ?.toDouble() ??
-                                                  0,
-                                              ac),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
                         ),
                     ],
@@ -1451,108 +1456,11 @@ class _AccuracyRankingState extends State<_AccuracyRanking> {
   }
 }
 
-/// 正确率排行的一行：从右侧滑入，前一行开始后下一行再进。
-/// 50ms 行距 + 240ms easeOutCubic；reduce-motion 时直接显示终态。
-class _RankingSlideIn extends StatefulWidget {
-  const _RankingSlideIn({
-    super.key,
-    required this.index,
-    required this.replayKey,
-    required this.child,
-  });
-
-  final int index;
-  final String replayKey;
-  final Widget child;
-
-  @override
-  State<_RankingSlideIn> createState() => _RankingSlideInState();
-}
-
-class _RankingSlideInState extends State<_RankingSlideIn>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  Timer? _delay;
-  bool _scheduled = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: MaoMotion.inkWipe,
-    );
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_scheduled) return;
-    _scheduled = true;
-    if (MaoMotion.reduced(context)) {
-      _controller.value = 1;
-    } else {
-      _delay = Timer(
-        Duration(milliseconds: 28 * widget.index.clamp(0, MaoMotion.staggerMax)),
-        () {
-          if (mounted) _controller.forward();
-        },
-      );
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant _RankingSlideIn oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.replayKey != widget.replayKey) {
-      _delay?.cancel();
-      _controller.reset();
-      if (MaoMotion.reduced(context)) {
-        _controller.value = 1;
-      } else {
-        _delay = Timer(
-          Duration(milliseconds: 28 * widget.index.clamp(0, MaoMotion.staggerMax)),
-          () {
-            if (mounted) _controller.forward();
-          },
-        );
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _delay?.cancel();
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, child) {
-        final t = MaoMotion.lively.transform(_controller.value);
-        return Opacity(
-          opacity: 0.10 + 0.90 * t,
-          child: Transform.translate(
-            // 文字从右侧滑入；只做水平位移，避免整行倾斜后正文发虚。
-            offset: Offset(18.0 * (1 - t), 0),
-            child: child,
-          ),
-        );
-      },
-      child: widget.child,
-    );
-  }
-}
-
 /// 错题统计：总数/待复习卡片 + 按题库分布
 class _ErrorStatsSection extends StatelessWidget {
-  const _ErrorStatsSection({required this.stats, required this.onLoaded});
+  const _ErrorStatsSection({required this.stats});
 
   final List<Map<String, dynamic>> stats;
-  final Future<void> Function() onLoaded;
 
   @override
   Widget build(BuildContext context) {

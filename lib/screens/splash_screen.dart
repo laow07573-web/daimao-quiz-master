@@ -165,105 +165,115 @@ class _SplashScreenState extends State<SplashScreen>
               horizontal: MaoSpace.lg,
               vertical: MaoSpace.md,
             ),
-            child: AnimatedBuilder(
-              animation: _introCtrl,
-              builder: (context, _) {
-                final t = _introCtrl.value;
-                final logoT = (t / 0.65).clamp(0.0, 1.0);
-                // 首帧即可看到标题与今日一言（0.35 → 1.0），避免出现孤立图标黑屏
-                final titleT = 0.35 +
-                    0.65 *
-                        MaoMotion.inkCurve
-                            .transform((t / 0.32).clamp(0.0, 1.0));
-                final lineT = MaoMotion.inkCurve
-                    .transform(((t - 0.08) / 0.30).clamp(0.0, 1.0));
-                final quoteT = 0.35 +
-                    0.65 *
-                        MaoMotion.inkCurve
-                            .transform(((t - 0.14) / 0.34).clamp(0.0, 1.0));
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                AnimatedBuilder(
+                  animation: _introCtrl,
+                  builder: (context, _) {
+                    final t = _introCtrl.value;
+                    final logoT = (t / 0.65).clamp(0.0, 1.0);
+                    // 首帧即可看到标题与今日一言（0.35 → 1.0），避免出现孤立图标黑屏
+                    final titleT = 0.35 +
+                        0.65 *
+                            MaoMotion.inkCurve
+                                .transform((t / 0.32).clamp(0.0, 1.0));
+                    final lineT = MaoMotion.inkCurve
+                        .transform(((t - 0.08) / 0.30).clamp(0.0, 1.0));
+                    final quoteT = 0.35 +
+                        0.65 *
+                            MaoMotion.inkCurve
+                                .transform(((t - 0.14) / 0.34).clamp(0.0, 1.0));
 
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    // 品牌位：折角猫耳纸张印出 + 笔画落墨 + 轻眨一眼
-                    MJAnimatedLogo(progress: logoT, size: 104),
-                    const SizedBox(height: MaoSpace.lg),
-                    // 软件名字：微上移 8px 落位
-                    FadeTransition(
-                      opacity: AlwaysStoppedAnimation(titleT),
-                      child: Transform.translate(
-                        offset: Offset(0, (1 - titleT) * 8),
-                        child: Text(
-                          '猫卷',
-                          style: MaoType.h1Style
-                              .copyWith(fontSize: 28, color: ac.textPrimary),
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        // 品牌位：折角猫耳纸张印出 + 笔画落墨 + 轻眨一眼
+                        RepaintBoundary(
+                          child: MJAnimatedLogo(progress: logoT, size: 104),
                         ),
-                      ),
-                    ),
-                    const SizedBox(height: MaoSpace.sm),
-                    // 发丝分隔：从中心向两侧落墨展开
-                    SizedBox(
-                      width: 56,
-                      height: MaoLine.width,
-                      child: Align(
-                        alignment: Alignment.center,
-                        child: FractionallySizedBox(
-                          widthFactor: lineT,
-                          child: ColoredBox(color: ac.border),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: MaoSpace.sm),
-                    // 今日一言：预留 2 行高度防异步替换跳动 + 平滑交叉切换
-                    ClipRect(
-                      child: FadeTransition(
-                        opacity: AlwaysStoppedAnimation(quoteT),
-                        child: Transform.translate(
-                          offset: Offset(0, (1 - quoteT) * 6),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '今日一言',
-                                style: MaoType.microStyle.copyWith(
-                                  color: ac.textTertiary,
-                                  letterSpacing: 1.2,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 460,
-                                  minHeight: 40,
-                                ),
-                                child: AnimatedSwitcher(
-                                  duration: MaoMotion.effective(
-                                      context, MaoMotion.contentSwap),
-                                  child: Text(
-                                    _hitokoto,
-                                    key: ValueKey(_hitokoto),
-                                    textAlign: TextAlign.center,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: MaoType.captionStyle.copyWith(
-                                      color: ac.textTertiary,
-                                      height: 1.5,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
+                        const SizedBox(height: MaoSpace.lg),
+                        // 软件名字：微上移 8px 落位
+                        FadeTransition(
+                          opacity: AlwaysStoppedAnimation(titleT),
+                          child: Transform.translate(
+                            offset: Offset(0, (1 - titleT) * 8),
+                            child: Text(
+                              '猫卷',
+                              style: MaoType.h1Style.copyWith(
+                                  fontSize: 28, color: ac.textPrimary),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                    const SizedBox(height: MaoSpace.xxl),
-                    // 精密游标扫描条（替代 Material 默认旋转圈）
-                    const MaoLinearIndeterminate(width: 64, height: 2),
-                  ],
-                );
-              },
+                        const SizedBox(height: MaoSpace.sm),
+                        // 发丝分隔：从中心向两侧落墨展开
+                        SizedBox(
+                          width: 56,
+                          height: MaoLine.width,
+                          child: Align(
+                            alignment: Alignment.center,
+                            child: FractionallySizedBox(
+                              widthFactor: lineT,
+                              child: ColoredBox(color: ac.border),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: MaoSpace.sm),
+                        // 今日一言：预留 2 行高度防异步替换跳动 + 平滑交叉切换
+                        ClipRect(
+                          child: FadeTransition(
+                            opacity: AlwaysStoppedAnimation(quoteT),
+                            child: Transform.translate(
+                              offset: Offset(0, (1 - quoteT) * 6),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '今日一言',
+                                    style: MaoType.microStyle.copyWith(
+                                      color: ac.textTertiary,
+                                      letterSpacing: 1.2,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 460,
+                                      minHeight: 40,
+                                    ),
+                                    child: AnimatedSwitcher(
+                                      duration: MaoMotion.effective(
+                                          context, MaoMotion.contentSwap),
+                                      child: Text(
+                                        _hitokoto,
+                                        key: ValueKey(_hitokoto),
+                                        textAlign: TextAlign.center,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: MaoType.captionStyle.copyWith(
+                                          color: ac.textTertiary,
+                                          height: 1.5,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: MaoSpace.xxl),
+                // 精密游标扫描条（移出逐帧 AnimatedBuilder，独立合成层）
+                const RepaintBoundary(
+                  child: MaoLinearIndeterminate(width: 64, height: 2),
+                ),
+              ],
             ),
           ),
         ),

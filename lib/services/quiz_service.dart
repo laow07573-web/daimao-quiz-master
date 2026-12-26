@@ -363,6 +363,9 @@ class QuizService {
         .toSet();
   }
 
+  /// 判断题输入归一（公开复用，保证 UI 回显与判分口径一致）：返回 '对'/'错'，无法识别返回 null
+  static String? normalizeTrueFalse(String s) => _normalizeTrueFalse(s);
+
   /// 判断题输入归一：返回 '对'/'错'，无法识别返回 null
   static String? _normalizeTrueFalse(String s) {
     final t = s.trim().toUpperCase();
@@ -420,12 +423,29 @@ class QuizService {
       answeredAt: DateTime.now().toIso8601String(),
     );
 
+    // 更新会话统计：在 await 前捕获会话快照，防止异步期间切会话/清空导致抛错或错位累加
+    final sessionBeforeAwait = _currentSession;
+    if (sessionBeforeAwait == null) {
+      throw StateError('没有活跃的刷题会话');
+    }
+
     // 非落库模式（练习/背题 persistSession=false）：只在内存记录，不写 SQLite，
     // 防止产生 session_id=NULL 的孤儿记录污染统计与错题本。
     final int? recordId =
         _isPersisted ? await _db.insertAnswerRecord(record) : null;
 
-    // 更新会话统计
+    // 同步内存会话统计
+    if (_currentSession == null || _currentSession!.id != sessionBeforeAwait.id) {
+      return AnswerRecord(
+        id: recordId,
+        questionId: record.questionId,
+        sessionId: record.sessionId,
+        userAnswer: record.userAnswer,
+        isCorrect: record.isCorrect,
+        aiAnalysis: record.aiAnalysis,
+        answeredAt: record.answeredAt,
+      );
+    }
     if (isCorrect) {
       _currentSession = QuizSession(
         id: _currentSession!.id,
@@ -437,6 +457,7 @@ class QuizService {
         startTime: _currentSession!.startTime,
         endTime: _currentSession!.endTime,
         durationSeconds: _currentSession!.durationSeconds,
+        source: _currentSession!.source,
       );
     } else {
       _currentSession = QuizSession(
@@ -449,6 +470,7 @@ class QuizService {
         startTime: _currentSession!.startTime,
         endTime: _currentSession!.endTime,
         durationSeconds: _currentSession!.durationSeconds,
+        source: _currentSession!.source,
       );
     }
 
@@ -505,9 +527,21 @@ class QuizService {
       return updated;
     }
 
+    final sessionBeforeAwait = _currentSession!;
     // 首次作答走正常提交路径
     final existing = await _db.getAnswerRecordBySessionQuestion(
-        _currentSession!.id!, question.id!);
+        sessionBeforeAwait.id!, question.id!);
+    if (_currentSession == null ||
+        _currentSession!.id != sessionBeforeAwait.id) {
+      return existing ??
+          AnswerRecord(
+            questionId: question.id!,
+            sessionId: sessionBeforeAwait.id,
+            userAnswer: userAnswer,
+            isCorrect: isCorrect,
+            answeredAt: DateTime.now().toIso8601String(),
+          );
+    }
     if (existing == null) {
       return await submitAnswer(userAnswer, isCorrectOverride: isCorrect);
     }
@@ -531,6 +565,18 @@ class QuizService {
           existing.id!, userAnswer, isCorrect, now);
     }
 
+    if (_currentSession == null ||
+        _currentSession!.id != sessionBeforeAwait.id) {
+      return AnswerRecord(
+        id: existing.id,
+        questionId: question.id!,
+        sessionId: sessionBeforeAwait.id,
+        userAnswer: userAnswer,
+        isCorrect: isCorrect,
+        answeredAt: now.toIso8601String(),
+      );
+    }
+
     // 同步内存会话统计（按新旧结果差量调整）
     if (oldCorrect != isCorrect) {
       adjustSessionCounts(toCorrect: isCorrect);
@@ -539,7 +585,7 @@ class QuizService {
     return AnswerRecord(
       id: existing.id,
       questionId: question.id!,
-      sessionId: _currentSession!.id,
+      sessionId: sessionBeforeAwait.id,
       userAnswer: userAnswer,
       isCorrect: isCorrect,
       answeredAt: now.toIso8601String(),
@@ -593,6 +639,7 @@ class QuizService {
       startTime: s.startTime,
       endTime: s.endTime,
       durationSeconds: s.durationSeconds,
+      source: s.source,
     );
   }
 
@@ -619,7 +666,7 @@ class QuizService {
 
   /// 暂停会话（v1.0.2 七项改进：断点续刷）。
   /// 累计本段活跃作答时长，避免跨天续刷按挂钟时间差虚高。
-  void pauseSession() {
+  Future<void> pauseSession() async {
     final s = _currentSession;
     if (s != null && _activeSegmentStart != null) {
       final elapsed = DateTime.now().difference(_activeSegmentStart!).inSeconds;
@@ -637,9 +684,10 @@ class QuizService {
         startTime: s.startTime,
         endTime: s.endTime,
         durationSeconds: _accumulatedDurationSeconds,
+        source: s.source,
       );
       if (_isPersisted) {
-        unawaited(_db.updateSession(_currentSession!).catchError((_) {}));
+        await _db.updateSession(_currentSession!);
       }
     }
     DebugLogService.instance.log('SESSION',
@@ -687,6 +735,7 @@ class QuizService {
       startTime: _currentSession!.startTime,
       endTime: endTime.toIso8601String(),
       durationSeconds: durationSeconds,
+      source: _currentSession!.source,
     );
 
     if (_isPersisted) {
@@ -756,16 +805,30 @@ class QuizService {
     _currentIndex = (_currentIndex - shift).clamp(0, _questions.length - 1);
     if (_currentSession != null) {
       final s = _currentSession!;
+      var newCorrect = s.correctCount;
+      var newWrong = s.wrongCount;
+      if (!_isPersisted) {
+        newCorrect = 0;
+        newWrong = 0;
+        for (final rec in _ephemeralRecords.values) {
+          if (rec.isCorrect) {
+            newCorrect++;
+          } else {
+            newWrong++;
+          }
+        }
+      }
       _currentSession = QuizSession(
         id: s.id,
         bankIds: s.bankIds,
         mode: s.mode,
         totalQuestions: _questions.length,
-        correctCount: s.correctCount,
-        wrongCount: s.wrongCount,
+        correctCount: newCorrect.clamp(0, _questions.length),
+        wrongCount: newWrong.clamp(0, _questions.length),
         startTime: s.startTime,
         endTime: s.endTime,
         durationSeconds: s.durationSeconds,
+        source: s.source,
       );
     }
   }

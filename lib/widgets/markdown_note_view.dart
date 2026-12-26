@@ -1,10 +1,13 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'kit/mj_kit.dart';
 
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import '../utils/draft_image_exporter.dart';
 import '../utils/math_text_renderer.dart';
+import '../utils/text_direction_helper.dart';
 
 /// 自研轻量 Markdown + Obsidian 富文本渲染器（专用于本地笔记）。
 ///
@@ -87,44 +90,103 @@ class MarkdownNoteView extends StatelessWidget {
 
     var i = 0;
     while (i < input.length) {
-      // 1. <span style="...color: ...">...</span>
-      if (input.startsWith('<span', i)) {
-        final m = RegExp(
-          r'^<span\b[^>]*?style\s*=\s*["\x27][^"\x27]*?color\s*:\s*([^;"\x27\s]+)[^"\x27]*["\x27][^>]*>(.*?)</span>',
+      // 0. 原子公式保护：$$...$$ / \[...\] / \(...\) / $...$ 内不解析 Markdown 语法，
+      //    避免 $A^* + B^*$ 或 $f(x) == g(x)$ 被拆断破坏。
+      String? mathEnd;
+      if (input.startsWith(r'$$', i)) {
+        final close = input.indexOf(r'$$', i + 2);
+        if (close > i + 2) mathEnd = input.substring(i, close + 2);
+      } else if (input.startsWith(r'\[', i)) {
+        final close = input.indexOf(r'\]', i + 2);
+        if (close > i + 2) mathEnd = input.substring(i, close + 2);
+      } else if (input.startsWith(r'\(', i)) {
+        final close = input.indexOf(r'\)', i + 2);
+        if (close > i + 2) mathEnd = input.substring(i, close + 2);
+      } else if (input[i] == r'$' &&
+          (i == 0 || input[i - 1] != r'\') &&
+          (i + 1 < input.length && input[i + 1] != ' ')) {
+        var close = -1;
+        for (var k = i + 1; k < input.length; k++) {
+          if (input[k] == r'$' && input[k - 1] != r'\') {
+            if (k > i + 1 && input[k - 1] != ' ') close = k;
+            break;
+          }
+        }
+        if (close > i + 1) mathEnd = input.substring(i, close + 1);
+      }
+      if (mathEnd != null) {
+        buf.write(mathEnd);
+        i += mathEnd.length;
+        continue;
+      }
+
+      // 1. <span style="...color: ...">...</span>（大小写不敏感 + 深度平衡 + 不误匹配 background-color）
+      if (i + 5 <= input.length &&
+          input.substring(i, i + 5).toLowerCase() == '<span') {
+        final openMatch = RegExp(
+          r'^<span\b[^>]*?style\s*=\s*["\x27]([^"\x27]*)["\x27][^>]*>',
           caseSensitive: false,
           dotAll: true,
         ).firstMatch(input.substring(i));
-        if (m != null) {
-          final parsedColor = parseColorToken(m.group(1)!);
+        if (openMatch != null) {
+          final colorMatch = RegExp(
+            r'(?:^|[;\s])color\s*:\s*([^;\s]+)',
+            caseSensitive: false,
+          ).firstMatch(openMatch.group(1)!);
+          final parsedColor =
+              colorMatch != null ? parseColorToken(colorMatch.group(1)!) : null;
           if (parsedColor != null) {
-            flush();
-            final innerStyle = baseStyle.copyWith(color: parsedColor);
-            spans.addAll(
-              parseInlineSpans(m.group(2)!, innerStyle, isDark: isDark),
+            final closeRange = _findBalancedTagClose(
+              input,
+              i + openMatch.end,
+              'span',
             );
-            i += m.end;
-            continue;
+            if (closeRange != null) {
+              flush();
+              final innerStyle = baseStyle.copyWith(color: parsedColor);
+              spans.addAll(
+                parseInlineSpans(
+                  input.substring(i + openMatch.end, closeRange.$1),
+                  innerStyle,
+                  isDark: isDark,
+                ),
+              );
+              i = closeRange.$2;
+              continue;
+            }
           }
         }
       }
 
-      // 2. <font color="...">...</font>
-      if (input.startsWith('<font', i)) {
-        final m = RegExp(
-          r'^<font\b[^>]*?color\s*=\s*["\x27]([^"\x27]+)["\x27][^>]*>(.*?)</font>',
+      // 2. <font color="...">...</font>（大小写不敏感 + 深度平衡）
+      if (i + 5 <= input.length &&
+          input.substring(i, i + 5).toLowerCase() == '<font') {
+        final openMatch = RegExp(
+          r'^<font\b[^>]*?color\s*=\s*["\x27]([^"\x27]+)["\x27][^>]*>',
           caseSensitive: false,
           dotAll: true,
         ).firstMatch(input.substring(i));
-        if (m != null) {
-          final parsedColor = parseColorToken(m.group(1)!);
+        if (openMatch != null) {
+          final parsedColor = parseColorToken(openMatch.group(1)!);
           if (parsedColor != null) {
-            flush();
-            final innerStyle = baseStyle.copyWith(color: parsedColor);
-            spans.addAll(
-              parseInlineSpans(m.group(2)!, innerStyle, isDark: isDark),
+            final closeRange = _findBalancedTagClose(
+              input,
+              i + openMatch.end,
+              'font',
             );
-            i += m.end;
-            continue;
+            if (closeRange != null) {
+              flush();
+              final innerStyle = baseStyle.copyWith(color: parsedColor);
+              spans.addAll(
+                parseInlineSpans(
+                  input.substring(i + openMatch.end, closeRange.$1),
+                  innerStyle,
+                  isDark: isDark,
+                ),
+              );
+              i = closeRange.$2;
+              continue;
+            }
           }
         }
       }
@@ -302,103 +364,16 @@ class MarkdownNoteView extends StatelessWidget {
         continue;
       }
 
-      // 本地图片块 ![alt](path)
+      // 本地图片块 ![alt](path)（通过 _SafeNoteImage 缓存路径解析，避免每次 rebuild 同步查盘）
       final imgMatch = RegExp(r'^!\[([^\]]*)\]\(([^)]+)\)$').firstMatch(trimmed);
       if (imgMatch != null) {
         final alt = imgMatch.group(1)!.trim();
-        var rawTarget = imgMatch.group(2)!.trim();
-        if (rawTarget.startsWith('file:///') ||
-            rawTarget.startsWith('file://')) {
-          try {
-            rawTarget = Uri.parse(rawTarget).toFilePath();
-          } catch (_) {}
-        }
-        final file = File(rawTarget);
+        final rawTarget = imgMatch.group(2)!.trim();
         widgets.add(
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: file.existsSync()
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      GestureDetector(
-                        onTap: () => showDialog<void>(
-                          context: context,
-                          builder: (ctx) => Dialog(
-                            backgroundColor: Colors.black,
-                            insetPadding: const EdgeInsets.all(12),
-                            child: Stack(
-                              children: [
-                                InteractiveViewer(
-                                  maxScale: 4,
-                                  child: Center(child: Image.file(file)),
-                                ),
-                                Positioned(
-                                  top: 8,
-                                  right: 8,
-                                  child: IconButton(
-                                    icon: const Icon(Icons.close,
-                                        color: Colors.white),
-                                    onPressed: () => Navigator.pop(ctx),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius:
-                                BorderRadius.circular(MaoRadius.small),
-                            border: Border.all(
-                              color: ac.border,
-                              width: MaoLine.width,
-                            ),
-                          ),
-                          clipBehavior: Clip.antiAlias,
-                          constraints: const BoxConstraints(maxHeight: 260),
-                          child: Image.file(file, fit: BoxFit.contain),
-                        ),
-                      ),
-                      if (alt.isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          alt,
-                          style: MaoType.microStyle
-                              .copyWith(color: ac.textTertiary),
-                        ),
-                      ],
-                    ],
-                  )
-                : Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: ac.surfaceAlt,
-                      borderRadius: BorderRadius.circular(MaoRadius.small),
-                      border: Border.all(
-                        color: ac.border,
-                        width: MaoLine.width,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.broken_image_outlined,
-                            size: 16, color: ac.textTertiary),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            alt.isNotEmpty ? '图片已移除：$alt' : '本地图片已移除',
-                            style: MaoType.microStyle
-                                .copyWith(color: ac.textTertiary),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+          _SafeNoteImage(
+            rawTarget: rawTarget,
+            alt: alt,
+            ac: ac,
           ),
         );
         i++;
@@ -430,6 +405,7 @@ class MarkdownNoteView extends StatelessWidget {
                   isDark: isDark,
                 ),
               ),
+              textDirection: detectTextDirection(headingText),
             ),
           ),
         );
@@ -462,6 +438,7 @@ class MarkdownNoteView extends StatelessWidget {
                   isDark: isDark,
                 ),
               ),
+              textDirection: detectTextDirection(quoteLines.join('\n')),
             ),
           ),
         );
@@ -493,6 +470,7 @@ class MarkdownNoteView extends StatelessWidget {
                         isDark: isDark,
                       ),
                     ),
+                    textDirection: detectTextDirection(ulMatch.group(1)!),
                   ),
                 ),
               ],
@@ -529,6 +507,7 @@ class MarkdownNoteView extends StatelessWidget {
                         isDark: isDark,
                       ),
                     ),
+                    textDirection: detectTextDirection(olMatch.group(2)!),
                   ),
                 ),
               ],
@@ -545,11 +524,172 @@ class MarkdownNoteView extends StatelessWidget {
           TextSpan(
             children: parseInlineSpans(line, baseStyle, isDark: isDark),
           ),
+          textDirection: detectTextDirection(line),
         ),
       );
       i++;
     }
 
     return widgets;
+  }
+
+  /// 查找嵌套同名 HTML 标签的配对闭合标签范围 `(innerEnd, afterClose)`。
+  static (int, int)? _findBalancedTagClose(
+    String input,
+    int contentStart,
+    String tagName,
+  ) {
+    final pattern = RegExp(
+      '<(/?)$tagName\\b[^>]*>',
+      caseSensitive: false,
+    );
+    var depth = 1;
+    for (final m in pattern.allMatches(input, contentStart)) {
+      if (m.group(1) == '/') {
+        depth--;
+        if (depth == 0) {
+          return (m.start, m.end);
+        }
+      } else {
+        depth++;
+      }
+    }
+    return null;
+  }
+}
+
+class _SafeNoteImage extends StatefulWidget {
+  const _SafeNoteImage({
+    required this.rawTarget,
+    required this.alt,
+    required this.ac,
+  });
+
+  final String rawTarget;
+  final String alt;
+  final AppThemeColors ac;
+
+  @override
+  State<_SafeNoteImage> createState() => _SafeNoteImageState();
+}
+
+class _SafeNoteImageState extends State<_SafeNoteImage> {
+  File? _file;
+
+  @override
+  void initState() {
+    super.initState();
+    _file = DraftImageExporter.resolveSafeNoteAttachment(widget.rawTarget);
+  }
+
+  @override
+  void didUpdateWidget(covariant _SafeNoteImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rawTarget != widget.rawTarget) {
+      _file = DraftImageExporter.resolveSafeNoteAttachment(widget.rawTarget);
+    }
+  }
+
+  Widget _placeholder() => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: widget.ac.surfaceAlt,
+          borderRadius: BorderRadius.circular(MaoRadius.small),
+          border: Border.all(
+            color: widget.ac.border,
+            width: MaoLine.width,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.broken_image_outlined,
+                size: 16, color: widget.ac.textTertiary),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                widget.alt.isNotEmpty
+                    ? '图片已移除：${widget.alt}'
+                    : '本地图片已移除',
+                style:
+                    MaoType.microStyle.copyWith(color: widget.ac.textTertiary),
+              ),
+            ),
+          ],
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final file = _file;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: file != null
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                GestureDetector(
+                  onTap: () => showMaoDialog<void>(
+                    context: context,
+                    builder: (ctx) => Dialog(
+                      backgroundColor: Colors.black,
+                      insetPadding: const EdgeInsets.all(12),
+                      child: Stack(
+                        children: [
+                          InteractiveViewer(
+                            maxScale: 4,
+                            child: Center(
+                              child: Image.file(
+                                file,
+                                errorBuilder: (_, __, ___) => _placeholder(),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            top: 8,
+                            right: 8,
+                            child: IconButton(
+                              icon:
+                                  const Icon(Icons.close, color: Colors.white),
+                              onPressed: () => Navigator.pop(ctx),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(MaoRadius.small),
+                      border: Border.all(
+                        color: widget.ac.border,
+                        width: MaoLine.width,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    constraints: const BoxConstraints(maxHeight: 260),
+                    child: Image.file(
+                      file,
+                      fit: BoxFit.contain,
+                      cacheWidth: (MediaQuery.sizeOf(context).width *
+                              MediaQuery.devicePixelRatioOf(context))
+                          .round()
+                          .clamp(480, 1280),
+                      errorBuilder: (_, __, ___) => _placeholder(),
+                    ),
+                  ),
+                ),
+                if (widget.alt.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    widget.alt,
+                    style: MaoType.microStyle
+                        .copyWith(color: widget.ac.textTertiary),
+                  ),
+                ],
+              ],
+            )
+          : _placeholder(),
+    );
   }
 }

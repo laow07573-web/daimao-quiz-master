@@ -106,12 +106,18 @@ class SyncPairPayload {
       }
       final rawExtras = (params['ips'] ?? '').trim();
       final extraIps = <String>[];
+      const maxExtraIps = 6;
+      const maxTotalSegments = 16;
       if (rawExtras.isNotEmpty) {
-        for (final seg in rawExtras.split(',')) {
+        final segments = rawExtras.split(',');
+        if (segments.length > maxTotalSegments) return null;
+        for (final seg in segments) {
           final cand = seg.trim();
           if (cand.isEmpty) continue;
           if (!SyncCode.isAllowedLanIp(cand)) return null;
-          if (cand != ip && !extraIps.contains(cand)) {
+          if (extraIps.length < maxExtraIps &&
+              cand != ip &&
+              !extraIps.contains(cand)) {
             extraIps.add(cand);
           }
         }

@@ -9,6 +9,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import '../kit/mj_kit.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../services/ai_service.dart';
@@ -251,7 +252,7 @@ class _DocCanvasState extends State<DocCanvas> {
 
   Future<void> _editText(DocBox box) async {
     final ctl = TextEditingController(text: box.text);
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('${box.kind.label}框里的文字'),

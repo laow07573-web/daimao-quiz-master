@@ -122,7 +122,9 @@
 | 扫码配对 | 对方扫一下猫卷的配对二维码即可连上；扫到的那一刻就发起一次同步 |
 | 只同步题库 | 可只交换题库、题目与配图（不含刷题记录），方便把自己整理的题库分享给同学 |
 | 同名题库比对 | 按题目内容指纹比对：完全一致就跳过；不一致时由你决定「增添（只并对方多出来的题）」还是「覆盖」 |
-| 三端自适应 | 手机底部导航，宽屏（平板 / 桌面）自动切换为左侧导航 + 左右并排布局 |
+| 三端自适应 | 手机底部导航，宽屏（平板 / 桌面）自动切换为顶栏 + 左右并排工作台，支持横竖屏断点适配 |
+| Windows 原生体验 | DWM 深浅色标题栏实时同步、居中启动、鼠标侧键返回、桌面右键菜单与全局快捷键 |
+| 丝滑动效与高刷 | Mao Motion 4.2 零卡顿动效优化（Android 120Hz 高刷锁定、Tab 懒挂载、合成层减负、公式 LRU 缓存） |
 | 3×3 视觉系统 | 瑞士精密 / 温暖纸品 / 精密仪表 × 朱砂纸白 / 松烟蓝墨 / 宣纸纯白，各含浅色 / 深色 / 跟随系统 |
 | 每日提醒 | 本地时区排程 + 前台服务保活，到点提醒你刷题 |
 | 寒暑假模式 | 假期暂停提醒与复习排期，不中断连续打卡 |
@@ -135,12 +137,12 @@
 
 | 平台 | 文件 | 说明 |
 |------|------|------|
-| Android | `MaoJuan-v<版本>-android-arm64.apk` | 2017 年后绝大多数手机，约 33.9 MiB |
-| Android | `MaoJuan-v<版本>-android-universal.apk` | 含 arm/arm64 架构，不确定机型时用，约 49.2 MiB |
+| Android | `MaoJuan-v<版本>-android-arm64.apk` | 2017 年后绝大多数手机，约 34.0 MiB |
+| Android | `MaoJuan-v<版本>-android-universal.apk` | 含 arm/arm64 架构，不确定机型时用，约 49.4 MiB |
 | Windows | `MaoJuan-v<版本>-windows-setup.exe` | Windows 10/11 64 位安装包，约 23.7 MiB |
-| Windows | `MaoJuan-v<版本>-windows-portable.zip` | 绿色免安装版，解压即用，约 27.8 MiB |
+| Windows | `MaoJuan-v<版本>-windows-portable.zip` | 绿色免安装版，解压即用，约 27.9 MiB |
 
-> 文件名中的 `<版本>` 随版本变化（例如 `MaoJuan-v2.0.0-android-arm64.apk`），
+> 文件名中的 `<版本>` 随版本变化（例如 `MaoJuan-v2.0.1-android-arm64.apk`），
 > 所以这里不写死版本号——请以 Releases 页面上的实际文件名为准。
 > 每个 Release 都附 `SHA256SUMS.txt` 校验值，下载后可自行核对完整性
 > （校验方法见下方[安装与校验](#安装与校验)）。
@@ -185,7 +187,7 @@
 
 ```powershell
 # 把文件名换成你实际下载的那个
-Get-FileHash .\MaoJuan-v2.0.0-windows-setup.exe -Algorithm SHA256
+Get-FileHash .\MaoJuan-v2.0.1-windows-setup.exe -Algorithm SHA256
 ```
 
 把输出的 `Hash` 与 `SHA256SUMS.txt` 里对应行对比，一致即说明文件完整、未被篡改。
@@ -225,13 +227,13 @@ Get-FileHash .\MaoJuan-v2.0.0-windows-setup.exe -Algorithm SHA256
 
 ## 工程质量
 
-- **995 项自动化测试**（2026-12-24 实测 `995/995 All tests passed!`；**数字别手抄，以 `tools/run_tests.ps1` 的输出为准**），覆盖判题、多模态双阶段判分、公式等价、RTL 排版、模板 14 题往返、Markdown 笔记与 Obsidian 附件导出、FSRS、数据层、同步与布局自适应等
+- **1083 项自动化测试**（2026-12-26 实测 `1083/1083 All tests passed!`；**数字别手抄，以 `tools/run_tests.ps1` 的输出为准**），覆盖判题、多模态双阶段判分、公式等价、RTL 排版、模板 14 题往返、Markdown 笔记与 Obsidian 附件导出、FSRS、数据层、同步、Windows/平板交互与零卡顿动效回归等
   （每次 push 由 [GitHub Actions](https://github.com/laow07573-web/daimao-quiz-master/actions) 自动执行，见上方 CI 徽章）
 - 数据库 schema v13，外键级联、索引优化、事务一致性
 - 每次发版依次执行：静态分析（0 error / 0 warning）→ 全量测试 → 混淆构建 → **组件 / 权限 / 文案 / 资源四维基线对照校验** → 签名校验
 
 发布历程：2026 年 6 月 15 日动工（初版「呆猫刷题宝」）→ 8 月 42 项修复 + AES 加密 →
-8 月起重建为「猫卷」→ 10 月 v1.29.0 补齐题库分享（识别码 + 扫码配对 + 同名题库比对）与 13 步上手引导 → 12 月 **v2.0.0** 推出多模态作答判分与独立视觉模型、高数公式键盘与复杂矩阵防误判、Markdown 侧滑笔记与 Obsidian 附件导出、10 大原生题型与 19 题试验示例库、近 24h 错题速刷、RTL 自动排版、局域网 `SYNC-E01~E13` 标准错误码与 3×3 视觉系统。
+8 月起重建为「猫卷」→ 10 月 v1.29.0 补齐题库分享（识别码 + 扫码配对 + 同名题库比对）与 13 步上手引导 → 12 月 **v2.0.0** 推出多模态作答判分与独立视觉模型、高数公式键盘与复杂矩阵防误判、Markdown 侧滑笔记与 Obsidian 附件导出、10 大原生题型与 19 题试验示例库、近 24h 错题速刷、RTL 自动排版、局域网 `SYNC-E01~E13` 标准错误码与 3×3 视觉系统 → **v2.0.1** 完成全量代码审查修复（P0–P3）、Windows 桌面端与平板端原生体验升级，以及 **Mao Motion 4.0–4.2** 全链路零卡顿动效与高刷优化。
 
 ---
 
@@ -246,7 +248,7 @@ Flutter 3.24 · Dart 3.5 · SQLite (sqflite) · Provider · FSRS-5 · AES-256-GC
 ```bash
 flutter pub get
 flutter analyze --no-fatal-infos   # 应输出 0 error / 0 warning（info 级提示不计）
-flutter test                    # 全量测试（当前 995 项，以 tools\run_tests.ps1 实测为准）
+flutter test                    # 全量测试（当前 1083 项，以 tools\run_tests.ps1 实测为准）
 flutter build apk --release --obfuscate --split-debug-info=build/symbols
 flutter build windows --release
 ```
@@ -258,7 +260,7 @@ flutter build windows --release
 > 的测试库，会因 `onCreate` 不再触发而出现 `no such table: main.question_images`
 > 之类的大面积假红（清掉该目录即可恢复）。
 
-> 版本号的唯一来源是 `pubspec.yaml` 的 `version:` 字段（形如 `2.0.0+22`）。
+> 版本号的唯一来源是 `pubspec.yaml` 的 `version:` 字段（形如 `2.0.1+23`）。
 > 发布构建会通过 `--dart-define=APP_VERSION=v<版本名>.<构建号>` 把它注入应用
 > 内展示，不需要在任何 Dart 文件里手工改版本号。
 > `test/version_single_source_test.dart` 会校验两者一致，防止版本号漂移。

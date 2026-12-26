@@ -38,20 +38,60 @@ class DocParserService {
     return await Isolate.run(() => _extractRawTextSync(filePath));
   }
 
+  static bool _isInsideAlternateFallback(XmlElement el) {
+    XmlNode? cur = el.parent;
+    while (cur != null) {
+      if (cur is XmlElement && cur.name.local == 'Fallback') {
+        final p = cur.parent;
+        if (p is XmlElement && p.name.local == 'AlternateContent') {
+          return true;
+        }
+      }
+      cur = cur.parent;
+    }
+    return false;
+  }
+
   static String _extractRawTextSync(String filePath) {
     try {
       final document = _readDocumentXml(filePath);
       if (document == null) return '';
       final paragraphs = <String>[];
-      for (final p in document.findAllElements('w:p')) {
-        final texts = p.findAllElements('w:t');
-        final line =
-            MathSymbolNormalizer.normalize(texts.map((t) => t.innerText).join('').trim());
+      for (final p in document.descendants.whereType<XmlElement>()) {
+        if (p.name.local != 'p' || _isInsideAlternateFallback(p)) continue;
+        final line = MathSymbolNormalizer.normalize(_extractParagraphText(p).trim());
         if (line.isNotEmpty) paragraphs.add(line);
       }
       return paragraphs.join('\n');
     } catch (_) {
       return '';
+    }
+  }
+
+  /// 提取段落自身文本（跳过嵌套 `<w:p>` 与 `mc:AlternateContent/mc:Fallback`，防重复发射；
+  /// 兼容 default namespace、Word OMML `<m:t>` 公式及 `<w:br/>`/`<w:tab/>`）。
+  static String _extractParagraphText(XmlElement paragraph) {
+    final buf = StringBuffer();
+    _collectOwnParagraphContent(paragraph, buf);
+    return buf.toString();
+  }
+
+  static void _collectOwnParagraphContent(XmlElement node, StringBuffer buf) {
+    for (final child in node.children.whereType<XmlElement>()) {
+      final local = child.name.local;
+      if (local == 'p') continue;
+      if (local == 'Fallback' && node.name.local == 'AlternateContent') {
+        continue;
+      }
+      if (local == 't') {
+        buf.write(child.innerText);
+      } else if (local == 'br') {
+        buf.write('\n');
+      } else if (local == 'tab') {
+        buf.write('\t');
+      } else {
+        _collectOwnParagraphContent(child, buf);
+      }
     }
   }
 
@@ -86,13 +126,11 @@ class DocParserService {
       final document = _readDocumentXml(filePath);
       if (document == null) return [];
 
-      // 提取所有段落文本
+      // 提取所有段落文本（含 default namespace、OMML 公式 `<m:t>` 与软换行）
       final paragraphs = <String>[];
-      final elements = document.findAllElements('w:p');
-      for (final p in elements) {
-        final texts = p.findAllElements('w:t');
-        final line = MathSymbolNormalizer.normalize(
-            texts.map((t) => t.innerText).join(''));
+      for (final p in document.descendants.whereType<XmlElement>()) {
+        if (p.name.local != 'p' || _isInsideAlternateFallback(p)) continue;
+        final line = MathSymbolNormalizer.normalize(_extractParagraphText(p));
         final trimmed = line.trim();
         if (trimmed.isNotEmpty) {
           paragraphs.add(trimmed);
@@ -254,8 +292,8 @@ class DocParserService {
             ? stripped
             : '$analysis\n$stripped';
       } else if (!seenLabeledOption && options.isEmpty && analysis == null) {
-        // 首个选项可能没有 A. 前缀，直接当作选项 A
-        options.add(line);
+        // 未出现选项标号且未进入解析前，多行内容归入题干续行（不再误当选项 A）
+        title = title.isEmpty ? line : '$title\n$line';
       } else if (analysis != null) {
         // 已进入解析段：后续多行统一拼接到解析中
         analysis = analysis.isEmpty ? line : '$analysis\n$line';
@@ -317,26 +355,44 @@ class DocParserService {
     );
   }
 
-  /// 检测行首是否为选项标签（A-Z），返回标签字母或 null
+  /// 检测行首是否为选项标签（A-Z，必须带明确标点，不含裸空格避免把英文句首 "A dog" 误判）
   static String? _detectOptionLabel(String line) {
-    final match = RegExp(r'^\s*([A-Z])[\.、．\s]', caseSensitive: true).firstMatch(line);
+    final match =
+        RegExp(r'^\s*([A-Z])[\.、．\)）]', caseSensitive: true).firstMatch(line);
     return match?.group(1);
   }
 
   static String _cleanOption(String line, String label) {
-    return line.replaceFirst(RegExp('^\\s*${label}[\.、．\\s]*', caseSensitive: false), '');
+    return line.replaceFirst(
+        RegExp('^\\s*${label}[\\.、．\\)）]\\s*', caseSensitive: true), '');
   }
 
-  /// 合并行拆回（v1.0.2）：一行包含多个 "X. " 选项时拆成多个选项
+  /// 合并行拆回（v1.0.2）：一行包含多个按顺序递增的选项（如 "A. ... B. ..." 或
+  /// 两行两列排法的第二行 "C. ... D. ..."）时才拆分；要求行首即为选项标号，
+  /// 且后续标号位于空白边界并严格连续，避免把 "A. E. coli B. S. aureus" 误拆在 "E." 处，
+  /// 也不误拆普通正文（如 "In A.D. 100 B.C."）。
   static List<String> _splitMergedOptions(String line) {
-    final matches =
-        RegExp(r'[A-Z][\.、．]\s*').allMatches(line).toList();
-    if (matches.length <= 1) return [line];
+    final trimmed = line.trimLeft();
+    final rawMatches =
+        RegExp(r'(?:^|\s)([A-H])[\.、．\)）]\s*').allMatches(trimmed).toList();
+    if (rawMatches.isEmpty || rawMatches.first.start != 0) return [line];
+    final seqMatches = <({int start, String letter})>[];
+    var expectedCode = rawMatches.first.group(1)!.codeUnitAt(0);
+    for (final m in rawMatches) {
+      final letter = m.group(1)!;
+      if (letter.codeUnitAt(0) == expectedCode) {
+        final offset = trimmed[m.start] == letter ? m.start : m.start + 1;
+        seqMatches.add((start: offset, letter: letter));
+        expectedCode++;
+      }
+    }
+    if (seqMatches.length <= 1) return [line];
     final parts = <String>[];
-    for (var i = 0; i < matches.length; i++) {
-      final start = matches[i].start;
-      final end = i + 1 < matches.length ? matches[i + 1].start : line.length;
-      final part = line.substring(start, end).trim();
+    for (var i = 0; i < seqMatches.length; i++) {
+      final start = seqMatches[i].start;
+      final end =
+          i + 1 < seqMatches.length ? seqMatches[i + 1].start : trimmed.length;
+      final part = trimmed.substring(start, end).trim();
       if (part.isNotEmpty) parts.add(part);
     }
     return parts;

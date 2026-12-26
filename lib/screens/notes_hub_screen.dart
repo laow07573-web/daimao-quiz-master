@@ -41,6 +41,7 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
   bool _loading = true;
 
   final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   String _searchQuery = '';
   String _selectedSubject = 'all';
   String _selectedType = 'all';
@@ -70,6 +71,7 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
   @override
   void dispose() {
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -146,8 +148,45 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
     final qid = rec.question.id;
     if (qid == null) return;
     final next = rec.stars == stars ? 0 : stars;
-    await context.read<AppState>().updateQuestionNoteMeta(qid, stars: next);
-    if (mounted) await _load();
+    final prev = rec.stars;
+    final idx = _notes.indexWhere((r) => r.question.id == qid);
+    if (idx >= 0 && mounted) {
+      final updated = List<QuestionNoteRecord>.of(_notes);
+      updated[idx] = QuestionNoteRecord(
+        question: rec.question,
+        content: rec.content,
+        stars: next,
+        updatedAt: DateTime.now(),
+        bankName: rec.bankName,
+        bankSubject: rec.bankSubject,
+        customSubject: rec.customSubject,
+        effectiveSubject: rec.effectiveSubject,
+        snapshot: rec.snapshot,
+        isArchivedQuestion: rec.isArchivedQuestion,
+      );
+      setState(() => _notes = updated);
+    }
+    try {
+      await context.read<AppState>().updateQuestionNoteMeta(qid, stars: next);
+    } catch (_) {
+      final rollbackIdx = _notes.indexWhere((r) => r.question.id == qid);
+      if (rollbackIdx >= 0 && _notes[rollbackIdx].stars == next && mounted) {
+        final rolledBack = List<QuestionNoteRecord>.of(_notes);
+        rolledBack[rollbackIdx] = QuestionNoteRecord(
+          question: rec.question,
+          content: rec.content,
+          stars: prev,
+          updatedAt: rec.updatedAt,
+          bankName: rec.bankName,
+          bankSubject: rec.bankSubject,
+          customSubject: rec.customSubject,
+          effectiveSubject: rec.effectiveSubject,
+          snapshot: rec.snapshot,
+          isArchivedQuestion: rec.isArchivedQuestion,
+        );
+        setState(() => _notes = rolledBack);
+      }
+    }
   }
 
   Future<void> _editNote(QuestionNoteRecord rec) async {
@@ -177,7 +216,7 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
     final qid = rec.question.id;
     if (qid == null) return;
     final ac = AppThemeColors.of(context);
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除这条笔记？'),
@@ -225,126 +264,28 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
       );
       return;
     }
-    final picked = <String>{};
-    final targetCtrl = TextEditingController();
-    final ac = AppThemeColors.of(context);
-
-    await showDialog<void>(
+    await showMaoDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          title: const Text('合并相近学科'),
-          content: SizedBox(
-            width: 420,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (subjects.length >= 2) ...[
-                    Text(
-                      '勾选要合并到一起的学科（至少选 2 个）：',
-                      style: MaoType.captionStyle
-                          .copyWith(color: ac.textSecondary),
-                    ),
-                    const SizedBox(height: MaoSpace.xs),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final s in subjects)
-                          FilterChip(
-                            label: Text(s),
-                            selected: picked.contains(s),
-                            onSelected: (v) => setDlg(() {
-                              if (v) {
-                                picked.add(s);
-                                if (targetCtrl.text.trim().isEmpty) {
-                                  targetCtrl.text = s;
-                                }
-                              } else {
-                                picked.remove(s);
-                              }
-                            }),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: MaoSpace.sm),
-                    TextField(
-                      controller: targetCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '合并后的目标学科名',
-                        hintText: '例如：内科学',
-                      ),
-                    ),
-                  ],
-                  if (_merges.isNotEmpty) ...[
-                    const SizedBox(height: MaoSpace.md),
-                    Text(
-                      '已生效的合并规则（点 × 撤销）：',
-                      style: MaoType.captionStyle
-                          .copyWith(color: ac.textSecondary),
-                    ),
-                    const SizedBox(height: MaoSpace.xs),
-                    for (final entry in _merges.entries)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '${entry.key}  →  ${entry.value}',
-                                style: MaoType.captionStyle
-                                    .copyWith(color: ac.textPrimary),
-                              ),
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.close, size: 16),
-                              visualDensity: VisualDensity.compact,
-                              tooltip: '撤销合并',
-                              onPressed: () async {
-                                await context
-                                    .read<AppState>()
-                                    .removeNoteSubjectMerge(entry.key);
-                                await _load();
-                                if (ctx.mounted) setDlg(() {});
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('关闭'),
-            ),
-            if (subjects.length >= 2)
-              FilledButton(
-                onPressed: picked.length < 2
-                    ? null
-                    : () async {
-                        final target = targetCtrl.text.trim();
-                        if (target.isEmpty) return;
-                        Navigator.pop(ctx);
-                        await context
-                            .read<AppState>()
-                            .mergeNoteSubjects(picked.toList(), target);
-                        if (!mounted) return;
-                        setState(() => _selectedSubject = target);
-                        await _load();
-                      },
-                child: const Text('确认合并'),
-              ),
-          ],
-        ),
+      builder: (_) => _MergeSubjectsDialog(
+        subjectsProvider: () {
+          final list = <String>{for (final n in _notes) n.effectiveSubject}
+              .toList()
+            ..sort();
+          return list;
+        },
+        mergesProvider: () => _merges,
+        onUndoMerge: (source) async {
+          await context.read<AppState>().removeNoteSubjectMerge(source);
+          await _load();
+        },
+        onConfirmMerge: (sources, target) async {
+          await context.read<AppState>().mergeNoteSubjects(sources, target);
+          if (!mounted) return;
+          setState(() => _selectedSubject = target);
+          await _load();
+        },
       ),
     );
-    targetCtrl.dispose();
   }
 
   Future<void> _showExportObsidianSheet() async {
@@ -478,7 +419,22 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
 
     final filtered = _filteredNotes();
 
-    return Scaffold(
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () =>
+            _searchFocus.requestFocus(),
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_searchCtrl.text.isNotEmpty) {
+            _searchCtrl.clear();
+            setState(() => _searchQuery = '');
+          } else {
+            Navigator.of(context).maybePop();
+          }
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
       backgroundColor: ac.background,
       appBar: AppBar(
         title: const Text('我的笔记'),
@@ -496,7 +452,7 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
         ],
       ),
       body: ResponsivePage(
-        maxWidth: MaoWorkbench.maxWidth,
+        maxWidth: isWideLayout(context) ? 1120 : 0,
         alignTop: true,
         child: _loading
             ? const Center(child: MJSkeleton(width: 200))
@@ -523,6 +479,7 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
                               children: [
                                 TextField(
                                   controller: _searchCtrl,
+                                  focusNode: _searchFocus,
                                   decoration: InputDecoration(
                                     hintText: '搜索题干、笔记内容、学科或知识点…',
                                     isDense: true,
@@ -680,6 +637,8 @@ class _NotesHubScreenState extends State<NotesHubScreen> {
                     ],
                   ),
       ),
+        ),
+      ),
     );
   }
 }
@@ -767,84 +726,90 @@ class _NoteCard extends StatelessWidget {
             ],
           ),
         ),
-        if (expanded) ...[
-          if (q.hasMaterial) ...[
-            const SizedBox(height: 6),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(MaoSpace.xs),
-              decoration: BoxDecoration(
-                color: ac.surfaceAlt,
-                borderRadius: BorderRadius.circular(MaoRadius.small),
-                border: Border.all(color: ac.border, width: MaoLine.width),
-              ),
-              child: MathTextRenderer.buildText(
-                '材料：${stripImageTokens(q.material!).trim()}',
-                style: MaoType.captionStyle.copyWith(
-                  color: ac.textSecondary,
-                  height: 1.5,
-                ),
-              ),
-            ),
-          ],
-          const SizedBox(height: 6),
-          if (q.options.isNotEmpty)
-            for (var i = 0; i < q.options.length; i++)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: MathTextRenderer.buildText(
-                  '${String.fromCharCode(65 + i)}. ${stripImageTokens(q.options[i])}',
-                  style: MaoType.captionStyle.copyWith(
-                    color: q.correctAnswer
-                            .toUpperCase()
-                            .contains(String.fromCharCode(65 + i))
-                        ? ac.success
-                        : ac.textSecondary,
+        MJCollapse(
+          expanded: expanded,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (q.hasMaterial) ...[
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(MaoSpace.xs),
+                  decoration: BoxDecoration(
+                    color: ac.surfaceAlt,
+                    borderRadius: BorderRadius.circular(MaoRadius.small),
+                    border: Border.all(color: ac.border, width: MaoLine.width),
                   ),
-                ),
-              ),
-          const SizedBox(height: 4),
-          Text.rich(
-            TextSpan(
-              style: MaoType.captionStyle.copyWith(
-                color: ac.success,
-                fontWeight: FontWeight.w600,
-              ),
-              children: [
-                const TextSpan(text: '答案：'),
-                if (q.correctAnswer.trim().isEmpty)
-                  const TextSpan(text: '（未填写）')
-                else if (q.isCalc &&
-                    !MathTextRenderer.containsMath(q.correctAnswer))
-                  ...MathTextRenderer.buildFormulaSpans(
-                    q.correctAnswer,
-                    MaoType.captionStyle.copyWith(
-                      color: ac.success,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  )
-                else
-                  ...MathTextRenderer.buildInlineSpans(
-                    q.correctAnswer.trim(),
-                    MaoType.captionStyle.copyWith(
-                      color: ac.success,
-                      fontWeight: FontWeight.w600,
+                  child: MathTextRenderer.buildText(
+                    '材料：${stripImageTokens(q.material!).trim()}',
+                    style: MaoType.captionStyle.copyWith(
+                      color: ac.textSecondary,
+                      height: 1.5,
                     ),
                   ),
+                ),
               ],
-            ),
-          ),
-          if ((q.analysis ?? '').trim().isNotEmpty) ...[
-            const SizedBox(height: 4),
-            MathTextRenderer.buildText(
-              '解析：${stripImageTokens(q.analysis!.trim())}',
-              style: MaoType.captionStyle.copyWith(
-                color: ac.textSecondary,
-                height: 1.5,
+              const SizedBox(height: 6),
+              if (q.options.isNotEmpty)
+                for (var i = 0; i < q.options.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: MathTextRenderer.buildText(
+                      '${String.fromCharCode(65 + i)}. ${stripImageTokens(q.options[i])}',
+                      style: MaoType.captionStyle.copyWith(
+                        color: q.correctAnswer
+                                .toUpperCase()
+                                .contains(String.fromCharCode(65 + i))
+                            ? ac.success
+                            : ac.textSecondary,
+                      ),
+                    ),
+                  ),
+              const SizedBox(height: 4),
+              Text.rich(
+                TextSpan(
+                  style: MaoType.captionStyle.copyWith(
+                    color: ac.success,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  children: [
+                    const TextSpan(text: '答案：'),
+                    if (q.correctAnswer.trim().isEmpty)
+                      const TextSpan(text: '（未填写）')
+                    else if (q.isCalc &&
+                        !MathTextRenderer.containsMath(q.correctAnswer))
+                      ...MathTextRenderer.buildFormulaSpans(
+                        q.correctAnswer,
+                        MaoType.captionStyle.copyWith(
+                          color: ac.success,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      )
+                    else
+                      ...MathTextRenderer.buildInlineSpans(
+                        q.correctAnswer.trim(),
+                        MaoType.captionStyle.copyWith(
+                          color: ac.success,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ),
-          ],
-        ],
+              if ((q.analysis ?? '').trim().isNotEmpty) ...[
+                const SizedBox(height: 4),
+                MathTextRenderer.buildText(
+                  '解析：${stripImageTokens(q.analysis!.trim())}',
+                  style: MaoType.captionStyle.copyWith(
+                    color: ac.textSecondary,
+                    height: 1.5,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ],
     );
 
@@ -855,10 +820,61 @@ class _NoteCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(MaoRadius.small),
         border: Border.all(color: ac.border, width: MaoLine.width),
       ),
-      child: MarkdownNoteView(text: record.content, fontSize: MaoType.body),
+      child: MarkdownNoteView(
+        text: record.content,
+        fontSize: MaoType.body,
+        selectable: false,
+      ),
     );
 
-    return MJSurface(
+    return GestureDetector(
+      onSecondaryTapUp: isDesktopPlatform(context)
+          ? (d) async {
+              final act = await showMaoContextMenu<String>(
+                context: context,
+                globalPosition: d.globalPosition,
+                items: const [
+                  MaoMenuItem(
+                    value: 'edit',
+                    label: '编辑笔记',
+                    icon: Icons.edit_outlined,
+                  ),
+                  MaoMenuItem(
+                    value: 'practice',
+                    label: '去练习此题',
+                    icon: Icons.play_arrow_outlined,
+                  ),
+                  MaoMenuItem(
+                    value: 'copy',
+                    label: '复制笔记 Markdown',
+                    icon: Icons.copy_outlined,
+                  ),
+                  MaoMenuItem(
+                    value: 'delete',
+                    label: '删除笔记',
+                    icon: Icons.delete_outline,
+                    danger: true,
+                  ),
+                ],
+              );
+              if (!context.mounted) return;
+              if (act == 'edit') {
+                onEdit();
+              } else if (act == 'practice') {
+                onPractice();
+              } else if (act == 'copy') {
+                await Clipboard.setData(ClipboardData(text: record.content));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已复制笔记内容')),
+                  );
+                }
+              } else if (act == 'delete') {
+                onDelete();
+              }
+            }
+          : null,
+      child: MJSurface(
       padding: const EdgeInsets.all(MaoSpace.md),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -951,6 +967,146 @@ class _NoteCard extends StatelessWidget {
           ),
         ],
       ),
+      ),
+    );
+  }
+}
+
+/// 合并相近学科对话框：由 State 自身持有并及时释放 [TextEditingController]，避免延时 dispose。
+class _MergeSubjectsDialog extends StatefulWidget {
+  const _MergeSubjectsDialog({
+    required this.subjectsProvider,
+    required this.mergesProvider,
+    required this.onUndoMerge,
+    required this.onConfirmMerge,
+  });
+
+  final List<String> Function() subjectsProvider;
+  final Map<String, String> Function() mergesProvider;
+  final Future<void> Function(String source) onUndoMerge;
+  final Future<void> Function(List<String> sources, String target) onConfirmMerge;
+
+  @override
+  State<_MergeSubjectsDialog> createState() => _MergeSubjectsDialogState();
+}
+
+class _MergeSubjectsDialogState extends State<_MergeSubjectsDialog> {
+  final Set<String> _picked = {};
+  final TextEditingController _targetCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _targetCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ac = AppThemeColors.of(context);
+    final liveSubjects = widget.subjectsProvider();
+    final merges = widget.mergesProvider();
+    _picked.retainAll(liveSubjects);
+
+    return AlertDialog(
+      title: const Text('合并相近学科'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (liveSubjects.length >= 2) ...[
+                Text(
+                  '勾选要合并到一起的学科（至少选 2 个）：',
+                  style: MaoType.captionStyle.copyWith(color: ac.textSecondary),
+                ),
+                const SizedBox(height: MaoSpace.xs),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final s in liveSubjects)
+                      FilterChip(
+                        label: Text(s),
+                        selected: _picked.contains(s),
+                        onSelected: (v) => setState(() {
+                          if (v) {
+                            _picked.add(s);
+                            if (_targetCtrl.text.trim().isEmpty) {
+                              _targetCtrl.text = s;
+                            }
+                          } else {
+                            _picked.remove(s);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: MaoSpace.sm),
+                TextField(
+                  controller: _targetCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '合并后的目标学科名',
+                    hintText: '例如：内科学',
+                  ),
+                ),
+              ],
+              if (merges.isNotEmpty) ...[
+                const SizedBox(height: MaoSpace.md),
+                Text(
+                  '已生效的合并规则（点 × 撤销）：',
+                  style: MaoType.captionStyle.copyWith(color: ac.textSecondary),
+                ),
+                const SizedBox(height: MaoSpace.xs),
+                for (final entry in merges.entries)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${entry.key}  →  ${entry.value}',
+                            style: MaoType.captionStyle
+                                .copyWith(color: ac.textPrimary),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 16),
+                          visualDensity: VisualDensity.compact,
+                          tooltip: '撤销合并',
+                          onPressed: () async {
+                            await widget.onUndoMerge(entry.key);
+                            if (mounted) setState(() {});
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+        if (liveSubjects.length >= 2)
+          FilledButton(
+            onPressed: _picked.length < 2
+                ? null
+                : () async {
+                    final target = _targetCtrl.text.trim();
+                    if (target.isEmpty) return;
+                    final sources = _picked.toList();
+                    Navigator.pop(context);
+                    await widget.onConfirmMerge(sources, target);
+                  },
+            child: const Text('确认合并'),
+          ),
+      ],
     );
   }
 }

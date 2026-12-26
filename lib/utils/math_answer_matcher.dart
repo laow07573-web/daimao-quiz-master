@@ -44,10 +44,20 @@ class MathAnswerMatcher {
       return null;
     }
 
-    // 拒绝以运算符/括号/等号起头的“伪单位”（如 "2+3" 拆出 "+3"、"1=2" 拆出 "=2"），
-    // 否则会与无单位数字 "2" / "1" 发生假阳性匹配。
-    if (unit.isNotEmpty && RegExp(r'^[+\-*/^=<>()\[\]]').hasMatch(unit)) {
-      return null;
+    // 拒绝以运算符/括号/等号起头或含运算符号/数学函数/LaTeX 命令/代数变量的“伪单位”
+    // （如 "2x + 1"、"2x^2"、"2e^x"、"2\cdot x"、"2+3"、"1=2"、"2 sin(x)"、"2 - y"），
+    // 否则会与纯数值发生假阳性匹配或阻断符号表达式判分。
+    if (unit.isNotEmpty) {
+      if (unit.contains(r'\') ||
+          RegExp(r'[+()=<>\[\]]|^[*/^]|(?<!\^)-').hasMatch(unit) ||
+          RegExp(r'\^(?![+\-]?\d+(?![.\w]))').hasMatch(unit) ||
+          RegExp(r'\b(?:sin|cos|tan|ln|log|sqrt|exp|abs)\b',
+                  caseSensitive: false)
+              .hasMatch(unit) ||
+          RegExp(r'(?:^|[\s*/·])(?:[xyz])(?:$|[\s*/·^])').hasMatch(unit) ||
+          RegExp(r'(?:^|[\s*/·])e\^', caseSensitive: false).hasMatch(unit)) {
+        return null;
+      }
     }
 
     // 处理形如 "9.8 m/s^2" 中单位里自带的 "/s^2" 被吸进 expr 的情况：
@@ -385,6 +395,15 @@ class MathAnswerMatcher {
       s = s.replaceRange(idx, grp.$2, '^(${grp.$1})');
     }
 
+    // 处理未加括号的初等函数写法：\sin x → sin(x)、\ln x → ln(x)
+    s = s.replaceAllMapped(
+      RegExp(
+        r'\b(sin|cos|tan|ln|log|exp)\s+([a-zA-Z]|\d+(?:\.\d+)?)\b',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}(${m.group(2)})',
+    );
+
     return s.trim();
   }
 
@@ -504,52 +523,88 @@ class MathAnswerMatcher {
     return validSamples >= 3;
   }
 
+  static (String, int)? _readCalculusBound(String s, int start) {
+    var i = start;
+    while (i < s.length && s[i] == ' ') {
+      i++;
+    }
+    if (i >= s.length) return null;
+    if (s[i] == '{') return _extractBracedGroup(s, i);
+    if (s[i] == '(') {
+      return _extractGroupAny(s, i, openChar: '(', closeChar: ')');
+    }
+    final m = RegExp(r'^[+\-\w\.]+').firstMatch(s.substring(i));
+    if (m == null) return null;
+    return (m.group(0)!, i + m.end);
+  }
+
   static String _preprocessCalculus(String expr) {
     var s = expr;
-    final intRe = RegExp(
-      r'(?:\\int|∫)\s*_(?:\{([^}]+)\}|\(([^)]+)\)|([+\-\w\.]+))\s*\^(?:\{([^}]+)\}|\(([^)]+)\)|([+\-\w\.]+))\s*(.+?)\s*d([a-zA-Z])(?:\b|$)',
-    );
+    final intStartRe = RegExp(r'(?:\\int|∫)\s*_');
     for (var guard = 0; guard < 4; guard++) {
-      final m = intRe.firstMatch(s);
+      final m = intStartRe.firstMatch(s);
       if (m == null) break;
-      final lowerRaw = (m.group(1) ?? m.group(2) ?? m.group(3) ?? '').trim();
-      final upperRaw = (m.group(4) ?? m.group(5) ?? m.group(6) ?? '').trim();
-      final body = (m.group(7) ?? '').trim();
-      final variable = (m.group(8) ?? 'x').toLowerCase();
-      final a = _evalMathAst(lowerRaw, const {});
-      final b = _evalMathAst(upperRaw, const {});
+      final lowerGrp = _readCalculusBound(s, m.end);
+      if (lowerGrp == null) break;
+      var pos = lowerGrp.$2;
+      while (pos < s.length && s[pos] == ' ') {
+        pos++;
+      }
+      if (pos >= s.length || s[pos] != '^') break;
+      final upperGrp = _readCalculusBound(s, pos + 1);
+      if (upperGrp == null) break;
+      final tail = s.substring(upperGrp.$2);
+      final bodyMatch =
+          RegExp(r'^\s*(.+?)\s*d([a-zA-Z])(?:\b|$)').firstMatch(tail);
+      if (bodyMatch == null) break;
+      final body = bodyMatch.group(1)!.trim();
+      final variable = bodyMatch.group(2)!.toLowerCase();
+      final a = _evalMathAst(lowerGrp.$1.trim(), const {});
+      final b = _evalMathAst(upperGrp.$1.trim(), const {});
       if (a == null || b == null || !a.isFinite || !b.isFinite) break;
       final val = _simpsonIntegrate(body, variable, a, b);
       if (val == null || !val.isFinite) break;
-      s = s.replaceRange(m.start, m.end, '($val)');
+      s = s.replaceRange(m.start, upperGrp.$2 + bodyMatch.end, '($val)');
     }
 
-    final sumRe = RegExp(
-      r'(?:\\sum|∑)\s*_(?:\{([a-zA-Z])\s*=\s*([^}]+)\}|\(([a-zA-Z])\s*=\s*([^)]+)\))\s*\^(?:\{([^}]+)\}|\(([^)]+)\)|([+\-\w\.]+))\s*(.+)$',
-    );
-    final sm = sumRe.firstMatch(s);
+    final sumStartRe = RegExp(r'(?:\\sum|∑)\s*_');
+    final sm = sumStartRe.firstMatch(s);
     if (sm != null) {
-      final vName = (sm.group(1) ?? sm.group(3) ?? 'k').toLowerCase();
-      final startVal = _evalMathAst((sm.group(2) ?? sm.group(4) ?? '').trim(), const {});
-      final endVal = _evalMathAst(
-          (sm.group(5) ?? sm.group(6) ?? sm.group(7) ?? '').trim(), const {});
-      final body = sm.group(8)!.trim();
-      if (startVal != null && endVal != null) {
-        final lo = startVal.round();
-        final hi = endVal.round();
-        if (hi >= lo && hi - lo <= 500) {
-          var total = 0.0;
-          var ok = true;
-          for (var k = lo; k <= hi; k++) {
-            final term = _evalMathAst(body, {vName: k.toDouble()});
-            if (term == null || !term.isFinite) {
-              ok = false;
-              break;
+      final lowerGrp = _readCalculusBound(s, sm.end);
+      if (lowerGrp != null) {
+        final assignMatch =
+            RegExp(r'^\s*([a-zA-Z])\s*=\s*(.+)$').firstMatch(lowerGrp.$1);
+        var pos = lowerGrp.$2;
+        while (pos < s.length && s[pos] == ' ') {
+          pos++;
+        }
+        if (assignMatch != null && pos < s.length && s[pos] == '^') {
+          final upperGrp = _readCalculusBound(s, pos + 1);
+          if (upperGrp != null) {
+            final vName = assignMatch.group(1)!.toLowerCase();
+            final startVal =
+                _evalMathAst(assignMatch.group(2)!.trim(), const {});
+            final endVal = _evalMathAst(upperGrp.$1.trim(), const {});
+            final body = s.substring(upperGrp.$2).trim();
+            if (startVal != null && endVal != null && body.isNotEmpty) {
+              final lo = startVal.round();
+              final hi = endVal.round();
+              if (hi >= lo && hi - lo <= 500) {
+                var total = 0.0;
+                var ok = true;
+                for (var k = lo; k <= hi; k++) {
+                  final term = _evalMathAst(body, {vName: k.toDouble()});
+                  if (term == null || !term.isFinite) {
+                    ok = false;
+                    break;
+                  }
+                  total += term;
+                }
+                if (ok) {
+                  s = s.replaceRange(sm.start, s.length, '($total)');
+                }
+              }
             }
-            total += term;
-          }
-          if (ok) {
-            s = s.replaceRange(sm.start, sm.end, '($total)');
           }
         }
       }
@@ -633,7 +688,7 @@ class _MathExprParser {
       s = '${s.substring(0, a)}abs(${s.substring(a + 1, b)})${s.substring(b + 1)}';
     }
     s = s.replaceAllMapped(
-      RegExp(r'(\d)([a-zA-Z(])'),
+      RegExp(r'(\d)(?!e[+\-]?\d)([a-zA-Z(])', caseSensitive: false),
       (m) => '${m.group(1)}*${m.group(2)}',
     );
     s = s.replaceAllMapped(
@@ -673,33 +728,22 @@ class _MathExprParser {
   }
 
   double _parseTerm() {
-    var left = _parsePower();
+    var left = _parseUnary();
     while (true) {
       _skipWs();
       if (_pos >= _s.length) break;
       final ch = _s[_pos];
       if (ch == '*') {
         _pos++;
-        left *= _parsePower();
+        left *= _parseUnary();
       } else if (ch == '/') {
         _pos++;
-        left /= _parsePower();
+        left /= _parseUnary();
       } else {
         break;
       }
     }
     return left;
-  }
-
-  double _parsePower() {
-    final base = _parseUnary();
-    _skipWs();
-    if (_pos < _s.length && _s[_pos] == '^') {
-      _pos++;
-      final exp = _parsePower();
-      return math.pow(base, exp).toDouble();
-    }
-    return base;
   }
 
   double _parseUnary() {
@@ -712,7 +756,18 @@ class _MathExprParser {
       _pos++;
       return -_parseUnary();
     }
-    return _parsePrimary();
+    return _parsePower();
+  }
+
+  double _parsePower() {
+    final base = _parsePrimary();
+    _skipWs();
+    if (_pos < _s.length && _s[_pos] == '^') {
+      _pos++;
+      final exp = _parseUnary();
+      return math.pow(base, exp).toDouble();
+    }
+    return base;
   }
 
   double _parsePrimary() {
@@ -729,8 +784,8 @@ class _MathExprParser {
       return val;
     }
 
-    final numMatch =
-        RegExp(r'^(?:\d+(?:\.\d+)?|\.\d+)').firstMatch(_s.substring(_pos));
+    final numMatch = RegExp(r'^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?')
+        .firstMatch(_s.substring(_pos));
     if (numMatch != null) {
       _pos += numMatch.end;
       return double.parse(numMatch.group(0)!);

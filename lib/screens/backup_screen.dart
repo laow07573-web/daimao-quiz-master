@@ -243,7 +243,7 @@ class _BackupScreenState extends State<BackupScreen> {
       }
       if (!mounted) return;
       setState(() => _importStatus = '等待确认导入备份');
-      final sure = await showDialog<bool>(
+      final sure = await showMaoDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('导入数据库备份'),
@@ -279,10 +279,13 @@ class _BackupScreenState extends State<BackupScreen> {
       }
       final err =
           await DatabaseService.instance.importBackup(path, password: password);
+      String? reloadErr;
       if (err == null && appState != null) {
         try {
           await appState.init();
-        } catch (_) {}
+        } catch (e) {
+          reloadErr = e.toString();
+        }
       }
       if (wasSyncStarted) {
         try {
@@ -290,9 +293,17 @@ class _BackupScreenState extends State<BackupScreen> {
         } catch (_) {}
       }
       if (!mounted) return;
-      setState(() => _importStatus = err == null
-          ? (appState != null ? '数据库已恢复并重新加载，数据已生效。' : '数据库已替换，请重启App使数据生效。')
-          : '导入失败: $err');
+      setState(() {
+        if (err != null) {
+          _importStatus = '导入失败: $err';
+        } else if (reloadErr != null) {
+          _importStatus = '数据库已替换，但重新加载失败（请重启 App）：$reloadErr';
+        } else {
+          _importStatus = appState != null
+              ? '数据库已恢复并重新加载，数据已生效。'
+              : '数据库已替换，请重启App使数据生效。';
+        }
+      });
     } catch (e) {
       if (!mounted) return;
       setState(

@@ -143,7 +143,15 @@ class _HomeScreenState extends State<HomeScreen> {
     final initialBankId = _currentBankId;
     try {
       final yearly = await appState.getYearlyTotals();
-      final streak = await appState.getStreakDays();
+      final streak = DatabaseService.countConsecutiveDays(
+        yearly,
+        now: DateTime.now(),
+        vacationStart:
+            appState.vacationModeEnabled ? appState.vacationStartDate : null,
+        vacationEnd:
+            appState.vacationModeEnabled ? appState.vacationEndDate : null,
+        countTodayIfMet: true,
+      );
       final weekStats = await appState.getPeriodStats('week');
       // 续刷卡与统计同批加载：答题结束后 statsRevision 自增会触发本方法，
       // 于是「完成/暂停一轮」回到首页时续刷入口自动出现或消失。
@@ -309,8 +317,35 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildWideWorkbench(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    return Consumer<AppState>(
-      builder: (context, appState, _) {
+    return Selector<
+        AppState,
+        ({
+          int statsRev,
+          String banksKey,
+          String selectedKey,
+          QuizOrderMode orderMode,
+          bool vacation,
+          double? balance,
+          bool importActive,
+          double importProgress,
+          String importStatus,
+          int previewLen,
+        })>(
+      selector: (_, s) => (
+        statsRev: s.statsRevision,
+        banksKey:
+            s.banks.map((b) => '${b.id}:${b.name}:${b.questionCount}').join('|'),
+        selectedKey: s.selectedBankIds.join(','),
+        orderMode: s.quizOrderMode,
+        vacation: s.vacationModeEnabled,
+        balance: s.aiService?.cachedBalance,
+        importActive: s.importTaskActive,
+        importProgress: s.importProgress,
+        importStatus: s.importStatus,
+        previewLen: s.previewQuestions.length,
+      ),
+      builder: (context, _, __) {
+        final appState = context.read<AppState>();
         _syncRevision(appState);
         return HomeWorkbenchView(
           data: _buildWorkbenchData(appState),
@@ -348,9 +383,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final appState = context.read<AppState>();
     final alreadyOnly = appState.selectedBankIds.length == 1 &&
         appState.selectedBankIds.contains(bankId);
-    if (alreadyOnly) {
-      setState(() {});
-    } else {
+    setState(() {});
+    if (!alreadyOnly) {
       appState.selectOnlyBank(bankId);
     }
     if (cached != null) return;

@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -22,11 +23,18 @@ class AnnotationController extends ChangeNotifier {
   /// 擦除/选择也只作用于该 frame 的笔迹（存量旧笔迹在宽屏只读）。
   String activeFrame = kFrameQuestion;
 
+  /// 用户内容编辑版本号：仅在落笔提交、擦除成功、删除选中或用户主动清空时递增。
+  /// loadFrom(...) 与切题内部 clearAll() 不会递增，避免误置脏导致覆盖/误删已有持久批注。
+  int _editVersion = 0;
+  int get editVersion => _editVersion;
+
   /// 选择工具当前选中笔迹下标（null = 未选中）
   int? selectedIndex;
 
   /// 正在绘制的笔迹（画布实时渲染，up 时并入 _strokes）
-  final List<double> _livePts = [];
+  /// 通过独立 [liveListenable] 通知，避免高频 pointer move 触发已提交笔迹层重绘。
+  final ChangeNotifier liveListenable = ChangeNotifier();
+  List<double> _livePts = [];
 
   /// 逐点压力（0~1，已把 0 回退成 1.0）与逐点时间戳（ms），推导粗细用
   final List<double> _livePressures = [];
@@ -39,23 +47,35 @@ class AnnotationController extends ChangeNotifier {
   /// 增量推导逐点宽度（避免每次 extendStroke 全量 O(N²) 重算）
   final List<double> _liveRawWidths = [];
   final List<double> _livePass1Widths = [];
-  final List<double> _liveWidths = [];
+  List<double> _liveWidths = [];
   double _liveRawMinW = double.infinity;
   double _liveRawMaxW = 0;
   double _liveSmoothMinW = double.infinity;
   double _liveSmoothMaxW = 0;
   bool _liveWidthVaried = false;
+  bool _liveSnapshotExposed = false;
 
-  InkStroke? get liveStroke => _livePts.isEmpty
-      ? null
-      : InkStroke(
-          pts: List.of(_livePts),
-          color: color,
-          width: _liveWidth(),
-          widths: _liveWidthVaried ? List.of(_liveWidths) : null,
-          penType: penType,
-          frame: activeFrame,
-        );
+  /// 零拷贝只读视图：同一笔迹绘制期间无 O(N) 数组拷贝；
+  /// 一旦已向外暴露快照，_resetLive() 会切换底层新列表，保证已持有快照在 endStroke() 后仍不可变。
+  InkStroke? get liveStroke {
+    if (_livePts.isEmpty) return null;
+    _liveSnapshotExposed = true;
+    return InkStroke(
+      pts: UnmodifiableListView<double>(_livePts),
+      color: color,
+      width: _liveWidth(),
+      widths:
+          _liveWidthVaried ? UnmodifiableListView<double>(_liveWidths) : null,
+      penType: penType,
+      frame: activeFrame,
+    );
+  }
+
+  @override
+  void dispose() {
+    liveListenable.dispose();
+    super.dispose();
+  }
 
   double _liveWidth() {
     if (_livePressures.isEmpty) return kAnnoPenWidths[penType]!;
@@ -185,7 +205,14 @@ class AnnotationController extends ChangeNotifier {
   }
 
   void _resetLive() {
-    _livePts.clear();
+    if (_liveSnapshotExposed) {
+      _livePts = [];
+      _liveWidths = [];
+      _liveSnapshotExposed = false;
+    } else {
+      _livePts.clear();
+      _liveWidths.clear();
+    }
     _livePressures.clear();
     _liveTimes.clear();
     _livePressureSum = 0;
@@ -194,7 +221,6 @@ class AnnotationController extends ChangeNotifier {
     _liveUsingPressure = false;
     _liveRawWidths.clear();
     _livePass1Widths.clear();
-    _liveWidths.clear();
     _liveRawMinW = double.infinity;
     _liveRawMaxW = 0;
     _liveSmoothMinW = double.infinity;
@@ -204,22 +230,93 @@ class AnnotationController extends ChangeNotifier {
 
   // ======================== 模式与批量操作 ========================
 
+  /// 撤销 / 重做快照栈（最多保留 30 步，存不可变笔迹列表快照）。
+  static const int _maxHistory = 30;
+  final List<List<InkStroke>> _undoStack = [];
+  final List<List<InkStroke>> _redoStack = [];
+  bool _eraseSnapshotTaken = false;
+  bool _moveSnapshotTaken = false;
+
+  bool get canUndo => _undoStack.isNotEmpty;
+  bool get canRedo => _redoStack.isNotEmpty;
+
+  void _pushUndo() {
+    _undoStack.add(List<InkStroke>.unmodifiable(_strokes));
+    if (_undoStack.length > _maxHistory) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  /// 一次橡皮擦手势开始前重置快照标记，确保连续擦除多笔可一次撤销。
+  void beginEraseGesture() {
+    _eraseSnapshotTaken = false;
+  }
+
+  /// 一次拖动移动手势开始前重置快照标记，确保连续拖动仅压入一次撤销快照。
+  void beginMoveGesture() {
+    _moveSnapshotTaken = false;
+  }
+
+  /// 撤销上一次编辑（落笔/擦除/删除/清空/移动）。
+  void undo() {
+    if (_undoStack.isEmpty) return;
+    _redoStack.add(List<InkStroke>.unmodifiable(_strokes));
+    _strokes = List<InkStroke>.of(_undoStack.removeLast());
+    selectedIndex = null;
+    _editVersion++;
+    notifyListeners();
+  }
+
+  /// 重做上一次撤销的编辑。
+  void redo() {
+    if (_redoStack.isEmpty) return;
+    _undoStack.add(List<InkStroke>.unmodifiable(_strokes));
+    _strokes = List<InkStroke>.of(_redoStack.removeLast());
+    selectedIndex = null;
+    _editVersion++;
+    notifyListeners();
+  }
+
   /// 载入持久批注（切题/进入持久批注模式时）
   void loadFrom(List<InkStroke> strokes) {
     _strokes = List.of(strokes);
+    _undoStack.clear();
+    _redoStack.clear();
+    _eraseSnapshotTaken = false;
     _resetLive();
     selectedIndex = null;
+    liveListenable.notifyListeners();
     notifyListeners();
   }
 
   /// 清空全部（内存态，不落库；落库由调用方决定）
-  void clearAll() {
+  /// [userAction] 为 true 表示用户主动清空，会递增 [editVersion] 以标记持久批注待保存。
+  void clearAll({bool userAction = false}) {
+    if (userAction && _strokes.isNotEmpty) {
+      _pushUndo();
+    } else if (!userAction) {
+      _undoStack.clear();
+      _redoStack.clear();
+    }
+    _eraseSnapshotTaken = false;
+    _resetLive();
     _strokes = const [];
     selectedIndex = null;
+    if (userAction) _editVersion++;
+    liveListenable.notifyListeners();
     notifyListeners();
   }
 
   void setTool(AnnoTool t) {
+    if (tool != t && _livePts.isNotEmpty) {
+      if (tool == AnnoTool.pen) {
+        endStroke();
+      } else {
+        _resetLive();
+        liveListenable.notifyListeners();
+      }
+    }
     tool = t;
     if (t != AnnoTool.select) selectedIndex = null;
     notifyListeners();
@@ -248,7 +345,7 @@ class AnnotationController extends ChangeNotifier {
     _livePressureSum = clampedP;
     _liveMinP = clampedP;
     _liveMaxP = clampedP;
-    notifyListeners();
+    liveListenable.notifyListeners();
   }
 
   /// 笔移动（归一化坐标）；点距过近抽稀（REQ-013 性能）
@@ -266,7 +363,7 @@ class AnnotationController extends ChangeNotifier {
     if (clampedP < _liveMinP) _liveMinP = clampedP;
     if (clampedP > _liveMaxP) _liveMaxP = clampedP;
     _appendLiveWidth();
-    notifyListeners();
+    liveListenable.notifyListeners();
   }
 
   /// 笔抬起：并入笔迹列表（单点也保留，画成圆点）
@@ -281,6 +378,7 @@ class AnnotationController extends ChangeNotifier {
             baseWidth: kAnnoPenWidths[penType]!,
             simulateVelocity: kAnnoSimulateWidthBySpeed,
           );
+    _pushUndo();
     _strokes = [
       ..._strokes,
       InkStroke(
@@ -293,6 +391,8 @@ class AnnotationController extends ChangeNotifier {
       ),
     ];
     _resetLive();
+    _editVersion++;
+    liveListenable.notifyListeners();
     notifyListeners();
   }
 
@@ -300,27 +400,33 @@ class AnnotationController extends ChangeNotifier {
   void cancelStroke() {
     if (_livePts.isEmpty) return;
     _resetLive();
-    notifyListeners();
+    liveListenable.notifyListeners();
   }
 
   // ======================== 橡皮擦（REQ-009） ========================
 
   /// 橡皮擦经过画布像素点 p：命中即删除整条笔迹（Notability 式整笔擦除）。
   /// 只擦除当前 [activeFrame] 的笔迹（宽屏存量旧笔迹只读，不被误删）。
-  bool eraseAt(Offset p, Size canvasSize) {
-    if (tool != AnnoTool.eraser || _strokes.isEmpty) return false;
+  bool eraseAt(Offset p, Size canvasSize, {bool force = false}) {
+    if ((!force && tool != AnnoTool.eraser) || _strokes.isEmpty) return false;
     const tol = 12.0;
-    final before = _strokes.length;
-    _strokes = _strokes
+    final next = _strokes
         .where((s) =>
             s.frame != activeFrame || !s.hitTest(p, tol, canvasSize))
         .toList();
+    final changed = next.length != _strokes.length;
+    if (!changed) return false;
+    if (!_eraseSnapshotTaken) {
+      _pushUndo();
+      _eraseSnapshotTaken = true;
+    }
+    _strokes = next;
     if (selectedIndex != null && selectedIndex! >= _strokes.length) {
       selectedIndex = null;
     }
-    final changed = _strokes.length != before;
-    if (changed) notifyListeners();
-    return changed;
+    _editVersion++;
+    notifyListeners();
+    return true;
   }
 
   // ======================== 选择 / 移动（REQ-010/012） ========================
@@ -355,8 +461,13 @@ class AnnotationController extends ChangeNotifier {
     }
     final dx = canvasSize.width == 0 ? 0.0 : delta.dx / canvasSize.width;
     final dy = canvasSize.height == 0 ? 0.0 : delta.dy / canvasSize.height;
+    if (!_moveSnapshotTaken) {
+      _pushUndo();
+      _moveSnapshotTaken = true;
+    }
     _strokes = [..._strokes];
     _strokes[i] = _strokes[i].translate(dx, dy);
+    _editVersion++;
     notifyListeners();
   }
 
@@ -367,8 +478,10 @@ class AnnotationController extends ChangeNotifier {
       selectedIndex = null;
       return;
     }
+    _pushUndo();
     _strokes = [..._strokes]..removeAt(i);
     selectedIndex = null;
+    _editVersion++;
     notifyListeners();
   }
 

@@ -36,9 +36,9 @@ class ClozeParser {
   const ClozeParser._();
 
   /// 匹配 `{{c1::answer}}`、`{{c1::answer::hint}}` 或简写 `{{answer}}`，
-  /// 刻意排除配图占位符 `{{img:N}}`，并支持单/两层平衡花括号（如 LaTeX `H_{2}O`、`\frac{1}{2}`）。
+  /// 刻意排除配图占位符 `{{img:N}}` / `{{img:heart.png}}`，并支持单/两层平衡花括号（如 LaTeX `H_{2}O`、`\frac{1}{2}`）。
   static final RegExp _tokenRegex = RegExp(
-    r'\{\{(?!img:\d+\}\})(?:c(\d+)::)?((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})+?)\}\}',
+    r'\{\{(?!img:[^{}]*\}\})(?:c(\d+)::)?((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})+?)\}\}',
     caseSensitive: false,
   );
 

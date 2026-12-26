@@ -55,6 +55,11 @@ class Win32Window {
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
+  // Apply in-app theme colors to DWM caption/text/border and resize brush.
+  void ApplyWindowTheme(bool is_dark, COLORREF caption_color,
+                        COLORREF text_color, COLORREF border_color,
+                        COLORREF bg_color);
+
  protected:
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
@@ -97,6 +102,12 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+
+  // Solid brush synced with in-app background to reduce resize flashes.
+  HBRUSH bg_brush_ = nullptr;
+
+  // Tracks whether Dart has explicitly pushed an in-app window theme.
+  bool custom_theme_applied_ = false;
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

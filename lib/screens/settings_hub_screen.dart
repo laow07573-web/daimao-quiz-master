@@ -26,6 +26,11 @@ class SettingsHubScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
+    final w = MediaQuery.sizeOf(context).width;
+    final gutter = workbenchPageGutter(context);
+    final maxW = isWideLayout(context) ? 1080.0 : (isTablet(context) ? 720.0 : kContentMaxWidth);
+    final titleOffset = (((w - maxW).clamp(0.0, double.infinity) / 2) + gutter - 56.0)
+        .clamp(0.0, double.infinity);
     return Scaffold(
       backgroundColor: ac.background,
       appBar: AppBar(
@@ -35,24 +40,18 @@ class SettingsHubScreen extends StatelessWidget {
           child: BackButton(),
         ),
         title: const Text('设置'),
-        titleSpacing:
-            ((MediaQuery.sizeOf(context).width - MaoWorkbench.maxWidth)
-                        .clamp(0.0, double.infinity) /
-                    2) +
-                32,
+        titleSpacing: titleOffset,
       ),
       body: ResponsivePage(
-        maxWidth: isWideLayout(context) ? MaoWorkbench.maxWidth : 640,
+        maxWidth: maxW,
         child: ListView(
-          padding: EdgeInsets.all(isWideLayout(context) ? 32 : MaoSpace.md),
+          padding: EdgeInsets.all(gutter),
           children: [
             const MJSectionHeader(title: '分组'),
             const SizedBox(height: MaoSpace.sm),
             LayoutBuilder(
               builder: (context, constraints) {
-                final columns = constraints.maxWidth >= 1400
-                    ? 4
-                    : (constraints.maxWidth >= 760 ? 2 : 1);
+                final columns = constraints.maxWidth >= 760 ? 2 : 1;
                 final cardWidth =
                     (constraints.maxWidth - MaoSpace.md * (columns - 1)) /
                         columns;
@@ -63,25 +62,7 @@ class SettingsHubScreen extends StatelessWidget {
                     for (var i = 0; i < _groups.length; i++)
                       SizedBox(
                         width: cardWidth,
-                        child: TweenAnimationBuilder<double>(
-                          tween: Tween(begin: 0, end: 1),
-                          duration: MaoMotion.effective(
-                            context,
-                            Duration(
-                              milliseconds:
-                                  220 + i * MaoMotion.stagger.inMilliseconds,
-                            ),
-                          ),
-                          curve: MaoMotion.standard,
-                          builder: (context, value, child) => Opacity(
-                            opacity: value,
-                            child: Transform.translate(
-                              offset: Offset(0, (1 - value) * 4),
-                              child: child,
-                            ),
-                          ),
-                          child: _groupTile(context, _groups[i]),
-                        ),
+                        child: _groupTile(context, _groups[i]),
                       ),
                   ],
                 );

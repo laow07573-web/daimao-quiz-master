@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/ink_annotation.dart';
+import 'image_safety.dart';
 
 /// 草稿笔迹导出与作答图片压缩/持久化工具。
 ///
@@ -74,8 +75,9 @@ class DraftImageExporter {
     canvas.restore();
 
     final picture = recorder.endRecording();
-    final uiImg = await picture.toImage(outW, outH);
+    ui.Image? uiImg;
     try {
+      uiImg = await picture.toImage(outW, outH);
       final byteData =
           await uiImg.toByteData(format: ui.ImageByteFormat.png);
       if (byteData == null) {
@@ -83,10 +85,12 @@ class DraftImageExporter {
       }
       final pngBytes = byteData.buffer.asUint8List();
       final decoded = img.decodePng(pngBytes);
-      if (decoded == null) return pngBytes;
+      if (decoded == null) {
+        throw const FormatException('草稿画布解码失败');
+      }
       return Uint8List.fromList(img.encodeJpg(decoded, quality: quality));
     } finally {
-      uiImg.dispose();
+      uiImg?.dispose();
       picture.dispose();
     }
   }
@@ -157,14 +161,131 @@ class DraftImageExporter {
     );
   }
 
+  /// 允许的笔记附件图片扩展名白名单
+  static const Set<String> allowedAttachmentExtensions = {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.gif',
+  };
+
+  /// 单张笔记附件默认体积上限（20 MiB）
+  static const int maxAttachmentBytes = 20 * 1024 * 1024;
+
+  /// 测试用：覆盖笔记附件根目录
+  @visibleForTesting
+  static Directory? overrideAttachmentRootForTest;
+
+  static String? _cachedAttachmentsRootPath;
+
+  /// 返回（必要时创建）并缓存 `note_attachments/` 根目录。
+  static Future<Directory> ensureNoteAttachmentsRoot({
+    Directory? baseDirOverride,
+  }) async {
+    if (baseDirOverride == null && overrideAttachmentRootForTest != null) {
+      final overrideDir = overrideAttachmentRootForTest!;
+      if (!overrideDir.existsSync()) {
+        await overrideDir.create(recursive: true);
+      }
+      _cachedAttachmentsRootPath = overrideDir.path;
+      return overrideDir;
+    }
+    final baseDir =
+        baseDirOverride ?? await getApplicationSupportDirectory();
+    final dir = Directory(p.join(baseDir.path, 'note_attachments'));
+    if (!dir.existsSync()) {
+      await dir.create(recursive: true);
+    }
+    if (baseDirOverride == null) {
+      _cachedAttachmentsRootPath = dir.path;
+    }
+    return dir;
+  }
+
+  /// 安全解析笔记中引用的本地图片附件（防任意文件读取、符号链接逃逸与 Windows UNC/SMB 外连）。
+  ///
+  /// 仅当路径满足以下全部条件时返回规范 [File]，否则返回 `null`：
+  /// 1. 非网络 URL（`http://`/`https://`）且非 UNC/网络路径（`\\`、`//`、非空 host 的 `file://host/...`）；
+  /// 2. 扩展名在图片白名单内；
+  /// 3. 已配置或传入受信任根目录（`allowedRoot` / 缓存根目录），且 `resolveSymbolicLinksSync()` 后的规范路径严格位于其内；
+  /// 4. 文件存在且大小在 `(0, maxBytes]` 范围内。
+  static File? resolveSafeNoteAttachment(
+    String rawTarget, {
+    Directory? allowedRoot,
+    int maxBytes = maxAttachmentBytes,
+  }) {
+    var raw = rawTarget.trim();
+    if (raw.isEmpty) return null;
+    final lower = raw.toLowerCase();
+    if (lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('data:') ||
+        raw.startsWith(r'\\') ||
+        raw.startsWith('//')) {
+      return null;
+    }
+    if (lower.startsWith('file://')) {
+      try {
+        final uri = Uri.parse(raw);
+        if (uri.host.isNotEmpty && uri.host.toLowerCase() != 'localhost') {
+          return null;
+        }
+        raw = uri.toFilePath();
+      } catch (_) {
+        return null;
+      }
+    }
+    // 再次拦截解码后的 UNC 路径
+    if (raw.startsWith(r'\\') || raw.startsWith('//')) return null;
+
+    final ext = p.extension(raw).toLowerCase();
+    if (!allowedAttachmentExtensions.contains(ext)) return null;
+
+    final rootPath =
+        allowedRoot?.path ?? overrideAttachmentRootForTest?.path ?? _cachedAttachmentsRootPath;
+    if (rootPath == null || rootPath.isEmpty) return null;
+
+    final rootDir = Directory(rootPath);
+    if (!rootDir.existsSync()) return null;
+
+    final file = File(raw);
+    try {
+      final canonicalRoot = rootDir.resolveSymbolicLinksSync();
+      // 先做词法路径前缀校验，避免对越界路径触发 existsSync()/文件系统探测
+      final normalizedCandidate = p.normalize(p.absolute(file.path));
+      final normalizedRoot = p.normalize(p.absolute(rootDir.path));
+      if (!p.isWithin(normalizedRoot, normalizedCandidate) &&
+          !p.isWithin(canonicalRoot, normalizedCandidate)) {
+        return null;
+      }
+      if (!file.existsSync()) return null;
+      final canonicalFile = file.resolveSymbolicLinksSync();
+      if (!p.isWithin(canonicalRoot, canonicalFile)) {
+        return null;
+      }
+      final len = file.lengthSync();
+      if (len <= 0 || len > maxBytes) return null;
+      return File(canonicalFile);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 解码、纠正 EXIF 旋转、按长边等比缩放并压缩为 JPEG。
   static Uint8List compressImageToJpeg(
     Uint8List rawBytes, {
     int maxSide = 1280,
     int quality = 85,
   }) {
+    final safeInfo = ImageSafety.inspect(rawBytes);
+    if (safeInfo == null) {
+      throw const FormatException('不支持的图片格式或图片尺寸超出安全上限');
+    }
     final decoded = img.decodeImage(rawBytes);
-    if (decoded == null) return rawBytes;
+    if (decoded == null) {
+      throw const FormatException('图片解码失败，请改用 JPG、PNG 或 WebP 图片');
+    }
     var processed = img.bakeOrientation(decoded);
     final longSide = math.max(processed.width, processed.height);
     if (longSide > maxSide) {
@@ -185,12 +306,7 @@ class DraftImageExporter {
     required int questionId,
     Directory? baseDirOverride,
   }) async {
-    final baseDir =
-        baseDirOverride ?? await getApplicationSupportDirectory();
-    final dir = Directory(p.join(baseDir.path, 'note_attachments'));
-    if (!dir.existsSync()) {
-      await dir.create(recursive: true);
-    }
+    final dir = await ensureNoteAttachmentsRoot(baseDirOverride: baseDirOverride);
     final ts = DateTime.now().millisecondsSinceEpoch;
     final filePath = p.join(dir.path, 'q${questionId}_$ts.jpg');
     final file = File(filePath);

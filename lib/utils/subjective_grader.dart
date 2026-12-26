@@ -254,6 +254,13 @@ class SubjectiveGrader {
 
   /// 从单条采分点提取核心术语/短语（英文缩写、数值、中文 2~6 字实词段）。
   static List<String> extractKeywords(String pointText) {
+    // 剥离常见 LaTeX 结构控制命令，避免把 begin/vmatrix/end 等命令词误当采分关键词
+    final cleanedInput = pointText
+        .replaceAll(RegExp(r'\\(?:begin|end)\{[^{}]*\}'), ' ')
+        .replaceAll(
+            RegExp(
+                r'\\(?:d?t?frac|sqrt|left|right|text|mathrm|mathbf|boldsymbol|operatorname|cdot|times|quad|qquad|limits|displaystyle)\b'),
+            ' ');
     final result = <String>[];
     final seen = <String>{};
 
@@ -267,13 +274,13 @@ class SubjectiveGrader {
     }
 
     // 1) 英文术语 / 缩写 / 化学式 / 数值（如 IgM, FSRS-5, PaCO2, 90%）
-    for (final m
-        in RegExp(r'[A-Za-z][A-Za-z0-9\-+]{1,16}|\d+(?:\.\d+)?%?').allMatches(pointText)) {
+    for (final m in RegExp(r'[A-Za-z][A-Za-z0-9\-+]{1,16}|\d+(?:\.\d+)?%?')
+        .allMatches(cleanedInput)) {
       addToken(m.group(0)!);
     }
 
     // 2) 中文短语：先按标点与常见虚词/介词切块，再抽关键片段
-    final zhChunks = pointText
+    final zhChunks = cleanedInput
         .split(RegExp(
             r'[，。！？；：、（）()【】《》“”"\s,.;:!?/\-—·]|(?:是指|指的是|称为|叫做|由于|因为|所以|可以|能够|以及|或者|并且|同时|主要|一般|通常|具有|包括|属于|通过|对于|关于|中的|的|了|与|和|及|在|是|为|有|被|对|将|把)'))
         .map((s) => s.trim())
@@ -423,7 +430,7 @@ class SubjectiveGrader {
     final nlIdx = trimmed.indexOf('\n');
     final firstLine = (nlIdx == -1 ? trimmed : trimmed.substring(0, nlIdx)).trim();
     final match = RegExp(
-      r'^SCORE\s*[:：]\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*[|｜]\s*(PASS|FAIL)',
+      r'^[\s*_>#`\-]*SCORE\s*[:：]\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*[|｜]\s*(PASS|FAIL)',
       caseSensitive: false,
     ).firstMatch(firstLine);
     if (match == null) return null;

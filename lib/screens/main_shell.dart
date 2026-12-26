@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../services/app_state.dart';
 import '../services/theme_service.dart';
@@ -47,6 +48,15 @@ class _MainShellState extends State<MainShell>
 
   int _index = _goto == 'stats' ? 2 : 0;
 
+  /// 懒挂载已访问的 Tab，避免启动闪屏切换瞬间同时构建 4 个 Tab 并触发 30+ SQLite 查询。
+  late final Set<int> _mountedTabs = {_index};
+
+  /// 切页动画结束后待执行的延迟刷新（避免动画期 SQLite 查询 + setState 撞帧）。
+  int? _pendingRefreshTab;
+
+  /// 缓存平台判定，避免动画 tick 每帧查询 Theme.of(context)。
+  bool _isDesktop = false;
+
   /// 切页方向：向右切（index 变大）从右侧进，向左切从左侧进。
   /// 只用于 1.2% 的位移，不参与布局。
   int _slideDir = 1;
@@ -69,6 +79,7 @@ class _MainShellState extends State<MainShell>
   /// 现在孩子（IndexedStack）作为 AnimatedBuilder 的 child 缓存，动画 tick
   /// 只改透明度/位移，不触发页面重建。
   late final AnimationController _pageAnim;
+  late final CurvedAnimation _pageCurved;
   late final Animation<double> _pageFade;
 
   @override
@@ -76,17 +87,33 @@ class _MainShellState extends State<MainShell>
     super.initState();
     _pageAnim = AnimationController(
       vsync: this,
-      duration: MaoMotion.tabSwitch,
+      duration: const Duration(milliseconds: 180),
       value: 1,
     );
-    _pageFade = Tween<double>(begin: 0.55, end: 1.0).animate(
-      CurvedAnimation(parent: _pageAnim, curve: MaoMotion.vernierCurve),
-    );
+    _pageAnim.addStatusListener(_onPageAnimStatus);
+    _pageCurved = CurvedAnimation(parent: _pageAnim, curve: MaoMotion.fluidOut);
+    _pageFade = Tween<double>(begin: 0.45, end: 1.0).animate(_pageCurved);
     // 帧后再接线：引导要等主壳首帧布局落定才能量锚点矩形，
     // 也顺带避开在 initState 里访问 InheritedWidget
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _bindGuide();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _isDesktop = isDesktopPlatform(context);
+  }
+
+  void _onPageAnimStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && _pendingRefreshTab != null) {
+      final tab = _pendingRefreshTab;
+      _pendingRefreshTab = null;
+      if (tab == 2 && _index == 2 && mounted) {
+        _statsKey.currentState?.refresh();
+      }
+    }
   }
 
   /// 把「切 Tab 的能力」交给引导，并上报当前 Tab / 按需启动首启新版导览中心
@@ -116,6 +143,8 @@ class _MainShellState extends State<MainShell>
   @override
   void dispose() {
     _guide?.attachTabSwitcher(null);
+    _pageAnim.removeStatusListener(_onPageAnimStatus);
+    _pageCurved.dispose();
     _pageAnim.dispose();
     super.dispose();
   }
@@ -183,31 +212,36 @@ class _MainShellState extends State<MainShell>
 
   void _select(int i) {
     if (i == _index) return;
+    MaoHaptics.selection();
     _slideDir = i > _index ? 1 : -1;
     // 2026-10-09 用户要求：「切入其他页面的时候就不要显示这个提示了」。
     // SnackBar 挂在 root ScaffoldMessenger 上，切 Tab 不会自己消失——而它讲的
     // 往往是上一个页面的上下文（例如开始页的「先勾选要刷的题库」），跟到别的
     // 页面只会让人莫名其妙。这里连同排队中的一起清掉。
     ScaffoldMessenger.of(context).clearSnackBars();
-    setState(() => _index = i);
-    // 内容层过渡：每次切 Tab 从头演一次（不动时长则应立刻落位）
-    _pageAnim.duration = MaoMotion.effective(context, MaoMotion.tabSwitch);
+    setState(() {
+      _index = i;
+      _mountedTabs.add(i);
+    });
+    // 内容层过渡：桌面端更短促利落（140ms），移动端/平板 180ms 丝滑阻尼
+    final switchDur = _isDesktop
+        ? const Duration(milliseconds: 140)
+        : const Duration(milliseconds: 180);
+    _pageAnim.duration = MaoMotion.effective(context, switchDur);
+    // 上报给引导：某一步正等着用户自己点到这个 Tab
+    _guide?.setCurrentTab(i);
+    _pendingRefreshTab = i == 2 ? 2 : null;
     if (_pageAnim.duration == Duration.zero) {
       _pageAnim.value = 1;
+      if (_pendingRefreshTab == 2) {
+        _pendingRefreshTab = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _index == 2) _statsKey.currentState?.refresh();
+        });
+      }
     } else {
       _pageAnim.forward(from: 0);
     }
-    // 上报给引导：某一步正等着用户自己点到这个 Tab
-    _guide?.setCurrentTab(i);
-    // 延后刷新到下一帧之后，避免切页动画第 0 帧同时触发重查询/重绘掉帧
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (i == 0) {
-        context.read<AppState>().refreshWeeklyStats();
-      } else if (i == 2) {
-        _statsKey.currentState?.refresh();
-      }
-    });
   }
 
   /// 内容层：IndexedStack 保活 + 切 Tab 淡入并轻微横向落位。
@@ -227,7 +261,7 @@ class _MainShellState extends State<MainShell>
   late final List<Widget> _pages = [
     HomeScreen(key: _homeKey, onOpenQuickStart: () => _select(1)),
     QuickStartScreen(key: _quickStartKey),
-    StatsTab(key: _statsKey),
+    StatsTab(key: _statsKey, isTransitioning: () => _pageAnim.isAnimating),
     ProfileTab(key: _profileKey),
   ];
 
@@ -241,24 +275,29 @@ class _MainShellState extends State<MainShell>
           // FadeTransition 直接走 RenderAnimatedOpacity 合成层，不触发逐帧 widget rebuild
           opacity: _pageFade,
           child: AnimatedBuilder(
-            animation: _pageAnim,
-            child: RepaintBoundary(
-              child: IndexedStack(
-                index: _index,
-                children: [
-                  for (var i = 0; i < _pages.length; i++)
-                    TickerMode(
-                      enabled: _index == i,
-                      child: _pages[i],
-                    ),
-                ],
-              ),
+            animation: _pageCurved,
+            child: IndexedStack(
+              index: _index,
+              children: [
+                for (var i = 0; i < _pages.length; i++)
+                  _mountedTabs.contains(i)
+                      ? RepaintBoundary(
+                          child: TickerMode(
+                            enabled: _index == i,
+                            child: _pages[i],
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+              ],
             ),
             builder: (context, child) {
-              final t = MaoMotion.vernierCurve.transform(_pageAnim.value);
+              if (!_pageAnim.isAnimating && _pageAnim.value >= 1.0) {
+                return child!;
+              }
+              final t = _pageCurved.value;
               return Transform.translate(
-                // Mao Motion 3.0：14px 干脆方向短位移，配合 ClipRect 不脱边
-                offset: Offset(_slideDir * 14 * (1 - t), 0),
+                // 禁用整页缩放避免 Skia 逐帧重栅格化，仅做轻量位移
+                offset: Offset(_slideDir * (_isDesktop ? 8 : 16) * (1 - t), 0),
                 child: child,
               );
             },
@@ -279,7 +318,36 @@ class _MainShellState extends State<MainShell>
     // 引导遮罩不在这里：它挂在根节点（`GuideHost`，MaterialApp.builder 里、
     // Navigator 之上），这样用户点高亮处跳进二级页面时引导能跟过去继续指。
     // 这里只负责把 Tab 状态与切页能力交给引导（见 [_bindGuide]）。
-    return isWideLayout(context) ? _buildWideShell() : _buildNarrowShell(ac);
+    final shell =
+        isWideLayout(context) ? _buildWideShell() : _buildNarrowShell(ac);
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () {
+          if (ModalRoute.of(context)?.isCurrent ?? false) _select(0);
+        },
+        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () {
+          if (ModalRoute.of(context)?.isCurrent ?? false) _select(1);
+        },
+        const SingleActivator(LogicalKeyboardKey.digit3, control: true): () {
+          if (ModalRoute.of(context)?.isCurrent ?? false) _select(2);
+        },
+        const SingleActivator(LogicalKeyboardKey.digit4, control: true): () {
+          if (ModalRoute.of(context)?.isCurrent ?? false) _select(3);
+        },
+        const SingleActivator(LogicalKeyboardKey.comma, control: true): () {
+          if (ModalRoute.of(context)?.isCurrent ?? false) {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const SettingsHubScreen()),
+            );
+          }
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: shell,
+      ),
+    );
   }
 
   /// 宽屏形态：顶部导航 + 内容区（PC / 平板横屏）。
@@ -320,100 +388,146 @@ class _MainShellState extends State<MainShell>
   Widget _buildNarrowShell(AppThemeColors ac) {
     Color tint(Set<WidgetState> states) =>
         states.contains(WidgetState.selected) ? ac.accent : ac.textSecondary;
-    return Scaffold(
-      body: _buildPages(context),
-      bottomNavigationBar: GuideAnchor(
-        // 锚点=整条底部导航：引导里「自己点一下开始」那一步就点它
-        id: GuideAnchorIds.shellNav,
-        child: Stack(
-          children: [
-            DecoratedBox(
-              // 顶部 hairline，与内容区分层（替代旧版无边界观感）
-              decoration: BoxDecoration(
-                border: Border(
-                    top: BorderSide(
-                        color: ac.border, width: MaoShadow.hairline)),
+    final barContent = RepaintBoundary(
+      child: Stack(
+      children: [
+        NavigationBarTheme(
+          data: NavigationBarThemeData(
+            backgroundColor: ac.background,
+            surfaceTintColor: Colors.transparent,
+            indicatorColor: Colors.transparent,
+            elevation: 0,
+            labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+            iconTheme: WidgetStateProperty.resolveWith(
+                (s) => IconThemeData(size: 20, color: tint(s))),
+            labelTextStyle: WidgetStateProperty.resolveWith(
+                (s) => MaoType.microStyle.copyWith(
+                      color: tint(s),
+                      fontWeight: FontWeight.w600,
+                    )),
+          ),
+          child: NavigationBar(
+            height: 60,
+            selectedIndex: _index,
+            onDestinationSelected: _select,
+            destinations: [
+              NavigationDestination(
+                icon: const Icon(Icons.home_outlined),
+                selectedIcon: _PopNavIcon(
+                  key: ValueKey('nav-0-${_index == 0}'),
+                  icon: Icons.home_sharp,
+                ),
+                label: '首页',
               ),
-              child: NavigationBarTheme(
-            data: NavigationBarThemeData(
-              backgroundColor: ac.background,
-              surfaceTintColor: Colors.transparent,
-              indicatorColor: Colors.transparent,
-              elevation: 0,
-              labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-              iconTheme: WidgetStateProperty.resolveWith(
-                  (s) => IconThemeData(size: 20, color: tint(s))),
-              labelTextStyle: WidgetStateProperty.resolveWith(
-                  (s) => MaoType.microStyle.copyWith(
-                        color: tint(s),
-                        fontWeight: FontWeight.w600,
-                      )),
-            ),
-            child: NavigationBar(
-              height: 60,
-              selectedIndex: _index,
-              onDestinationSelected: _select,
-              destinations: const [
-                NavigationDestination(
-                  icon: Icon(Icons.home_outlined),
-                  selectedIcon: Icon(Icons.home_sharp),
-                  label: '首页',
+              NavigationDestination(
+                icon: const Icon(Icons.bolt_outlined),
+                selectedIcon: _PopNavIcon(
+                  key: ValueKey('nav-1-${_index == 1}'),
+                  icon: Icons.bolt_sharp,
                 ),
-                NavigationDestination(
-                  icon: Icon(Icons.bolt_outlined),
-                  selectedIcon: Icon(Icons.bolt_sharp),
-                  label: '开始',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.bar_chart_outlined),
-                  selectedIcon: Icon(Icons.bar_chart_sharp),
-                  label: '统计',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.person_outline),
-                  selectedIcon: Icon(Icons.person_sharp),
-                  label: '我的',
-                ),
-              ],
-            ),
+                label: '开始',
               ),
-            ),
-            // 底部导航顶部游标红线：4 槽等宽轨道上平滑滑停（包 SafeArea 对齐横屏刘海）
-            Positioned(
-              left: 0,
-              right: 0,
-              top: ac.isTelemetry ? 2 : 0,
-              height: ac.isTelemetry ? 5 : 2,
-              child: SafeArea(
-                top: false,
-                bottom: false,
-                child: IgnorePointer(
-                  child: AnimatedAlign(
-                    duration: MaoMotion.effective(context, MaoMotion.vernier),
-                    curve: MaoMotion.vernierCurve,
-                    alignment: Alignment(-1.0 + (_index * 2.0 / 3.0), 0),
-                    child: FractionallySizedBox(
-                      widthFactor: 0.25,
-                      child: Center(
-                        child: Container(
-                          width: ac.isTelemetry ? 5 : 24,
-                          height: ac.isTelemetry ? 5 : 2,
-                          decoration: BoxDecoration(
-                            color: ac.accent,
-                            shape: ac.isTelemetry
-                                ? BoxShape.circle
-                                : BoxShape.rectangle,
-                          ),
-                        ),
+              NavigationDestination(
+                icon: const Icon(Icons.bar_chart_outlined),
+                selectedIcon: _PopNavIcon(
+                  key: ValueKey('nav-2-${_index == 2}'),
+                  icon: Icons.bar_chart_sharp,
+                ),
+                label: '统计',
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.person_outline),
+                selectedIcon: _PopNavIcon(
+                  key: ValueKey('nav-3-${_index == 3}'),
+                  icon: Icons.person_sharp,
+                ),
+                label: '我的',
+              ),
+            ],
+          ),
+        ),
+        // 底部导航顶部游标红线：4 槽等宽轨道上平滑滑停（包 SafeArea 对齐横屏刘海）
+        Positioned(
+          left: 0,
+          right: 0,
+          top: ac.isTelemetry ? 2 : 0,
+          height: ac.isTelemetry ? 5 : 2,
+          child: SafeArea(
+            top: false,
+            bottom: false,
+            child: IgnorePointer(
+              child: AnimatedAlign(
+                duration: MaoMotion.effective(
+                    context, const Duration(milliseconds: 240)),
+                curve: MaoMotion.fluidOut,
+                alignment: Alignment(-1.0 + (_index * 2.0 / 3.0), 0),
+                child: FractionallySizedBox(
+                  widthFactor: 0.25,
+                  child: Center(
+                    child: Container(
+                      width: ac.isTelemetry ? 5 : 24,
+                      height: ac.isTelemetry ? 5 : 2,
+                      decoration: BoxDecoration(
+                        color: ac.accent,
+                        shape: ac.isTelemetry
+                            ? BoxShape.circle
+                            : BoxShape.rectangle,
                       ),
                     ),
                   ),
                 ),
               ),
             ),
-          ],
+          ),
+        ),
+      ],
+      ),
+    );
+    final isWideNarrow = MediaQuery.sizeOf(context).width >= 600;
+    return Scaffold(
+      body: _buildPages(context),
+      bottomNavigationBar: GuideAnchor(
+        // 锚点=整条底部导航：引导里「自己点一下开始」那一步就点它
+        id: GuideAnchorIds.shellNav,
+        child: DecoratedBox(
+          // 顶部 hairline 通栏与内容区分层；平板竖屏/窄桌面将 4 个 Tab 居中限宽 560
+          decoration: BoxDecoration(
+            color: ac.background,
+            border: Border(
+              top: BorderSide(color: ac.border, width: MaoShadow.hairline),
+            ),
+          ),
+          child: isWideNarrow
+              ? Center(
+                  heightFactor: 1.0,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 560),
+                    child: barContent,
+                  ),
+                )
+              : barContent,
         ),
       ),
+    );
+  }
+}
+
+/// 底部导航选中图标轻盈弹入（0.86 → 1.0，220ms 丝滑减速）。
+class _PopNavIcon extends StatelessWidget {
+  const _PopNavIcon({super.key, required this.icon});
+
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final dur = MaoMotion.effective(context, const Duration(milliseconds: 220));
+    if (dur == Duration.zero) return Icon(icon);
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(begin: 0.86, end: 1.0),
+      duration: dur,
+      curve: MaoMotion.fluidOut,
+      builder: (context, s, child) => Transform.scale(scale: s, child: child),
+      child: Icon(icon),
     );
   }
 }

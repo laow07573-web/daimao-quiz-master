@@ -67,6 +67,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
 
   // 逐题清单筛选与排序
   final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   String _searchQuery = '';
   String _urgencyFilter = 'all'; // all / overdue / today / stubborn / bookmark
   String _typeFilter = 'all'; // all / material / questionType
@@ -103,6 +104,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
   @override
   void dispose() {
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -120,6 +122,8 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
           !validBankIds.contains(_recent24hBankFilter)) {
         _recent24hBankFilter = null;
       }
+      final validIds = stats.map((s) => s['bank_id'] as int).toSet();
+      _selectedBanks.retainAll(validIds);
       if (stats.isEmpty && recent24h.isEmpty) {
         setState(() {
           _stats = stats;
@@ -141,12 +145,12 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         });
         return;
       }
-      setState(() {
-        _stats = stats;
-        _recent24hItems = recent24h;
-        _loading = false;
-      });
-      await _loadScopedData(appState);
+      // 合并 _loadAll 与 _loadScopedData 的首轮提交，避免先 setState 一次再立即触发第二次整页重建
+      await _loadScopedData(
+        appState,
+        pendingStats: stats,
+        pendingRecent24h: recent24h,
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -163,12 +167,18 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
   /// 同步加载当前筛选 + 已选题库下的「知识点分组」与「逐题富数据」。
   /// 顺序执行 SQL 查询，避免并发抢占 sqflite 锁触发 10s 看门狗定时器；
   /// 并通过 [_scopedLoadSeq] 在一次 setState 中原子提交，彻底消除筛选切换时的塌缩与闪烁。
-  Future<void> _loadScopedData(AppState appState) async {
+  Future<void> _loadScopedData(
+    AppState appState, {
+    List<Map<String, dynamic>>? pendingStats,
+    List<ErrorQuestionItem>? pendingRecent24h,
+  }) async {
     final bankIds =
         _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
     final filter = _filter;
     final seq = ++_scopedLoadSeq;
-    if (mounted) setState(() => _itemsLoading = true);
+    if (mounted && pendingStats == null && !_itemsLoading) {
+      setState(() => _itemsLoading = true);
+    }
     try {
       final kps =
           await appState.getKnowledgePointStats(filter, bankIds: bankIds);
@@ -187,6 +197,9 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         return;
       }
       setState(() {
+        if (pendingStats != null) _stats = pendingStats;
+        if (pendingRecent24h != null) _recent24hItems = pendingRecent24h;
+        _loading = false;
         _kpStats = kps;
         _items = items;
         _itemsLoading = false;
@@ -198,7 +211,12 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
           !_sameSelection(bankIds)) {
         return;
       }
-      setState(() => _itemsLoading = false);
+      setState(() {
+        if (pendingStats != null) _stats = pendingStats;
+        if (pendingRecent24h != null) _recent24hItems = pendingRecent24h;
+        _loading = false;
+        _itemsLoading = false;
+      });
     }
   }
 
@@ -427,10 +445,10 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
 
     final appState = context.read<AppState>();
     if (_guard(appState)) return;
-    final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
+    final bankIds = _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
     // 优先使用已拉取并排序好的富列表，避免重复查库，同时按紧迫度排列
     var source = _items;
-    if (source.isEmpty) {
+    if (source.isEmpty || _itemsLoading) {
       source = await appState.getRichErrorItems(_filter, bankIds: bankIds);
       if (!mounted) return;
     }
@@ -459,7 +477,14 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
   }
 
   Future<void> _startStubbornSprint() async {
-    final stubborn = _items.where((it) => it.wrong > 0).toList()
+    final appState = context.read<AppState>();
+    final bankIds =
+        _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
+    final source = _itemsLoading
+        ? await appState.getRichErrorItems(_filter, bankIds: bankIds)
+        : _items;
+    if (!mounted) return;
+    final stubborn = source.where((it) => it.wrong > 0).toList()
       ..sort((a, b) {
         final w = b.wrong.compareTo(a.wrong);
         if (w != 0) return w;
@@ -505,7 +530,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
 
   Future<void> _editQuestion(Question q) async {
     final appState = context.read<AppState>();
-    await showDialog<void>(
+    await showMaoDialog<void>(
       context: context,
       builder: (_) => QuestionEditDialog(
         question: q,
@@ -533,7 +558,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
   Future<void> _showKpQuestions(String kp) async {
     final ac = AppThemeColors.of(context);
     final appState = context.read<AppState>();
-    final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
+    final bankIds = _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
     final questions = await appState
         .getFullQuestionsByKnowledgePoint(kp, _filter, bankIds: bankIds);
     final ids = questions.map((q) => q.id).whereType<int>().toList();
@@ -667,7 +692,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     if (_guard(appState)) return;
     _launching = true;
     try {
-      final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
+      final bankIds = _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
       await appState.startErrorReview(mode: _filter, bankIds: bankIds, kp: kp);
       if (!mounted) return;
       if (appState.quizQuestions.isEmpty) {
@@ -706,7 +731,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     setState(() => _adviceLoading = true);
     try {
       final accByKp = await appState.getAccuracyByKnowledgePoint(
-          bankIds: _selectedBanks.isEmpty ? null : _selectedBanks);
+          bankIds: _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks));
       final accMap = <String, Map<String, dynamic>>{
         for (final a in accByKp)
           if (a['name'] is String) a['name'] as String: a,
@@ -725,7 +750,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
       final result = await ai.generateKpAdvice(statsText);
       if (!mounted) return;
       setState(() => _adviceLoading = false);
-      showDialog(
+      showMaoDialog(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('薄弱知识点建议'),
@@ -753,7 +778,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
   Future<void> _showExportOptions() async {
     final appState = context.read<AppState>();
     final ac = AppThemeColors.of(context);
-    final bankIds = _selectedBanks.isEmpty ? null : _selectedBanks;
+    final bankIds = _selectedBanks.isEmpty ? null : Set<int>.from(_selectedBanks);
     await _loadScopedData(appState);
     if (!mounted) return;
     int? total;
@@ -767,7 +792,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     final kps = _kpStats;
     final weakestKp = kps.isEmpty ? null : (kps.first['kp'] as String?);
 
-    final action = await showModalBottomSheet<String>(
+    final action = await showMaoBottomSheet<String>(
       context: context,
       backgroundColor: ac.background,
       isScrollControlled: true,
@@ -891,7 +916,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
 
   Future<String?> _showExportStyle(_ExportScope scope) async {
     final ac = AppThemeColors.of(context);
-    return showModalBottomSheet<String>(
+    return showMaoBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       backgroundColor: ac.background,
@@ -956,7 +981,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     }
     final selected = <int>{};
 
-    final ok = await showModalBottomSheet<bool>(
+    final ok = await showMaoBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       backgroundColor: ac.background,
@@ -1790,6 +1815,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         children: [
           TextField(
             controller: _searchCtrl,
+            focusNode: _searchFocus,
             decoration: InputDecoration(
               hintText: '搜索题干、知识点、章节、题库名或答案…',
               isDense: true,
@@ -1920,18 +1946,16 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     );
   }
 
-  Widget _buildBottomConsole(AppThemeColors ac, DateTime now) {
-    final deckFiltered = _viewMode == _ErrorViewMode.deck
-        ? _filteredDeckItems(now)
-        : const <ErrorQuestionItem>[];
-    final recentFiltered = _viewMode == _ErrorViewMode.recent24h
-        ? _filteredRecent24hItems()
-        : const <ErrorQuestionItem>[];
-
+  Widget _buildBottomConsole(
+    AppThemeColors ac,
+    DateTime now, {
+    required List<ErrorQuestionItem> deckItems,
+    required List<ErrorQuestionItem> recentItems,
+  }) {
     final int targetCount = _viewMode == _ErrorViewMode.recent24h
-        ? recentFiltered.length
+        ? recentItems.length
         : _viewMode == _ErrorViewMode.deck
-            ? deckFiltered.length
+            ? deckItems.length
             : (_selectedBanks.isEmpty ? _totalCount : _totalSelected);
     final int launchCount = _reviewLimit != null
         ? math.min(targetCount, _reviewLimit!)
@@ -1963,9 +1987,13 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
       ),
       child: SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-              MaoSpace.md, MaoSpace.sm, MaoSpace.md, MaoSpace.sm),
+        child: Center(
+          heightFactor: 1.0,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1080),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  MaoSpace.md, MaoSpace.sm, MaoSpace.md, MaoSpace.sm),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -2038,6 +2066,8 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
               ),
             ],
           ),
+            ),
+          ),
         ),
       ),
     );
@@ -2060,22 +2090,31 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
     final allEmpty =
         (_stats == null || _stats!.isEmpty) && _recent24hItems.isEmpty;
 
-    return Scaffold(
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+          if (_viewMode == _ErrorViewMode.deck) {
+            _searchFocus.requestFocus();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_viewMode == _ErrorViewMode.deck && _searchCtrl.text.isNotEmpty) {
+            _searchCtrl.clear();
+            setState(() => _searchQuery = '');
+          } else {
+            Navigator.of(context).maybePop();
+          }
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
       backgroundColor: ac.background,
       appBar: AppBar(
-        leadingWidth:
-            (((MediaQuery.sizeOf(context).width - MaoWorkbench.maxWidth)
-                            .clamp(0.0, double.infinity) /
-                        2) +
-                    20)
-                .clamp(56.0, double.infinity)
-                .toDouble(),
+        leadingWidth: 56,
         leading: const GuideAnchor(
           id: GuideAnchorIds.errorbookBack,
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: BackButton(),
-          ),
+          child: BackButton(),
         ),
         title: const Text('错题本'),
         titleSpacing: 0,
@@ -2088,7 +2127,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
         ],
       ),
       body: ResponsivePage(
-        maxWidth: MaoWorkbench.maxWidth,
+        maxWidth: isWideLayout(context) ? 1080 : 0,
         alignTop: true,
         child: _loading
             ? const Center(
@@ -2186,22 +2225,24 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                                 padding: const EdgeInsets.fromLTRB(
                                     MaoSpace.md, 0, MaoSpace.md, MaoSpace.md),
                                 sliver: wide
-                                    ? SliverGrid(
-                                        gridDelegate:
-                                            SliverGridDelegateWithFixedCrossAxisCount(
-                                          crossAxisCount:
-                                              MediaQuery.sizeOf(context)
-                                                          .width >=
-                                                      1480
-                                                  ? 3
-                                                  : 2,
-                                          crossAxisSpacing: MaoSpace.sm,
-                                          mainAxisSpacing: MaoSpace.xs,
-                                          mainAxisExtent: 120,
-                                        ),
-                                        delegate: SliverChildBuilderDelegate(
-                                          (context, i) => _bankCard(i, ac),
-                                          childCount: _stats!.length,
+                                    ? SliverLayoutBuilder(
+                                        builder: (context, constraints) =>
+                                            SliverGrid(
+                                          gridDelegate:
+                                              SliverGridDelegateWithFixedCrossAxisCount(
+                                            crossAxisCount:
+                                                constraints.crossAxisExtent >=
+                                                        1000
+                                                    ? 3
+                                                    : 2,
+                                            crossAxisSpacing: MaoSpace.sm,
+                                            mainAxisSpacing: MaoSpace.xs,
+                                            mainAxisExtent: 128,
+                                          ),
+                                          delegate: SliverChildBuilderDelegate(
+                                            (context, i) => _bankCard(i, ac),
+                                            childCount: _stats!.length,
+                                          ),
                                         ),
                                       )
                                     : SliverList(
@@ -2302,9 +2343,16 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                           ],
                         ),
                       ),
-                      _buildBottomConsole(ac, now),
+                      _buildBottomConsole(
+                        ac,
+                        now,
+                        deckItems: deckItems,
+                        recentItems: recentItems,
+                      ),
                     ],
                   ),
+      ),
+        ),
       ),
     );
   }
@@ -2374,10 +2422,20 @@ class _KpHeatRow extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 4),
-            MJProgress(
-              value: ratio.clamp(0.06, 1.0),
-              color: isTop ? ac.accent : ac.info.withOpacity(0.65),
+            SizedBox(
               height: 3,
+              child: ColoredBox(
+                color: ac.surfaceAlt,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: FractionallySizedBox(
+                    widthFactor: ratio.clamp(0.06, 1.0),
+                    child: ColoredBox(
+                      color: isTop ? ac.accent : ac.info.withOpacity(0.65),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -2415,27 +2473,43 @@ class _BankErrorCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final enterMs = 130 + (index.clamp(0, 8)) * 24;
     final dueRatio = allCount > 0 ? (due / allCount).clamp(0.0, 1.0) : 0.0;
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: 1),
-      duration: MaoMotion.effective(context, Duration(milliseconds: enterMs)),
-      curve: MaoMotion.inkCurve,
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child: Transform.translate(
-          offset: Offset(0, (1 - t) * 4),
-          child: child,
-        ),
-      ),
+    return GestureDetector(
+      onSecondaryTapUp: isDesktopPlatform(context)
+          ? (d) async {
+              final act = await showMaoContextMenu<String>(
+                context: context,
+                globalPosition: d.globalPosition,
+                items: [
+                  if (onQuickPlay != null)
+                    const MaoMenuItem(
+                      value: 'play',
+                      label: '直接重刷该题库',
+                      icon: Icons.play_arrow_outlined,
+                    ),
+                  MaoMenuItem(
+                    value: 'toggle',
+                    label: selected ? '取消勾选' : '勾选该题库',
+                    icon: selected
+                        ? Icons.check_box_outlined
+                        : Icons.check_box_outline_blank,
+                  ),
+                ],
+              );
+              if (!context.mounted) return;
+              if (act == 'play') {
+                onQuickPlay?.call();
+              } else if (act == 'toggle') {
+                onTap();
+              }
+            }
+          : null,
       child: MaoPressScale(
         scale: 0.985,
         child: InkWell(
           onTap: onTap,
           hoverColor: ac.accent.withOpacity(0.04),
-          child: AnimatedContainer(
-            duration: MaoMotion.effective(context, MaoMotion.stateChange),
-            curve: MaoMotion.press,
+          child: Container(
             margin: const EdgeInsets.only(bottom: MaoSpace.xs),
             padding: const EdgeInsets.all(MaoSpace.sm),
             decoration: BoxDecoration(
@@ -2455,9 +2529,7 @@ class _BankErrorCard extends StatelessWidget {
                     // 瑞士方形勾选块
                     Padding(
                       padding: const EdgeInsets.only(top: 2),
-                      child: AnimatedContainer(
-                        duration:
-                            MaoMotion.effective(context, MaoMotion.stateChange),
+                      child: Container(
                         width: 18,
                         height: 18,
                         decoration: BoxDecoration(
@@ -2542,10 +2614,20 @@ class _BankErrorCard extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 8),
-                MJProgress(
-                  value: dueRatio,
-                  color: due > 0 ? ac.danger : ac.info,
+                SizedBox(
                   height: 2,
+                  child: ColoredBox(
+                    color: ac.surfaceAlt,
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FractionallySizedBox(
+                        widthFactor: dueRatio.clamp(0.0, 1.0),
+                        child: ColoredBox(
+                          color: due > 0 ? ac.danger : ac.info,
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -2809,43 +2891,35 @@ class _ErrorQuestionTile extends StatelessWidget {
                           spacing: MaoSpace.xs,
                           runSpacing: MaoSpace.xs,
                           children: [
-                            IntrinsicWidth(
-                              child: MJButton(
-                                dense: true,
-                                label: '单题重做',
-                                icon: Icons.play_arrow_rounded,
-                                onPressed: onPracticeOne,
-                              ),
+                            MJButton(
+                              dense: true,
+                              label: '单题重做',
+                              icon: Icons.play_arrow_rounded,
+                              onPressed: onPracticeOne,
                             ),
                             if (item.isDueAt(now))
-                              IntrinsicWidth(
-                                child: MJButton(
-                                  dense: true,
-                                  label: '已掌握',
-                                  kind: MJButtonKind.secondary,
-                                  icon: Icons.check_rounded,
-                                  onPressed: onMaster,
-                                ),
-                              ),
-                            IntrinsicWidth(
-                              child: MJButton(
+                              MJButton(
                                 dense: true,
-                                label: item.isBookmarked ? '取消收藏' : '收藏',
+                                label: '已掌握',
                                 kind: MJButtonKind.secondary,
-                                icon: item.isBookmarked
-                                    ? Icons.bookmark_remove_outlined
-                                    : Icons.bookmark_add_outlined,
-                                onPressed: onToggleBookmark,
+                                icon: Icons.check_rounded,
+                                onPressed: onMaster,
                               ),
+                            MJButton(
+                              dense: true,
+                              label: item.isBookmarked ? '取消收藏' : '收藏',
+                              kind: MJButtonKind.secondary,
+                              icon: item.isBookmarked
+                                  ? Icons.bookmark_remove_outlined
+                                  : Icons.bookmark_add_outlined,
+                              onPressed: onToggleBookmark,
                             ),
-                            IntrinsicWidth(
-                              child: MJButton(
-                                dense: true,
-                                label: '编辑',
-                                kind: MJButtonKind.ghost,
-                                icon: Icons.edit_outlined,
-                                onPressed: onEdit,
-                              ),
+                            MJButton(
+                              dense: true,
+                              label: '编辑',
+                              kind: MJButtonKind.ghost,
+                              icon: Icons.edit_outlined,
+                              onPressed: onEdit,
                             ),
                           ],
                         ),

@@ -244,6 +244,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _useIndependentVision = false;
   bool _obscureVisionKey = true;
   bool _visionTesting = false;
+  bool _saving = false;
   bool _visionTestOk = false;
   String? _visionTestResult;
   MultimodalGradeTiming _multimodalTiming = MultimodalGradeTiming.instant;
@@ -252,8 +253,14 @@ class _SettingsScreenState extends State<SettingsScreen>
   final _peerCodeController = TextEditingController();
   final _directAddrController = TextEditingController();
 
-  /// 临时码倒计时的秒级刷新定时器（仅有效期内运行）
-  Timer? _tempCodeTicker;
+  /// 仅驱动 PopScope 的脏状态通知器，输入文字不再重建整页表单。
+  final ValueNotifier<bool> _dirtyNotifier = ValueNotifier<bool>(false);
+  Animation<double>? _routeAnim;
+  bool _asyncInitScheduled = false;
+  bool _loadedBalance = false;
+  bool _loadedKeepalive = false;
+  bool _loadedUntagged = false;
+  bool _loadedReminderPerm = false;
   final _endpointFocus = FocusNode();
   bool _obscureKey = true;
   bool _debugEnabled = false;
@@ -505,10 +512,94 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
   }
 
-  /// 纯文本输入不会触发父页 build，`PopScope.canPop` 会一直停在旧值；
-  /// 监听 controller，让「有未保存修改」的拦截随每次输入实时更新。
+  bool _computeDirty(AppSettings settings) {
+    final normEndpoint = _endpointController.text.trim().isEmpty
+        ? AppSettings.defaultApiEndpoint
+        : _endpointController.text.trim();
+    final normModel = _modelController.text.trim().isEmpty
+        ? AppSettings.defaultModel
+        : _modelController.text.trim();
+    return _apiKeyController.text.trim() != settings.apiKey.trim() ||
+        normEndpoint != settings.apiEndpoint.trim() ||
+        normModel != settings.model.trim() ||
+        _nicknameController.text.trim() != settings.nickname.trim() ||
+        (settings.onlineOcrEnabled &&
+            _dsOfficialKeyCtrl.text.trim() !=
+                settings.deepseekOfficialKey.trim()) ||
+        _detail != settings.analysisDetail ||
+        _keywordHighlight != settings.keywordHighlight ||
+        _customPromptController.text.trim() !=
+            settings.customAnalysisPrompt.trim() ||
+        _useIndependentVision != settings.useIndependentVisionModel ||
+        _visionEndpointController.text.trim() !=
+            settings.visionApiEndpoint.trim() ||
+        _visionApiKeyController.text.trim() != settings.visionApiKey.trim() ||
+        _visionModelController.text.trim() != settings.visionModel.trim() ||
+        _multimodalTiming != settings.multimodalGradeTiming;
+  }
+
+  void _refreshDirty() {
+    if (!mounted) return;
+    final next = _computeDirty(context.read<AppState>().settings);
+    if (_dirtyNotifier.value != next) {
+      _dirtyNotifier.value = next;
+    }
+  }
+
+  /// 纯文本输入仅更新 PopScope 脏标记，避免每次按键重建整页设置表单。
   void _onFieldChanged() {
-    if (mounted) setState(() {});
+    if (mounted) _refreshDirty();
+  }
+
+  void _syncControllersFromSettings(AppSettings settings) {
+    _apiKeyController.text = settings.apiKey;
+    _endpointController.text = settings.apiEndpoint;
+    _modelController.text = settings.model;
+    _nicknameController.text = settings.nickname;
+    _dsOfficialKeyCtrl.text = settings.deepseekOfficialKey;
+    _customPromptController.text = settings.customAnalysisPrompt;
+    _visionEndpointController.text = settings.visionApiEndpoint;
+    _visionApiKeyController.text = settings.visionApiKey;
+    _visionModelController.text = settings.visionModel;
+    if (!mounted) return;
+    setState(() {
+      _detail = settings.analysisDetail;
+      _keywordHighlight = settings.keywordHighlight;
+      _useIndependentVision = settings.useIndependentVisionModel;
+      _multimodalTiming = settings.multimodalGradeTiming;
+    });
+    _refreshDirty();
+  }
+
+  void _onRouteAnimStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && mounted) {
+      _routeAnim?.removeStatusListener(_onRouteAnimStatus);
+      _routeAnim = null;
+      _ensureGroupAsyncLoaded(_group);
+    }
+  }
+
+  void _ensureGroupAsyncLoaded(SettingsGroup group) {
+    if (!mounted) return;
+    final needAll = group == SettingsGroup.all;
+    if ((needAll || group == SettingsGroup.ai) && !_loadedBalance) {
+      _loadedBalance = true;
+      _fetchBalance();
+    }
+    if (needAll || group == SettingsGroup.advanced) {
+      if (!_loadedKeepalive) {
+        _loadedKeepalive = true;
+        _loadKeepaliveStatus();
+      }
+      if (!_loadedUntagged) {
+        _loadedUntagged = true;
+        _loadUntaggedCount();
+      }
+    }
+    if ((needAll || group == SettingsGroup.sync) && !_loadedReminderPerm) {
+      _loadedReminderPerm = true;
+      _checkReminderPermission();
+    }
   }
 
   @override
@@ -520,15 +611,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final settings = context.read<AppState>().settings;
-      _apiKeyController.text = settings.apiKey;
-      _endpointController.text = settings.apiEndpoint;
-      _modelController.text = settings.model;
-      _nicknameController.text = settings.nickname;
-      _dsOfficialKeyCtrl.text = settings.deepseekOfficialKey;
-      _customPromptController.text = settings.customAnalysisPrompt;
-      _visionEndpointController.text = settings.visionApiEndpoint;
-      _visionApiKeyController.text = settings.visionApiKey;
-      _visionModelController.text = settings.visionModel;
+      _syncControllersFromSettings(settings);
       _apiKeyController.addListener(_onFieldChanged);
       _endpointController.addListener(_onFieldChanged);
       _modelController.addListener(_onFieldChanged);
@@ -538,17 +621,23 @@ class _SettingsScreenState extends State<SettingsScreen>
       _visionEndpointController.addListener(_onFieldChanged);
       _visionApiKeyController.addListener(_onFieldChanged);
       _visionModelController.addListener(_onFieldChanged);
-      setState(() {
-        _detail = settings.analysisDetail;
-        _keywordHighlight = settings.keywordHighlight;
-        _useIndependentVision = settings.useIndependentVisionModel;
-        _multimodalTiming = settings.multimodalGradeTiming;
-      });
-      _fetchBalance();
-      _loadKeepaliveStatus();
-      _loadUntaggedCount();
-      _checkReminderPermission();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_asyncInitScheduled) return;
+    _asyncInitScheduled = true;
+    final anim = ModalRoute.of(context)?.animation;
+    if (anim != null && !anim.isCompleted) {
+      _routeAnim = anim;
+      anim.addStatusListener(_onRouteAnimStatus);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _ensureGroupAsyncLoaded(_group);
+      });
+    }
   }
 
   Future<void> _loadKeepaliveStatus() async {
@@ -568,12 +657,13 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   bool _isVisionPresetActive(ApiPreset p) {
     final cur = _visionEndpointController.text.trim();
+    final curModel = _visionModelController.text.trim();
     if (p.isCustom) {
       return cur.isEmpty ||
-          !kVisionPresets.any((x) => !x.isCustom && x.endpoint == cur);
+          !kVisionPresets.any((x) =>
+              !x.isCustom && x.endpoint == cur && x.model == curModel);
     }
-    return cur == p.endpoint &&
-        _visionModelController.text.trim() == p.model;
+    return cur == p.endpoint && curModel == p.model;
   }
 
   void _applyVisionPreset(ApiPreset p) {
@@ -590,21 +680,18 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Future<void> _testVisionConnection() async {
+    if (_visionTesting) return;
     final appState = context.read<AppState>();
     setState(() {
       _visionTesting = true;
       _visionTestResult = null;
     });
+    final ep = _endpointController.text.trim();
+    final model = _modelController.text.trim();
     final temp = appState.settings.copyWith(
-      apiKey: _apiKeyController.text.trim().isEmpty
-          ? appState.settings.apiKey
-          : _apiKeyController.text.trim(),
-      apiEndpoint: _endpointController.text.trim().isEmpty
-          ? appState.settings.apiEndpoint
-          : _endpointController.text.trim(),
-      model: _modelController.text.trim().isEmpty
-          ? appState.settings.model
-          : _modelController.text.trim(),
+      apiKey: _apiKeyController.text.trim(),
+      apiEndpoint: ep.isEmpty ? AppSettings.defaultApiEndpoint : ep,
+      model: model.isEmpty ? AppSettings.defaultModel : model,
       useIndependentVisionModel: _useIndependentVision,
       visionApiEndpoint: _visionEndpointController.text.trim(),
       visionApiKey: _visionApiKeyController.text.trim(),
@@ -659,6 +746,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     _endpointController.dispose();
     _modelController.dispose();
     _nicknameController.dispose();
+    _dsOfficialKeyCtrl.removeListener(_onFieldChanged);
     _dsOfficialKeyCtrl.dispose();
     _customPromptController.removeListener(_onFieldChanged);
     _customPromptController.dispose();
@@ -670,7 +758,8 @@ class _SettingsScreenState extends State<SettingsScreen>
     _visionModelController.dispose();
     _peerCodeController.dispose();
     _directAddrController.dispose();
-    _stopTempCodeTicker();
+    _routeAnim?.removeStatusListener(_onRouteAnimStatus);
+    _dirtyNotifier.dispose();
     _endpointFocus.dispose();
     super.dispose();
   }
@@ -679,57 +768,25 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
     final viewportWidth = MediaQuery.sizeOf(context).width;
-    final contentLeft =
-        (viewportWidth - MaoWorkbench.maxWidth).clamp(0.0, double.infinity) /
-                2 +
-            MaoWorkbench.gutter;
-    // v1.0.2: 未保存修改拦截
-    final settings = context.watch<AppState>().settings;
-    final dirty = _apiKeyController.text != settings.apiKey ||
-        _endpointController.text != settings.apiEndpoint ||
-        _modelController.text != settings.model ||
-        _nicknameController.text != settings.nickname ||
-        _detail != settings.analysisDetail ||
-        _keywordHighlight != settings.keywordHighlight ||
-        _customPromptController.text.trim() !=
-            settings.customAnalysisPrompt.trim() ||
-        _useIndependentVision != settings.useIndependentVisionModel ||
-        _visionEndpointController.text.trim() !=
-            settings.visionApiEndpoint.trim() ||
-        _visionApiKeyController.text.trim() != settings.visionApiKey.trim() ||
-        _visionModelController.text.trim() != settings.visionModel.trim() ||
-        _multimodalTiming != settings.multimodalGradeTiming;
-    return PopScope(
-      canPop: !dirty,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
-        // 先同步取 Navigator，避免 await 之后跨异步使用 context
-        final nav = Navigator.of(context);
-        final leave = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('有未保存的设置修改'),
-            // v1.0.2 对齐里程碑：退出后将丢失
-            content: const Text('有未保存的设置修改，退出后将丢失。'),
-            actions: [
-              TextButton(
-                  onPressed: () => Navigator.pop(ctx, false),
-                  child: const Text('继续编辑')),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text('离开',
-                    style: TextStyle(color: AppThemeColors.of(context).danger)),
-              ),
-            ],
-          ),
-        );
-        if (leave == true && mounted) nav.pop();
-      },
-      child: Scaffold(
+    final gutter = workbenchPageGutter(context);
+    final titleSpacing = (((viewportWidth - MaoWorkbench.maxWidth)
+                    .clamp(0.0, double.infinity) /
+                2) +
+            gutter -
+            56.0)
+        .clamp(0.0, double.infinity);
+    // v1.0.2: 未保存修改拦截（仅订阅 settings，dirty 状态局部通知 PopScope）
+    final settings = context.select<AppState, AppSettings>((s) => s.settings);
+    if (_computeDirty(settings) != _dirtyNotifier.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _refreshDirty();
+      });
+    }
+    final scaffoldWidget = Scaffold(
         backgroundColor: ac.background,
         appBar: AppBar(
           title: const Text('设置'),
-          titleSpacing: contentLeft,
+          titleSpacing: titleSpacing,
         ),
         // 设置是表单，不是仪表盘：与一级页同一条 1760 网格，
         // 左侧固定分组导航，右侧内容区两列等宽；手机退回单列。
@@ -741,7 +798,17 @@ class _SettingsScreenState extends State<SettingsScreen>
             final content = SingleChildScrollView(
               padding: EdgeInsets.all(wide ? 24 : 16),
               child: Builder(builder: (context) {
-                final allSections = <Widget>[
+                final needAi =
+                    _group == SettingsGroup.all || _group == SettingsGroup.ai;
+                final needAppearance = _group == SettingsGroup.all ||
+                    _group == SettingsGroup.appearance;
+                final needSync =
+                    _group == SettingsGroup.all || _group == SettingsGroup.sync;
+                final needAdvanced = _group == SettingsGroup.all ||
+                    _group == SettingsGroup.advanced;
+                // 按分组懒构造（严格保持 SettingsGroup.indices 顺序与内容一致）
+                final sections = <Widget>[
+                  if (needAi) ...[
                   // API 配置卡片
                   Container(
                     padding: const EdgeInsets.all(16),
@@ -1552,55 +1619,79 @@ class _SettingsScreenState extends State<SettingsScreen>
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton(
-                      onPressed: () async {
-                        final newSettings =
-                            context.read<AppState>().settings.copyWith(
-                                  apiKey: _apiKeyController.text.trim(),
-                                  apiEndpoint:
-                                      _endpointController.text.trim().isEmpty
-                                          ? AppSettings.defaultApiEndpoint
-                                          : _endpointController.text.trim(),
-                                  model: _modelController.text.trim().isEmpty
-                                      ? AppSettings.defaultModel
-                                      : _modelController.text.trim(),
-                                  nickname: _nicknameController.text.trim(),
-                                  analysisDetail: _detail,
-                                  keywordHighlight: _keywordHighlight,
-                                  customAnalysisPrompt:
-                                      _customPromptController.text.trim(),
-                                  useIndependentVisionModel:
-                                      _useIndependentVision,
-                                  visionApiEndpoint:
-                                      _visionEndpointController.text.trim(),
-                                  visionApiKey:
-                                      _visionApiKeyController.text.trim(),
-                                  visionModel:
-                                      _visionModelController.text.trim(),
-                                  multimodalGradeTiming: _multimodalTiming,
+                      onPressed: _saving
+                          ? null
+                          : () async {
+                              setState(() => _saving = true);
+                              final curSettings =
+                                  context.read<AppState>().settings;
+                              final newSettings = curSettings.copyWith(
+                                        apiKey: _apiKeyController.text.trim(),
+                                        apiEndpoint: _endpointController.text
+                                                .trim()
+                                                .isEmpty
+                                            ? AppSettings.defaultApiEndpoint
+                                            : _endpointController.text.trim(),
+                                        model: _modelController.text
+                                                .trim()
+                                                .isEmpty
+                                            ? AppSettings.defaultModel
+                                            : _modelController.text.trim(),
+                                        nickname:
+                                            _nicknameController.text.trim(),
+                                        deepseekOfficialKey:
+                                            curSettings.onlineOcrEnabled
+                                                ? _dsOfficialKeyCtrl.text.trim()
+                                                : curSettings
+                                                    .deepseekOfficialKey,
+                                        analysisDetail: _detail,
+                                        keywordHighlight: _keywordHighlight,
+                                        customAnalysisPrompt:
+                                            _customPromptController.text.trim(),
+                                        useIndependentVisionModel:
+                                            _useIndependentVision,
+                                        visionApiEndpoint:
+                                            _visionEndpointController.text
+                                                .trim(),
+                                        visionApiKey:
+                                            _visionApiKeyController.text.trim(),
+                                        visionModel:
+                                            _visionModelController.text.trim(),
+                                        multimodalGradeTiming:
+                                            _multimodalTiming,
+                                      );
+                              // v1.0.2 修复：等待保存完成再提示/返回（此前 fire-and-forget）
+                              // 先同步取 messenger / navigator，避免 await 之后跨异步使用 context
+                              final messenger = ScaffoldMessenger.of(context);
+                              final nav = Navigator.of(context);
+                              final route = ModalRoute.of(context);
+                              try {
+                                await context
+                                    .read<AppState>()
+                                    .updateSettings(newSettings);
+                                if (!mounted) return;
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    content: const Text('设置已保存'),
+                                    backgroundColor: ac.accent,
+                                  ),
                                 );
-                        // v1.0.2 修复：等待保存完成再提示/返回（此前 fire-and-forget）
-                        // 先同步取 messenger / navigator，避免 await 之后跨异步使用 context
-                        final messenger = ScaffoldMessenger.of(context);
-                        final nav = Navigator.of(context);
-                        await context
-                            .read<AppState>()
-                            .updateSettings(newSettings);
-                        if (!mounted) return;
-                        messenger.showSnackBar(
-                          SnackBar(
-                            content: const Text('设置已保存'),
-                            backgroundColor: ac.accent,
-                          ),
-                        );
-                        nav.pop();
-                      },
-                      child: const Text('保存设置',
-                          style: TextStyle(fontSize: MaoType.h3)),
+                                if (route == null || route.isCurrent) {
+                                  nav.pop();
+                                }
+                              } finally {
+                                if (mounted) setState(() => _saving = false);
+                              }
+                            },
+                      child: Text(_saving ? '保存中...' : '保存设置',
+                          style: const TextStyle(fontSize: MaoType.h3)),
                     ),
                   ),
 
                   const SizedBox(height: 24),
+                  ],
 
+                  if (needAdvanced) ...[
                   // v1.0.2 对齐里程碑：为剩余题目打标签
                   Container(
                     padding: const EdgeInsets.all(16),
@@ -1980,7 +2071,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                   ),
 
                   const SizedBox(height: 16),
+                  ],
 
+                  if (needSync) ...[
                   // 局域网同步（v11：纯本地、无云端，同一局域网设备间同步）
                   Consumer2<AppState, SyncEngine>(
                     builder: (context, appState, sync, _) {
@@ -1988,9 +2081,6 @@ class _SettingsScreenState extends State<SettingsScreen>
                       final displayName = syncSettings.deviceName.isEmpty
                           ? DeviceService.instance.defaultDeviceName
                           : syncSettings.deviceName;
-                      // 临时码倒计时需要秒级刷新：在帧末安排启停，避免 build 期副作用
-                      WidgetsBinding.instance.addPostFrameCallback(
-                          (_) => _syncTempCodeTicker(sync.tempCodeAlive));
                       return Container(
                         padding: const EdgeInsets.all(16),
                         decoration: BoxDecoration(
@@ -2143,13 +2233,14 @@ class _SettingsScreenState extends State<SettingsScreen>
                                   ),
                                   const SizedBox(width: 10),
                                   Expanded(
-                                    child: Text(
-                                      '临时码·${_tempCodeRemaining(sync.tempExpiry)}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
+                                    child: _TempCodeCountdown(
+                                      expiry: sync.tempExpiry,
                                       style: TextStyle(
                                           fontSize: MaoType.caption,
                                           color: ac.textSecondary),
+                                      onExpired: () {
+                                        if (mounted) setState(() {});
+                                      },
                                     ),
                                   ),
                                   TextButton(
@@ -2430,11 +2521,14 @@ class _SettingsScreenState extends State<SettingsScreen>
                                       lastDate: appState.vacationEndDate ??
                                           DateTime(
                                               now.year + 1, now.month, now.day),
-                                      onChanged: (d) =>
-                                          appState.setVacationMode(
-                                              enabled: true,
-                                              start: d,
-                                              end: appState.vacationEndDate),
+                                      onChanged: (d) async {
+                                        await appState.setVacationMode(
+                                            enabled: true,
+                                            start: d,
+                                            end: appState.vacationEndDate);
+                                        await ReminderService.instance
+                                            .syncSchedule();
+                                      },
                                     ),
                                   ),
                                   const SizedBox(width: 12),
@@ -2448,11 +2542,14 @@ class _SettingsScreenState extends State<SettingsScreen>
                                               now.year - 1, now.month, now.day),
                                       lastDate: DateTime(
                                           now.year + 1, now.month, now.day),
-                                      onChanged: (d) =>
-                                          appState.setVacationMode(
-                                              enabled: true,
-                                              start: appState.vacationStartDate,
-                                              end: d),
+                                      onChanged: (d) async {
+                                        await appState.setVacationMode(
+                                            enabled: true,
+                                            start: appState.vacationStartDate,
+                                            end: d);
+                                        await ReminderService.instance
+                                            .syncSchedule();
+                                      },
                                     ),
                                   ),
                                 ],
@@ -2592,7 +2689,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                   ),
 
                   const SizedBox(height: 16),
+                  ],
 
+                  if (needAdvanced) ...[
                   // v1.0.2 设计审查修复（简化保活）：移除无障碍保活
                   // （过度保活 + 商店合规风险），保留电池优化豁免
                   // （前台提醒服务不被系统激进清理）
@@ -2674,7 +2773,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                   ),
 
                   const SizedBox(height: 16),
+                  ],
 
+                  if (needAppearance) ...[
                   // 主题切换
                   Text('主题外观',
                       style: TextStyle(
@@ -2777,7 +2878,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                   ),
 
                   const SizedBox(height: 16),
+                  ],
 
+                  if (needAdvanced) ...[
                   // 调试日志
                   Container(
                     padding: const EdgeInsets.all(16),
@@ -2993,7 +3096,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                       ],
                     ),
                   ),
+                  ],
 
+                  if (needSync) ...[
                   // 数据库备份（2026-10-08：从开发者选项移入普通设置——整库备份/恢复
                   // 是常规数据管理能力，不该藏在开发者模式里）
                   Container(
@@ -3030,16 +3135,26 @@ class _SettingsScreenState extends State<SettingsScreen>
                         MJButton(
                           label: '打开备份与恢复',
                           expand: true,
-                          onPressed: () => Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                                builder: (_) => const BackupScreen()),
-                          ),
+                          onPressed: () async {
+                            final appState = context.read<AppState>();
+                            final beforeRev = appState.settingsReloadRevision;
+                            await Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const BackupScreen()),
+                            );
+                            if (mounted &&
+                                appState.settingsReloadRevision != beforeRev) {
+                              _syncControllersFromSettings(appState.settings);
+                            }
+                          },
                         ),
                       ],
                     ),
                   ),
+                  ],
 
+                  if (needAppearance) ...[
                   // 索引 32..35：界面风格（瑞士精密 / 温暖纸品独立切换）
                   const SizedBox(height: 16),
                   Text('界面风格',
@@ -3089,14 +3204,10 @@ class _SettingsScreenState extends State<SettingsScreen>
                       ),
                     ),
                   ),
+                  ],
                 ];
-                // 按分组过滤：非 all 时只保留该组的 sections（索引表见 SettingsGroup.indices）
-                final sections = _group == SettingsGroup.all
-                    ? allSections
-                    : [for (final i in _group.indices) allSections[i]];
-                final contentWidth =
-                    wide ? constraints.maxWidth - 220 : constraints.maxWidth;
-                final twoColumns = contentWidth >= 900;
+                // 单调断点：<1000 单列无侧栏 → 1000–1099 单列带侧栏 → ≥1100 双列带侧栏（杜绝来回翻转）
+                final twoColumns = wide && constraints.maxWidth >= 1100;
                 if (!twoColumns) {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -3159,9 +3270,20 @@ class _SettingsScreenState extends State<SettingsScreen>
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _SettingsRail(
-                    active: _group,
-                    onSelect: (group) => setState(() => _group = group),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      workbenchPageGutter(context),
+                      MaoSpace.xl,
+                      0,
+                      MaoSpace.xl,
+                    ),
+                    child: _SettingsRail(
+                      active: _group,
+                      onSelect: (group) {
+                        setState(() => _group = group);
+                        _ensureGroupAsyncLoaded(group);
+                      },
+                    ),
                   ),
                   const SizedBox(width: 32),
                   Expanded(
@@ -3178,6 +3300,38 @@ class _SettingsScreenState extends State<SettingsScreen>
             );
           }),
         ),
+      );
+    return ValueListenableBuilder<bool>(
+      valueListenable: _dirtyNotifier,
+      child: scaffoldWidget,
+      builder: (context, dirty, child) => PopScope(
+        canPop: !dirty,
+        onPopInvokedWithResult: (didPop, _) async {
+          if (didPop) return;
+          // 先同步取 Navigator，避免 await 之后跨异步使用 context
+          final nav = Navigator.of(context);
+          final leave = await showMaoDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('有未保存的设置修改'),
+              // v1.0.2 对齐里程碑：退出后将丢失
+              content: const Text('有未保存的设置修改，退出后将丢失。'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('继续编辑')),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: Text('离开',
+                      style:
+                          TextStyle(color: AppThemeColors.of(context).danger)),
+                ),
+              ],
+            ),
+          );
+          if (leave == true && mounted) nav.pop();
+        },
+        child: child!,
       ),
     );
   }
@@ -3187,52 +3341,13 @@ class _SettingsScreenState extends State<SettingsScreen>
     return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
   }
 
-  /// 手动「立即同步」：引擎未启动时先补启动，再对已发现设备逐一同步。
-  /// 未发现设备时如实提示（双方需在同一网段，对端也需开着本应用）
-  /// 临时码剩余时间（UI 用）：过期返回「已过期」
-  String _tempCodeRemaining(DateTime? expiry) {
-    if (expiry == null) return '有效';
-    final left = expiry.difference(DateTime.now());
-    if (left.isNegative) return '已过期';
-    final m = left.inMinutes;
-    final s = left.inSeconds % 60;
-    return m > 0 ? '还有 $m 分 $s 秒有效' : '还有 $s 秒有效';
-  }
-
-  /// 临时码倒计时的秒级刷新。
-  ///
-  /// 2026-10-08 真机反馈：倒计时「只有点击识别码下方的按钮才会触发」——
-  /// 因为剩余时间只在 build 时算一次，没有定时器就不会自己走。
-  /// 这里在临时码有效期内挂一个 1 秒 ticker，过期或页面销毁即停。
-  void _syncTempCodeTicker(bool alive) {
-    if (alive) {
-      if (_tempCodeTicker != null) return;
-      _tempCodeTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        // 过期后自身停掉（下一次 build 会走 else 分支）
-        final sync = context.read<SyncEngine>();
-        if (!sync.tempCodeAlive) {
-          _stopTempCodeTicker();
-        }
-        setState(() {});
-      });
-    } else {
-      _stopTempCodeTicker();
-    }
-  }
-
-  void _stopTempCodeTicker() {
-    _tempCodeTicker?.cancel();
-    _tempCodeTicker = null;
-  }
-
   /// 显示本机配对二维码（对方用猫卷扫码即可连上）
   Future<void> _showPairQr(SyncEngine sync) async {
     final ac = AppThemeColors.of(context);
     final payload = await sync.buildPairPayload();
     if (!mounted) return;
     final data = payload.encode();
-    await showDialog<void>(
+    await showMaoDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('扫码配对'),
@@ -3288,7 +3403,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final addrLine = payload.hasAddress
         ? '\n地址：${payload.ip}:${payload.port}'
         : '\n（未附带局域网地址，将等待局域网自动发现）';
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('确认配对设备'),
@@ -3363,7 +3478,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final controller = TextEditingController(text: current);
     // 先同步取 messenger，避免 await 之后跨异步使用 context
     final messenger = ScaffoldMessenger.of(context);
-    final newName = await showDialog<String>(
+    final newName = await showMaoDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('设备名'),
@@ -3407,7 +3522,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final tertiaryColor = Theme.of(context).colorScheme.tertiary;
     final questions = await appState.getUntaggedQuestions();
     if (!mounted || questions.isEmpty) return;
-    final applied = await showDialog<({int applied, int skipped})>(
+    final applied = await showMaoDialog<({int applied, int skipped})>(
       context: context,
       barrierDismissible: false,
       builder: (_) =>
@@ -3562,7 +3677,7 @@ class _TaggingDialogState extends State<_TaggingDialog> {
                 : '正在打标签：已打 $_done/${widget.questions.length} 道题目，请预览确认'),
         content: SizedBox(
           width: 340,
-          height: 340,
+          height: (MediaQuery.sizeOf(context).height * 0.55).clamp(200.0, 340.0),
           child: _finished
               ? ListView.builder(
                   itemCount: _labels.length,
@@ -3725,6 +3840,97 @@ class _HelpItem extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 临时同步码 1Hz 独立倒计时叶子组件：仅每秒重绘自身文案，不再牵动整页 SettingsScreen。
+class _TempCodeCountdown extends StatefulWidget {
+  const _TempCodeCountdown({
+    required this.expiry,
+    required this.style,
+    required this.onExpired,
+  });
+
+  final DateTime? expiry;
+  final TextStyle style;
+  final VoidCallback onExpired;
+
+  @override
+  State<_TempCodeCountdown> createState() => _TempCodeCountdownState();
+}
+
+class _TempCodeCountdownState extends State<_TempCodeCountdown> {
+  Timer? _timer;
+  bool _expiredNotified = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TempCodeCountdown oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expiry != widget.expiry) {
+      _expiredNotified = false;
+      _syncTimer();
+    }
+  }
+
+  void _syncTimer() {
+    _timer?.cancel();
+    _timer = null;
+    final exp = widget.expiry;
+    if (exp == null) return;
+    if (!exp.isAfter(DateTime.now())) {
+      if (!_expiredNotified) {
+        _expiredNotified = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onExpired();
+        });
+      }
+      return;
+    }
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final e = widget.expiry;
+      if (e == null || !e.isAfter(DateTime.now())) {
+        _timer?.cancel();
+        _timer = null;
+        if (!_expiredNotified) {
+          _expiredNotified = true;
+          widget.onExpired();
+        }
+      }
+      setState(() {});
+    });
+  }
+
+  String _formatRemaining() {
+    final exp = widget.expiry;
+    if (exp == null) return '有效';
+    final left = exp.difference(DateTime.now());
+    if (left.isNegative) return '已过期';
+    final m = left.inMinutes;
+    final s = left.inSeconds % 60;
+    return m > 0 ? '还有 $m 分 $s 秒有效' : '还有 $s 秒有效';
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      '临时码·${_formatRemaining()}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: widget.style,
     );
   }
 }

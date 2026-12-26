@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import 'kit/mj_kit.dart';
 import 'kit/mj_logo.dart';
 import 'kit/telemetry_kit.dart';
 
@@ -30,6 +31,7 @@ class MaoTopBar extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, c) {
         final compact = c.maxWidth < 1280;
+        final alignShelf = c.maxWidth >= 900;
         final baseGutter =
             compact ? MaoWorkbench.compactGutter : MaoWorkbench.gutter;
         // 1920 下首页内容被 maxWidth 居中，顶栏品牌也要落在同一条竖线上。
@@ -37,8 +39,31 @@ class MaoTopBar extends StatelessWidget {
             ? (c.maxWidth - MaoWorkbench.maxWidth) / 2
             : 0.0;
         final gutter = baseGutter + centered;
-        final brandWidth =
-            compact ? MaoWorkbench.shelfWidthCompact : MaoWorkbench.shelfWidth;
+        final brandWidth = compact
+            ? MaoWorkbench.shelfWidthCompact
+            : MaoWorkbench.shelfWidth;
+        final brand = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (ac.isTelemetry)
+              const TelemetryBrandMark(size: 18)
+            else if (ac.isWarmPaper)
+              MJLogo(size: 22, color: ac.accent)
+            else
+              Container(width: 12, height: 12, color: ac.accent),
+            const SizedBox(width: MaoSpace.xs + 2),
+            Text(
+              '猫卷',
+              style: MaoType.h2Style.copyWith(
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                color: ac.textPrimary,
+                letterSpacing: -0.6,
+                height: 1.0,
+              ),
+            ),
+          ],
+        );
         return Container(
           height: MaoWorkbench.topBarHeight,
           decoration: BoxDecoration(
@@ -50,44 +75,32 @@ class MaoTopBar extends StatelessWidget {
           padding: EdgeInsets.symmetric(horizontal: gutter),
           child: Row(
             children: [
+              if (alignShelf)
+                SizedBox(width: brandWidth, child: brand)
+              else
+                brand,
+              // ≥900dp 与首页主内容区左边缘（shelfWidth + 32）严格对齐；840–899dp 堆叠态收紧间距
               SizedBox(
-                width: brandWidth,
-                child: Row(
-                  children: [
-                    if (ac.isTelemetry)
-                      const TelemetryBrandMark(size: 18)
-                    else if (ac.isWarmPaper)
-                      MJLogo(size: 22, color: ac.accent)
-                    else
-                      Container(width: 12, height: 12, color: ac.accent),
-                    const SizedBox(width: MaoSpace.xs + 2),
-                    Text(
-                      '猫卷',
-                      style: MaoType.h2Style.copyWith(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w600,
-                        color: ac.textPrimary,
-                        letterSpacing: -0.6,
-                        height: 1.0,
-                      ),
-                    ),
-                  ],
-                ),
+                width: alignShelf
+                    ? (MaoWorkbench.gap - MaoSpace.md)
+                    : MaoSpace.xl,
               ),
-              // 与首页主内容区左边缘（shelfWidth + 32）严格对齐
-              const SizedBox(width: MaoWorkbench.gap - MaoSpace.md),
               _TopNavStrip(
                 labels: labels,
                 index: index,
                 onSelect: onSelect,
               ),
               const Spacer(),
-              IconButton(
-                tooltip: '设置',
-                visualDensity: VisualDensity.compact,
-                icon: Icon(Icons.settings_outlined,
-                    size: 20, color: ac.textSecondary),
-                onPressed: onOpenSettings,
+              MaoPressScale(
+                scale: 0.94,
+                haptic: true,
+                child: IconButton(
+                  tooltip: '设置',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(Icons.settings_outlined,
+                      size: 20, color: ac.textSecondary),
+                  onPressed: onOpenSettings,
+                ),
               ),
             ],
           ),
@@ -170,46 +183,49 @@ class _TopNavStripState extends State<_TopNavStrip> {
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    final vernier = MaoMotion.effective(context, MaoMotion.vernier);
+    final vernier = MaoMotion.effective(context, const Duration(milliseconds: 240));
 
     return SizedBox(
       height: MaoWorkbench.topBarHeight,
-      child: Stack(
-        alignment: Alignment.centerLeft,
-        children: [
-          Row(
-            key: _rowKey,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < widget.labels.length; i++)
-                _TopNavItem(
-                  key: _itemKeys[i],
-                  label: widget.labels[i],
-                  selected: i == widget.index,
-                  showFallbackBar: _indicatorLeft == null,
-                  onTap: () => widget.onSelect(i),
-                ),
-            ],
-          ),
-          if (_indicatorLeft != null)
-            AnimatedPositioned(
-              duration: vernier,
-              curve: MaoMotion.vernierCurve,
-              left: _indicatorLeft!,
-              bottom: ac.isTelemetry ? 10 : 12,
-              width: _indicatorWidth,
-              height: ac.isTelemetry ? 5 : 2,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: ac.accent,
-                    shape:
-                        ac.isTelemetry ? BoxShape.circle : BoxShape.rectangle,
+      child: RepaintBoundary(
+        child: Stack(
+          alignment: Alignment.centerLeft,
+          children: [
+            Row(
+              key: _rowKey,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < widget.labels.length; i++)
+                  _TopNavItem(
+                    key: _itemKeys[i],
+                    label: widget.labels[i],
+                    selected: i == widget.index,
+                    showFallbackBar: _indicatorLeft == null,
+                    onTap: () => widget.onSelect(i),
+                  ),
+              ],
+            ),
+            if (_indicatorLeft != null)
+              AnimatedPositioned(
+                duration: vernier,
+                curve: MaoMotion.fluidOut,
+                left: _indicatorLeft!,
+                bottom: ac.isTelemetry ? 10 : 12,
+                width: _indicatorWidth,
+                height: ac.isTelemetry ? 5 : 2,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: ac.accent,
+                      shape: ac.isTelemetry
+                          ? BoxShape.circle
+                          : BoxShape.rectangle,
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -235,22 +251,36 @@ class _TopNavItem extends StatelessWidget {
     final family = Theme.of(context).textTheme.bodyMedium?.fontFamily;
     final btnRadius =
         ac.isTelemetry ? BorderRadius.circular(999) : MaoRadius.chipBorder;
-    return TextButton(
+    return MaoPressScale(
+      scale: 0.96,
+      haptic: true,
+      child: TextButton(
       onPressed: onTap,
       style: TextButton.styleFrom(
         foregroundColor: selected ? ac.textPrimary : ac.textSecondary,
         minimumSize: const Size(0, MaoWorkbench.topBarHeight),
         padding: const EdgeInsets.symmetric(horizontal: MaoSpace.md),
         shape: RoundedRectangleBorder(borderRadius: btnRadius),
-        overlayColor: ac.textPrimary.withOpacity(0.05),
+      ).copyWith(
+        overlayColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.focused)) {
+            return ac.accent.withOpacity(0.12);
+          }
+          if (states.contains(WidgetState.hovered)) {
+            return ac.textPrimary.withOpacity(0.045);
+          }
+          if (states.contains(WidgetState.pressed)) {
+            return ac.textPrimary.withOpacity(0.07);
+          }
+          return null;
+        }),
       ),
       child: Stack(
         alignment: Alignment.center,
         clipBehavior: Clip.none,
         children: [
-          AnimatedDefaultTextStyle(
-            duration: MaoMotion.effective(context, MaoMotion.stateChange),
-            curve: MaoMotion.standard,
+          Text(
+            label,
             style: MaoType.bodyStyle.copyWith(
               fontFamily: family,
               fontSize: 13.5,
@@ -258,7 +288,6 @@ class _TopNavItem extends StatelessWidget {
               color: selected ? ac.textPrimary : ac.textSecondary,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
             ),
-            child: Text(label),
           ),
           if (showFallbackBar && selected)
             Positioned(
@@ -274,6 +303,7 @@ class _TopNavItem extends StatelessWidget {
             ),
         ],
       ),
+    ),
     );
   }
 }

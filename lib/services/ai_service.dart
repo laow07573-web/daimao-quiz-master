@@ -377,6 +377,11 @@ class AIService {
     var count = 0;
     final cur = StringBuffer();
     for (final line in lines) {
+      if (_sharedOptionHeaderPattern.hasMatch(line)) {
+        cur.clear();
+        cur.writeln(line);
+        continue;
+      }
       if (_isQuestionBlockStart(line, cur.toString())) {
         count++;
         cur.clear();
@@ -407,6 +412,12 @@ class AIService {
     final cur = StringBuffer();
     (int, int)? activeSharedRange;
     var activeSharedHasSubQ = false;
+    var rangelessSharedSawOwnOption = false;
+    final chapterHeaderPattern = RegExp(
+      r'^\s*(?:第[一二三四五六七八九十百千万\d]+[章节篇部分卷]|'
+      r'[一二三四五六七八九十]+[、.．]\s*(?:单选|多选|判断|填空|名词|简答|问答|计算|配伍|病例|共用|综合|A\d|B\d))',
+    );
+    final ownOptionLinePattern = RegExp(r'^\s*[A-Ha-h][\.、．\)）]\s*\S');
     for (final line in lines) {
       final isSharedHeader = _sharedOptionHeaderPattern.hasMatch(line);
       if (isSharedHeader) {
@@ -416,7 +427,53 @@ class AIService {
         cur.writeln(line);
         activeSharedRange = _parseSharedOptionRange(line);
         activeSharedHasSubQ = false;
+        rangelessSharedSawOwnOption = false;
         continue;
+      }
+      final inRangelessShared = activeSharedRange == null &&
+          cur.isNotEmpty &&
+          _sharedOptionHeaderPattern.hasMatch(cur.toString().split('\n').first);
+      if (inRangelessShared) {
+        if (chapterHeaderPattern.hasMatch(line)) {
+          // 遇到新大题/章节标题：结束无区间共用选项块，且绝不落入 header 分支
+          final s = cur.toString().trim();
+          if (s.isNotEmpty) blocks.add(s);
+          cur.clear();
+          activeSharedHasSubQ = false;
+          rangelessSharedSawOwnOption = false;
+          cur.writeln(line);
+          continue;
+        } else if (isQuestionStart(line)) {
+          if (rangelessSharedSawOwnOption || cur.length >= maxChars) {
+            // 小题已自带独立选项或块已达上限：结束无区间块并开启新块
+            final s = cur.toString().trim();
+            if (s.isNotEmpty) blocks.add(s);
+            cur.clear();
+            activeSharedHasSubQ = false;
+            rangelessSharedSawOwnOption = false;
+            cur.writeln(line);
+            continue;
+          } else {
+            activeSharedHasSubQ = true;
+            cur.writeln(line);
+            continue;
+          }
+        } else if (cur.length >= maxChars * 2) {
+          // 极端超长安全兜底：避免无界膨胀，同时防止在普通 maxChars 处剥离答案/解析
+          final s = cur.toString().trim();
+          if (s.isNotEmpty) blocks.add(s);
+          cur.clear();
+          activeSharedHasSubQ = false;
+          rangelessSharedSawOwnOption = false;
+          cur.writeln(line);
+          continue;
+        } else {
+          if (activeSharedHasSubQ && ownOptionLinePattern.hasMatch(line)) {
+            rangelessSharedSawOwnOption = true;
+          }
+          cur.writeln(line);
+          continue;
+        }
       }
       if (activeSharedRange != null && isQuestionStart(line)) {
         final qNo = _extractLeadingQuestionNo(line);
@@ -430,23 +487,16 @@ class AIService {
         // 超出本组题号范围：结束配伍题原子块，照常开启新题块
         activeSharedRange = null;
         activeSharedHasSubQ = false;
-      } else if (activeSharedRange == null &&
-          cur.isNotEmpty &&
-          _sharedOptionHeaderPattern.hasMatch(cur.toString().split('\n').first) &&
-          isQuestionStart(line) &&
-          !activeSharedHasSubQ) {
-        // 未写明数字区间的「共用选项」：紧跟选项后的连续小题并入本块
-        cur.writeln(line);
-        continue;
       }
       if (_isQuestionBlockStart(line, cur.toString())) {
         activeSharedRange = null;
         activeSharedHasSubQ = false;
+        rangelessSharedSawOwnOption = false;
         final s = cur.toString().trim();
         if (s.isNotEmpty) blocks.add(s);
         cur.clear();
         cur.writeln(line);
-      } else if (cur.isEmpty) {
+      } else if (cur.isEmpty && blocks.isEmpty) {
         header.writeln(line); // 首题之前：文档标题/大题说明等上下文。不单独成块。
       } else {
         cur.writeln(line);
@@ -576,11 +626,61 @@ class AIService {
     final result = <String?>[];
     var searchFrom = 0;
     for (final chunk in chunks) {
-      // 在原始文本里找这个块的起始位置（取前50字做定位，避免过长）
-      final probe = chunk.length > 50 ? chunk.substring(0, 50) : chunk;
-      final pos = rawText.indexOf(probe, searchFrom);
+      // 优先选取本块中具有区分度的非标签、非短选项首行（跳过纯【题型】/共用选项头行及 "A. 是" 等高频短项），
+      // 定位完成后尽量将 searchFrom 推进至本块末尾行之后，避免下一块误命中本块内部短文本。
+      final nonEmptyLines = chunk
+          .split('\n')
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toList();
+      final boilerplateLine = RegExp(r'^【\s*题型\s*】');
+      final shortOptionLine = RegExp(r'^[A-Ha-h][\.、．\)）]\s*.{0,6}$');
+      var probeIdx = nonEmptyLines.indexWhere(
+        (l) =>
+            !boilerplateLine.hasMatch(l) &&
+            !_sharedOptionHeaderPattern.hasMatch(l) &&
+            !shortOptionLine.hasMatch(l),
+      );
+      if (probeIdx < 0) {
+        probeIdx = nonEmptyLines.indexWhere(
+          (l) =>
+              !boilerplateLine.hasMatch(l) &&
+              !_sharedOptionHeaderPattern.hasMatch(l),
+        );
+      }
+      if (probeIdx < 0 && nonEmptyLines.isNotEmpty) probeIdx = 0;
+      final probeLine =
+          probeIdx >= 0 ? nonEmptyLines[probeIdx] : chunk.trim();
+      final probe =
+          probeLine.length > 50 ? probeLine.substring(0, 50) : probeLine;
+      final pos = probe.isNotEmpty ? rawText.indexOf(probe, searchFrom) : -1;
       final chunkOffset = pos >= 0 ? pos : searchFrom;
-      if (pos >= 0) searchFrom = pos;
+      if (pos >= 0) {
+        var nextSearchFrom = pos + probe.length;
+        // 仅在 probeIdx 之后的非标签行里找 tailProbe，防止回落到块首【题型】行误跨章节
+        if (probeIdx >= 0 && probeIdx + 1 < nonEmptyLines.length) {
+          final tailCandidates = nonEmptyLines.sublist(probeIdx + 1);
+          final tailIdx = tailCandidates.lastIndexWhere(
+            (l) =>
+                !boilerplateLine.hasMatch(l) &&
+                !_sharedOptionHeaderPattern.hasMatch(l) &&
+                !shortOptionLine.hasMatch(l) &&
+                l.length >= 4,
+          );
+          if (tailIdx >= 0) {
+            final tailLine = tailCandidates[tailIdx];
+            final tailProbe =
+                tailLine.length > 50 ? tailLine.substring(0, 50) : tailLine;
+            if (tailProbe.isNotEmpty && tailProbe != probe) {
+              final tailPos = rawText.indexOf(tailProbe, nextSearchFrom);
+              if (tailPos >= 0) {
+                nextSearchFrom = tailPos + tailProbe.length;
+              }
+            }
+          }
+        }
+        searchFrom = nextSearchFrom;
+      }
 
       // 找 chunkOffset 之前最近的章节标题
       String? chapter;
@@ -835,17 +935,85 @@ class AIService {
     // 太短的块拆开只会把题号和题干撕开，没有救回价值。
     if (chunk.length < 40) return null;
     final mid = chunk.length ~/ 2;
-    var cut = -1;
     final boundary = RegExp(
-        r'\n(?=\s*(?:\d+[\.、．\)）]|第\s*\d+\s*题|[（\(]\s*\d+\s*[）\)]|【\s*第?\s*\d+\s*题\s*】|【\s*题型\s*】))');
+        r'\n(?=\s*(?:\d+[\.、．\)）]|第\s*\d+\s*题|[（\(]\s*\d+\s*[）\)]|【\s*第?\s*\d+\s*题\s*】|【\s*题型\s*】|'
+        r'[\[【（(]?\s*\d+\s*[-~～—至到]\s*\d+\s*题?\s*共用|'
+        r'(?:以下|下列|本组)?共用(?:备选)?(?:选项|答案|题干)))');
+    final chapterHeaderPattern = RegExp(
+      r'^\s*(?:第[一二三四五六七八九十百千万\d]+[章节篇部分卷]|'
+      r'[一二三四五六七八九十]+[、.．]\s*(?:单选|多选|判断|填空|名词|简答|问答|计算|配伍|病例|共用|综合|A\d|B\d))',
+    );
+    final ownOptionLinePattern = RegExp(r'^\s*[A-Ha-h][\.、．\)）]\s*\S');
+    // 标注每个位置是否处于配伍共用选项原子区间内，避免把共用选项和对应小题拆开；
+    // 上界止于新分组/新题行之前的 `\n` 之前（offset - 1），保证组间合法 `\n` 可被切分。
+    final protectedRanges = <(int, int)>[];
+    final lines = chunk.split('\n');
+    var offset = 0;
+    var activeStart = -1;
+    (int, int)? activeRange;
+    var activeSharedHasSubQ = false;
+    var rangelessSharedSawOwnOption = false;
+    for (final line in lines) {
+      final lineEnd = offset + line.length;
+      if (_sharedOptionHeaderPattern.hasMatch(line)) {
+        if (activeStart >= 0) {
+          protectedRanges.add((activeStart, offset > activeStart ? offset - 1 : activeStart));
+        }
+        activeStart = offset;
+        activeRange = _parseSharedOptionRange(line);
+        activeSharedHasSubQ = false;
+        rangelessSharedSawOwnOption = false;
+      } else if (activeStart >= 0 && activeRange == null && chapterHeaderPattern.hasMatch(line)) {
+        protectedRanges.add((activeStart, offset > activeStart ? offset - 1 : activeStart));
+        activeStart = -1;
+        activeSharedHasSubQ = false;
+        rangelessSharedSawOwnOption = false;
+      } else if (activeStart >= 0 && isQuestionStart(line)) {
+        if (activeRange != null) {
+          final qNo = _extractLeadingQuestionNo(line);
+          if (qNo == null || qNo < activeRange.$1 || qNo > activeRange.$2) {
+            protectedRanges.add((activeStart, offset > activeStart ? offset - 1 : activeStart));
+            activeStart = -1;
+            activeRange = null;
+            activeSharedHasSubQ = false;
+            rangelessSharedSawOwnOption = false;
+          } else {
+            activeSharedHasSubQ = true;
+          }
+        } else {
+          if (rangelessSharedSawOwnOption) {
+            protectedRanges.add((activeStart, offset > activeStart ? offset - 1 : activeStart));
+            activeStart = -1;
+            activeSharedHasSubQ = false;
+            rangelessSharedSawOwnOption = false;
+          } else {
+            activeSharedHasSubQ = true;
+          }
+        }
+      } else if (activeStart >= 0 &&
+          activeRange == null &&
+          activeSharedHasSubQ &&
+          ownOptionLinePattern.hasMatch(line)) {
+        rangelessSharedSawOwnOption = true;
+      }
+      offset = lineEnd + 1;
+    }
+    if (activeStart >= 0) protectedRanges.add((activeStart, chunk.length));
+    bool inProtected(int pos) =>
+        protectedRanges.any((r) => pos > r.$1 && pos < r.$2);
+
+    var cut = -1;
     for (final m in boundary.allMatches(chunk)) {
       if (m.start < chunk.length * 0.2) continue;
+      if (inProtected(m.start)) continue;
       cut = m.start;
       if (m.start >= mid) break;
     }
     if (cut < 0) {
       final nl = chunk.indexOf('\n', mid);
-      cut = nl >= 0 ? nl : mid;
+      final candidate = nl >= 0 ? nl : mid;
+      if (inProtected(candidate)) return null;
+      cut = candidate;
     }
     if (cut <= 0 || cut >= chunk.length - 1) return null;
     final a = chunk.substring(0, cut).trim();
@@ -863,6 +1031,42 @@ class AIService {
         (s.contains('maximum') && s.contains('token')) ||
         s.contains('too many tokens') ||
         (s.contains('exceed') && s.contains('token'));
+  }
+
+  /// 安全提取 OpenAI 兼容响应里的首个 choice 内容文本（避免 `choices: []` 抛 RangeError，
+  /// 并兼容 `content` 为文本块 `List` 的供应商）。
+  static String? _extractChoiceContent(dynamic data) {
+    if (data is! Map) return null;
+    final choices = data['choices'];
+    if (choices is! List || choices.isEmpty) return null;
+    final first = choices[0];
+    if (first is! Map) return null;
+    final msg = first['message'];
+    if (msg is! Map) return null;
+    final content = msg['content'];
+    if (content is String) return content;
+    if (content is List) {
+      final buf = StringBuffer();
+      for (final part in content) {
+        if (part is Map && part['text'] is String) {
+          buf.write(part['text']);
+        } else if (part is String) {
+          buf.write(part);
+        }
+      }
+      return buf.isEmpty ? null : buf.toString();
+    }
+    return null;
+  }
+
+  static String? _extractFinishReason(dynamic data) {
+    if (data is! Map) return null;
+    final choices = data['choices'];
+    if (choices is! List || choices.isEmpty) return null;
+    final first = choices[0];
+    if (first is! Map) return null;
+    final reason = first['finish_reason'];
+    return reason is String ? reason : null;
   }
 
   /// 单次解析一个文本块。失败返回带原因的错误串，不再静默吞掉。
@@ -948,8 +1152,7 @@ $chunk
         final decoded = utf8.decode(rawBytes, allowMalformed: true);
         logger.logUtf8Decode(rawBytes.length, decoded.length, decoded);
         final data = jsonDecode(decoded);
-        final content =
-            (data['choices']?[0]?['message']?['content'] as String?) ?? '';
+        final content = _extractChoiceContent(data) ?? '';
         // 空内容（null/空串/只剩 ``` 围栏）：多为服务端瞬时空响应（限流、
         // 余额临界、内容过滤）。此前空串会一路走到 jsonDecode('') 炸出
         // "Unexpected end of input"——用户看到的是一堆异常堆栈，完全看不懂
@@ -962,8 +1165,7 @@ $chunk
         // v1.32：输出撞 max_tokens 时 finish_reason=length。旧实现靠「抢修」
         // 只保住前部题目、却把整块当成功——实测 120 题文档因此只拿回 71 题。
         // 现在带 TOKEN_LIMIT 标记返回，让上层拆半重试（拆开后每块都短，能完整输出）。
-        final finishReason =
-            (data['choices']?[0]?['finish_reason'] as String?) ?? '';
+        final finishReason = _extractFinishReason(data) ?? '';
         if (finishReason == 'length') {
           Map<String, dynamic>? salvaged;
           try {
@@ -1050,11 +1252,12 @@ $chunk
     for (final raw in questionsList) {
       if (raw is! Map) continue;
       var title = _cleanTitle((raw['title'] ?? '').toString());
-      var opts = (raw['options'] as List?)
-              ?.map((o) => _cleanOptionText(o.toString()))
+      final rawOpts = (raw['options'] as List?)
+              ?.map((o) => o.toString().trim())
               .where((o) => o.isNotEmpty)
               .toList() ??
           [];
+      var opts = _cleanOptionList(rawOpts);
       // v1.30：PDF/扫描件常把选项并进题干，或模型干脆给空 options——
       // 先尝试从题干里把「A. …… B. ……」拆回选项，再判题型。
       // 不补这一步，带字母答案的选择题会被判成填空题（真机反馈）。
@@ -1065,11 +1268,22 @@ $chunk
           opts = inline.$2;
         }
       }
-      var answer = _normalizeChoiceAnswer(_cleanAnswerText(
-          (raw['correct_answer'] ?? '').toString()));
+      final rawAiType =
+          (raw['question_type'] ?? '').toString().trim().toLowerCase();
+      final isExplicitNonChoice = rawAiType == 'fill_blank' ||
+          rawAiType == 'calc' ||
+          rawAiType == 'cloze' ||
+          rawAiType == 'image_occlusion' ||
+          rawAiType == 'ming_jie' ||
+          rawAiType == 'jian_da' ||
+          rawAiType == 'jie_da';
+      var answer = _cleanAnswerText((raw['correct_answer'] ?? '').toString());
+      if (opts.isNotEmpty || !isExplicitNonChoice) {
+        answer = _normalizeChoiceAnswer(answer);
+      }
       // v1.32：无选项且答案是判断题写法（√/×/正确/错误/是/否）→ 归一成 对/错，
       // 否则 UI 只提交「对/错」、判分永远不相等。
-      if (opts.isEmpty) {
+      if (opts.isEmpty && !isExplicitNonChoice) {
         final tf = normalizeTrueFalseAnswer(answer);
         if (tf != null) answer = tf;
       }
@@ -1276,18 +1490,82 @@ $chunk
     return t.trim();
   }
 
+  /// 常见拉丁学名属名缩写白名单（如 E. coli / S. aureus），防止被误当选项字母剥除，
+  /// 同时不影响 "A. apple" / "B. decrease" / "C. mitosis" 等普通英文选项的正常剥离。
+  static final RegExp _knownLatinBinomial = RegExp(
+    r'^\s*[A-Z]\.\s*(?:coli|aureus|pylori|tuberculosis|aeruginosa|pneumoniae|'
+    r'subtilis|difficile|pallidum|gonorrhoeae|albicans|influenzae|enteritidis|'
+    r'typhi|cholerae|pestis|anthracis|botulinum|tetani|perfringens|diphtheriae|'
+    r'pertussis|meningitidis|epidermidis|faecalis|pyogenes|mutans|salivarius|'
+    r'trachomatis|burgdorferi|fragilis|melanogaster|elegans|cerevisiae|thaliana)\b',
+  );
+
+  static final RegExp _generalLatinBinomial =
+      RegExp(r'^\s*[A-Z]\.\s+[a-z][a-z\-]+\b');
+
+  static bool _matchesExpectedPrefix(String raw, int expectedIndex) {
+    if (expectedIndex < 0 || expectedIndex >= 26) return false;
+    final expected = String.fromCharCode(65 + expectedIndex);
+    return RegExp('^\\s*[（(]?\\s*$expected\\s*[）)]\\s*', caseSensitive: false)
+            .hasMatch(raw) ||
+        RegExp('^\\s*$expected\\s*[\\.．、\\)）]\\s*').hasMatch(raw);
+  }
+
+  /// 整组选项清洗：结合整组前缀一致性与已知拉丁双名守卫，
+  /// 既能完整剥离 "A. apple / B. decrease"，又能保护未加前缀选项列表里的任意拉丁学名。
+  static List<String> _cleanOptionList(List<String> rawOpts) {
+    var prefixedCount = 0;
+    for (var i = 0; i < rawOpts.length; i++) {
+      if (_matchesExpectedPrefix(rawOpts[i], i)) prefixedCount++;
+    }
+    final opts = <String>[];
+    for (var i = 0; i < rawOpts.length; i++) {
+      final raw = rawOpts[i];
+      if (prefixedCount == 1 &&
+          rawOpts.length >= 2 &&
+          _matchesExpectedPrefix(raw, i) &&
+          _generalLatinBinomial.hasMatch(raw)) {
+        opts.add(raw.trim());
+        continue;
+      }
+      final cleaned = _cleanOptionText(raw, expectedIndex: i);
+      if (cleaned.isNotEmpty) opts.add(cleaned);
+    }
+    return opts;
+  }
+
   /// 选项文本清洗：剥掉「A. / (A) / A、」这类标签，并在撞到 `【答案】/【解析】`
   /// 时截断（模型偶尔把块尾的答案行并进最后一个选项）。
   @visibleForTesting
-  static String cleanParsedOption(String raw) => _cleanOptionText(raw);
+  static String cleanParsedOption(String raw, {int? expectedIndex}) =>
+      _cleanOptionText(raw, expectedIndex: expectedIndex);
 
-  static String _cleanOptionText(String raw) {
+  static String _cleanOptionText(String raw, {int? expectedIndex}) {
     var t = raw.trim();
     if (t.isEmpty) return t;
     final cut = RegExp(r'【\s*(?:答案|正确答案|参考答案|解析)\s*】').firstMatch(t);
     if (cut != null && cut.start > 0) t = t.substring(0, cut.start).trim();
+    if (expectedIndex != null) {
+      if (expectedIndex >= 0 && expectedIndex < 26) {
+        final expected = String.fromCharCode(65 + expectedIndex);
+        t = t.replaceFirst(
+          RegExp('^\\s*[（(]?\\s*$expected\\s*[）)]\\s*', caseSensitive: false),
+          '',
+        );
+        if (!_knownLatinBinomial.hasMatch(t)) {
+          t = t.replaceFirst(
+            RegExp('^\\s*$expected\\s*[\\.．、\\)）]\\s*'),
+            '',
+          );
+        }
+      }
+      return t.trim();
+    }
     t = t.replaceFirst(RegExp(r'^\s*[（(]?\s*[A-Ha-h]\s*[）)]\s*'), '');
-    t = t.replaceFirst(RegExp(r'^\s*[A-H]\s*[\.．、]\s+'), '');
+    // 独立调用未传选项下标时，避免误剥拉丁学名属名缩写（如 "E. coli"、"S. aureus"）
+    if (!_generalLatinBinomial.hasMatch(t)) {
+      t = t.replaceFirst(RegExp(r'^\s*[A-H]\s*[\.．、]\s*'), '');
+    }
     return t.trim();
   }
 
@@ -1410,19 +1688,33 @@ $chunk
     int bankId,
     String now, {
     AIParseCancellationToken? cancelToken,
+    bool preservePermanentMarker = false,
   }) async {
     final r = await _parsePageImageWithRetry(jpeg, bankId, now,
         cancelToken: cancelToken);
-    // 与 parseQuestionsFromPageImages 同口径：内部哨兵标记不外泄给用户
+    // 与 parseQuestionsFromPageImages 同口径：默认剥离内部哨兵标记；
+    // 流式调用方可设 preservePermanentMarker: true 以便遇到 401/402/404 时立即熔断。
     var err = r.$2;
     if (err != null) {
       err = err
           .replaceAll(_tokenLimitMarker, '')
-          .replaceAll(_truncatedOutputMarker, '')
-          .replaceAll(_permanentMarker, '');
+          .replaceAll(_truncatedOutputMarker, '');
+      if (!preservePermanentMarker) {
+        err = err.replaceAll(_permanentMarker, '');
+      }
     }
     return (r.$1, err);
   }
+
+  /// 判断错误信息是否包含终态错误哨兵（供流式扫描 PDF 导入在首错时立即熔断）
+  static bool isPermanentErrorMarker(String? err) =>
+      err != null && err.contains(_permanentMarker);
+
+  /// 剥离内部错误标记供用户展示
+  static String stripInternalMarkers(String err) => err
+      .replaceAll(_tokenLimitMarker, '')
+      .replaceAll(_truncatedOutputMarker, '')
+      .replaceAll(_permanentMarker, '');
 
   /// 扫描页逐页视觉切题。错误聚合形如「第 N 页：…」，与文本切题的
   /// 「第 N 块」同口径；进度按页回调。
@@ -1533,16 +1825,14 @@ $chunk
 
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
-        final content =
-            (data['choices']?[0]?['message']?['content'] as String?) ?? '';
+        final content = _extractChoiceContent(data) ?? '';
         if (_isBlankContent(content)) {
           return (<Question>[], 'AI 返回了空响应（可能是限流或账户余额不足）');
         }
         _trackUsage(data);
         // v1.32：单页题目撞输出上限时 finish_reason=length——旧实现抢修后
         // 仍当成功，页尾题目静默丢失。带标记返回，让调用方计入失败页。
-        final finishReason =
-            (data['choices']?[0]?['finish_reason'] as String?) ?? '';
+        final finishReason = _extractFinishReason(data) ?? '';
         if (finishReason == 'length') {
           Map<String, dynamic>? salvaged;
           try {
@@ -1653,9 +1943,10 @@ $chunk
     for (var attempt = 0; attempt < 30; attempt++) {
       final idx = s.lastIndexOf('}', end - 1);
       if (idx <= 0) break;
-      end = idx + 1;
+      end = idx;
       // 去掉切点后的尾随逗号/空白（截在题目对象后的 ',' 处时）
-      var candidate = s.substring(0, end).replaceFirst(RegExp(r'[\s,]+$'), '');
+      var candidate =
+          s.substring(0, idx + 1).replaceFirst(RegExp(r'[\s,]+$'), '');
       try {
         final decoded = jsonDecode('$candidate]}');
         if (decoded is Map<String, dynamic>) return decoded;
@@ -1670,7 +1961,7 @@ $chunk
   String _detectType(Map q,
           {required String answer, required List<String> options}) =>
       inferQuestionType(
-        aiType: q['question_type']?.toString() ?? '',
+        aiType: (q['question_type']?.toString() ?? '').trim().toLowerCase(),
         answer: answer,
         options: options,
       );
@@ -1686,7 +1977,12 @@ $chunk
     required String answer,
     required List<String> options,
   }) {
-    if (aiType == 'ming_jie' || aiType == 'jian_da' || aiType == 'jie_da') {
+    if (aiType == 'ming_jie' ||
+        aiType == 'jian_da' ||
+        aiType == 'jie_da' ||
+        aiType == 'calc' ||
+        aiType == 'cloze' ||
+        aiType == 'image_occlusion') {
       return aiType;
     }
     final single = RegExp(r'^[A-H]$').hasMatch(answer);
@@ -2129,9 +2425,7 @@ $materialBlock【题目】${question.title}
       if (response.statusCode == 200) {
         final data =
             jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
-        final content =
-            (data['choices']?[0]?['message']?['content'] as String?)?.trim() ??
-                '';
+        final content = (_extractChoiceContent(data) ?? '').trim();
         _trackUsage(data);
         if (content.isEmpty) {
           return ('', '视觉模型未识别出有效作答内容，请确认图片清晰后重试');
@@ -2187,13 +2481,17 @@ $materialBlock【题目】${question.title}
           userAnswer: combined,
           bankSubject: bankSubject,
         ),
+        timeout: const Duration(seconds: 60),
       );
-      if (isAiError(feedback)) {
+      if (isAiError(feedback) || feedback.trim().isEmpty) {
+        final msg = feedback.trim().isEmpty
+            ? 'AI 未返回判分内容，请重试。'
+            : feedback;
         return MultimodalGradeResult(
           transcription: ocrText,
-          rawFeedback: feedback,
+          rawFeedback: msg,
           usedIndependentVision: true,
-          error: feedback,
+          error: msg,
         );
       }
       return MultimodalGradeResult(
@@ -2261,9 +2559,7 @@ $materialBlock【题目】${question.title}
       if (response.statusCode == 200) {
         final data =
             jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
-        final content =
-            (data['choices']?[0]?['message']?['content'] as String?)?.trim() ??
-                '';
+        final content = (_extractChoiceContent(data) ?? '').trim();
         _trackUsage(data);
         if (content.isEmpty) {
           return const MultimodalGradeResult(
@@ -2272,7 +2568,7 @@ $materialBlock【题目】${question.title}
         }
         final header = SubjectiveGrader.parseAiGradeHeader(content);
         final ocrMatch = RegExp(
-          r'\*{0,2}作答识别[：:]\*{0,2}\s*([\s\S]*?)(?=\n\*{0,2}(?:答对要点|遗漏|偏差|参考补充)|$)',
+          r'\*{0,2}作答识别\*{0,2}\s*[：:]\s*\*{0,2}\s*([\s\S]*?)(?=\n\*{0,2}(?:答对要点|遗漏|偏差|参考补充)|$)',
         ).firstMatch(content);
         final transcription = ocrMatch?.group(1)?.trim() ?? '';
         return MultimodalGradeResult(
@@ -2480,8 +2776,10 @@ $detail$marking
       final isFillOrEssay = !isChoice && !isTrueFalse;
 
       var suspicious_ = false;
-      // 选择题：答案字母不在选项范围内
-      if (isChoice && q.options.isNotEmpty) {
+      // 选择题：缺失选项或答案字母不在选项范围内
+      if (isChoice && q.options.isEmpty) {
+        suspicious_ = true;
+      } else if (isChoice && q.options.isNotEmpty) {
         final letters =
             ans.split(',').map((l) => l.trim().toUpperCase()).toList();
         final maxLetter =
@@ -2524,8 +2822,8 @@ $detail$marking
 
 $qList
 
-对每道有问题的题目，输出 JSON 数组（无问题则输出空数组 []）：
-[{"index": 题目编号, "issue": "问题描述（20字内）", "suggestion": "建议修改（50字内）"}]
+对每道有问题的题目，输出 JSON 对象（无问题则输出 {"issues": []}）：
+{"issues": [{"index": 题目编号, "issue": "问题描述（20字内）", "suggestion": "建议修改（50字内）"}]}
 只输出 JSON，不加任何其他文字。''';
 
       try {
@@ -2552,12 +2850,16 @@ $qList
         if (response.statusCode == 200) {
           final data = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
           _trackUsage(data);
-          final content =
-              data['choices']?[0]?['message']?['content'] as String? ?? '[]';
-          // AI 可能返回 {"issues": [...]} 或直接 [...]
+          final content = _extractChoiceContent(data) ?? '{"issues":[]}';
+          // AI 可能返回 {"issues": [...]} 或直接 [...]，并兼容 ```json 围栏
           dynamic parsed;
           try {
-            parsed = jsonDecode(content);
+            final stripped = _stripFence(content);
+            if (stripped.startsWith('[')) {
+              parsed = jsonDecode(stripped);
+            } else {
+              parsed = _extractJsonBody(stripped);
+            }
           } catch (_) {
             continue;
           }
@@ -2621,8 +2923,7 @@ ${question.options.isNotEmpty ? '选项：\n${question.optionsWithLabels.join('\
 
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
-        final content =
-            data['choices']?[0]?['message']?['content'] as String?;
+        final content = _extractChoiceContent(data);
         _trackUsage(data);
         final kp = _cleanTag(content ?? '');
         if (kp.isEmpty) return 'AI解析生成失败';
@@ -2675,8 +2976,7 @@ $statsText
       ).timeout(const Duration(seconds: 30));
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
-        final content =
-            data['choices']?[0]?['message']?['content'] as String?;
+        final content = _extractChoiceContent(data);
         _trackUsage(data);
         return content ?? '解析生成失败，请检查网络或 API 配置后重试。';
       }
@@ -2739,20 +3039,17 @@ $statsText
 
     final custom = _settings.customAnalysisPrompt.trim();
     if (custom.isNotEmpty) {
-      if (custom.contains('{{title}}') ||
-          custom.contains('{{options}}') ||
-          custom.contains('{{answer}}') ||
-          custom.contains('{{subject}}') ||
-          custom.contains('{{material}}')) {
-        return custom
-            .replaceAll('{{title}}', question.title)
-            .replaceAll('{{options}}', optionsText)
-            .replaceAll('{{answer}}', question.correctAnswer)
-            .replaceAll('{{subject}}', subject)
-            .replaceAll('{{material}}', materialText);
+      final substituted = custom
+          .replaceAll('{{title}}', question.title)
+          .replaceAll('{{options}}', optionsText)
+          .replaceAll('{{answer}}', question.correctAnswer)
+          .replaceAll('{{subject}}', subject)
+          .replaceAll('{{material}}', materialText);
+      if (custom.contains('{{title}}')) {
+        return substituted;
       }
       final buf = StringBuffer()
-        ..writeln(custom)
+        ..writeln(substituted)
         ..writeln()
         ..writeln('# 题目');
       if (subject.isNotEmpty) buf.writeln('学科：$subject');
@@ -2810,7 +3107,8 @@ $detail${marking.isNotEmpty ? '\n\n$marking' : ''}
 $styleGuide''';
   }
 
-  Future<String> _callAI(String userPrompt) async {
+  Future<String> _callAI(String userPrompt,
+      {Duration timeout = const Duration(seconds: 30)}) async {
     try {
       final response = await _client.post(
         ApiEndpoint.resolve(_settings.apiEndpoint),
@@ -2827,7 +3125,7 @@ $styleGuide''';
           'temperature': 0.3,
           'max_tokens': 4096,
         }),
-      ).timeout(const Duration(seconds: 30));
+      ).timeout(timeout);
 
       if (response.statusCode == 200) {
         final logger = DebugLogService.instance;
@@ -2836,7 +3134,7 @@ $styleGuide''';
         final decoded = utf8.decode(rawBytes, allowMalformed: true);
         logger.logUtf8Decode(rawBytes.length, decoded.length, decoded);
         final data = jsonDecode(decoded);
-        final content = data['choices']?[0]?['message']?['content'] as String?;
+        final content = _extractChoiceContent(data);
         logger.log('PIPE:DECODE', 'contentLen=${content?.length ?? 0}  hasChoices=${data['choices'] != null}');
         _trackUsage(data);
         return content ?? '解析生成失败，请检查网络或 API 配置后重试。';
@@ -2889,13 +3187,13 @@ $styleGuide''';
     return _cachedBalance;
   }
 
-  /// 估算剩余可刷题数
+  /// 估算剩余可刷题数（基于余额与单题估算成本 kAiCostPerQuestionYuan）
   int getEstimatedRemainingQuestions() {
     final balance = _cachedBalance;
-    if (balance == null || _totalTokensUsed == 0) return -1;
-    final avgPrice = (_totalTokensUsed / 1000000.0) * kAiCostPerQuestionYuan;
-    if (avgPrice <= 0) return -1;
-    return (balance / avgPrice).round();
+    if (balance == null || balance <= 0 || kAiCostPerQuestionYuan <= 0) {
+      return -1;
+    }
+    return (balance / kAiCostPerQuestionYuan).round();
   }
 
   /// 统一的请求头（v1.28）
@@ -2990,7 +3288,7 @@ $styleGuide''';
 
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
-        final content = data['choices']?[0]?['message']?['content'];
+        final content = _extractChoiceContent(data);
         // 200 且结构正确 → 连通；内容为空也视为成功（部分供应商 max_tokens=1 无内容）
         if (data['choices'] != null || content != null) {
           return (true, '连接成功，模型 ${_settings.model} 可用$normalizedNote');

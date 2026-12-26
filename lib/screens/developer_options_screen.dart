@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import '../widgets/kit/mj_kit.dart';
 import 'package:provider/provider.dart';
 import '../services/app_state.dart';
 import '../services/debug_log_service.dart';
@@ -60,7 +61,7 @@ class _DeveloperOptionsScreenState extends State<DeveloperOptionsScreen> {
   /// v1.0.2 对齐里程碑：模拟对话框（基于当前题库 / 确认到期 / 说明）
   /// v1.0.2：清除模拟数据（确认后执行，只清理模拟产生的数据）
   Future<void> _clearSimulated() async {
-    final sure = await showDialog<bool>(
+    final sure = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('清除模拟数据'),
@@ -91,7 +92,7 @@ class _DeveloperOptionsScreenState extends State<DeveloperOptionsScreen> {
     var days = 90;
     var randomWeakKp = false;
     var dueToday = false;
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
@@ -167,7 +168,7 @@ class _DeveloperOptionsScreenState extends State<DeveloperOptionsScreen> {
                   // 先取 Navigator（同步），避免 await 之后再用 ctx 触发跨异步告警
                   final rootNav = Navigator.of(ctx);
                   if (dueToday) {
-                    final sure = await showDialog<bool>(
+                    final sure = await showMaoDialog<bool>(
                       context: ctx,
                       builder: (c2) => AlertDialog(
                         title: const Text('确认操作'),

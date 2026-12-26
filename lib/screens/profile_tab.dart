@@ -119,7 +119,7 @@ class _ProfileTabState extends State<ProfileTab> {
       backgroundColor: ac.background,
       appBar: isWideLayout(context) ? null : AppBar(title: const Text('我的')),
       body: ResponsivePage(
-        maxWidth: MaoWorkbench.maxWidth,
+        maxWidth: isWideLayout(context) ? 1120 : 0,
         child: ListView(
           padding: EdgeInsets.symmetric(
             horizontal: workbenchPageGutter(context),

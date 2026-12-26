@@ -576,7 +576,7 @@ class _SubjectiveGradingPanelState extends State<SubjectiveGradingPanel> {
           if (exists) ...[
             const SizedBox(height: 6),
             GestureDetector(
-              onTap: () => showDialog<void>(
+              onTap: () => showMaoDialog<void>(
                 context: context,
                 builder: (ctx) => Dialog(
                   backgroundColor: Colors.black,

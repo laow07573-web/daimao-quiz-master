@@ -19,6 +19,11 @@ import 'package:flashcard_app/services/theme_service.dart';
 import 'package:flashcard_app/utils/app_constants.dart';
 import 'package:flashcard_app/widgets/kit/mj_kit.dart';
 
+class _ProfileNoDbAppState extends AppState {
+  @override
+  Future<int> getQuestionNoteCount() async => 0;
+}
+
 void main() {
   late Directory tmp;
 
@@ -410,7 +415,7 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(wrapHost(AppState(), const ProfileTab()));
+      await tester.pumpWidget(wrapHost(_ProfileNoDbAppState(), const ProfileTab()));
       await tester.pump();
 
       expect(find.text('关于'), findsNothing);

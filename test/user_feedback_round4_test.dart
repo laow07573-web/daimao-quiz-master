@@ -21,6 +21,11 @@ import 'package:flashcard_app/services/theme_service.dart';
 import 'package:flashcard_app/widgets/markdown_note_view.dart';
 import 'package:flashcard_app/widgets/quiz/question_note_drawer.dart';
 
+class _ProfileNoDbAppState extends AppState {
+  @override
+  Future<int> getQuestionNoteCount() async => 0;
+}
+
 void main() {
   late Directory tmp;
 
@@ -226,7 +231,11 @@ void main() {
         isArchivedQuestion: true,
       );
 
-      final files = ObsidianExportService.buildVaultFiles([rec], now: now);
+      final files = ObsidianExportService.buildVaultFiles(
+        [rec],
+        now: now,
+        allowedAttachmentRoot: tmp,
+      );
       expect(files.containsKey('猫卷笔记库/00-总览索引.md'), isTrue);
       expect(files.containsKey('猫卷笔记库/01-重点笔记（4-5星）.md'), isTrue);
       expect(files.containsKey('猫卷笔记库/内科学/_内科学索引.md'), isTrue);
@@ -246,6 +255,7 @@ void main() {
         [rec],
         targetDir: tmp,
         now: now,
+        allowedAttachmentRoot: tmp,
       );
       expect(File(zipPath).existsSync(), isTrue);
       final decoded = ZipDecoder().decodeBytes(File(zipPath).readAsBytesSync());
@@ -259,6 +269,7 @@ void main() {
         [rec],
         outDir,
         now: now,
+        allowedAttachmentRoot: tmp,
       );
       expect(File('$vaultRoot/00-总览索引.md').existsSync(), isTrue);
     });
@@ -476,7 +487,7 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(wrapHost(AppState(), const ProfileTab()));
+      await tester.pumpWidget(wrapHost(_ProfileNoDbAppState(), const ProfileTab()));
       await tester.pump();
 
       expect(find.text('我的笔记'), findsOneWidget);

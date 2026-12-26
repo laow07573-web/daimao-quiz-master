@@ -294,7 +294,18 @@ class PdfImportService {
             if (lane <= 1) {
               await run(i - from, enc.bytes);
             } else {
-              pending.add(run(i - from, enc.bytes));
+              // 立即挂接 error handler，避免前序任务抛错时在途任务变成 unhandled async error
+              Object? taskErr;
+              StackTrace? taskSt;
+              final task = run(i - from, enc.bytes).catchError((Object e, StackTrace st) {
+                taskErr = e;
+                taskSt = st;
+              });
+              pending.add(task.then((_) {
+                if (taskErr != null) {
+                  Error.throwWithStackTrace(taskErr!, taskSt ?? StackTrace.current);
+                }
+              }));
               if (pending.length >= lane) {
                 await pending.removeAt(0);
               }
@@ -418,9 +429,9 @@ class PdfImportService {
     );
     final tight = (
       left: math.max(pageBox.left, box.left),
-      top: math.min(pageBox.top, box.top),
+      top: math.min(gap.top, box.top),
       right: math.min(pageBox.right, box.right),
-      bottom: math.max(pageBox.bottom, box.bottom),
+      bottom: math.max(gap.bottom, box.bottom),
     );
     // 最小尺寸过滤：横线/装订线等噪声不入图
     if (boxWidth(tight) < 24 || boxHeight(tight) < 16) return null;
@@ -435,8 +446,14 @@ class PdfImportService {
     required int slot,
     required int expectedQuestion,
   }) async {
-    final fullWidth = math.max(1, (boxWidth(pageBox) * 2).round());
-    final fullHeight = math.max(1, (boxHeight(pageBox) * 2).round());
+    final maxDim = math.max(1.0, math.max(boxWidth(pageBox), boxHeight(pageBox)));
+    final figMaxDim = math.max(1.0, math.max(boxWidth(fig), boxHeight(fig)));
+    final scale = math.min(
+      2.0,
+      math.min(_maxImageEdge / figMaxDim, (_maxImageEdge * 2.5) / maxDim),
+    );
+    final fullWidth = math.max(1, (boxWidth(pageBox) * scale).round());
+    final fullHeight = math.max(1, (boxHeight(pageBox) * scale).round());
     final px = _clampPx(
         pdfBoxToPixels(fig, pageBox, fullWidth: fullWidth, fullHeight: fullHeight),
         fullWidth,

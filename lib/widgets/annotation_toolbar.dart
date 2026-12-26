@@ -1,6 +1,7 @@
 import '../utils/design_tokens.dart';
 import '../services/theme_service.dart';
 import 'package:flutter/material.dart';
+import 'kit/mj_kit.dart';
 
 import '../models/ink_annotation.dart';
 import 'annotation_controller.dart';
@@ -29,7 +30,7 @@ class AnnotationToolbar extends StatelessWidget {
   final bool shortcuts;
 
   Future<void> _confirmClear(BuildContext context, String label) async {
-    final ok = await showDialog<bool>(
+    final ok = await showMaoDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(label),
@@ -40,7 +41,7 @@ class AnnotationToolbar extends StatelessWidget {
         ],
       ),
     );
-    if (ok == true) controller.clearAll();
+    if (ok == true) controller.clearAll(userAction: true);
   }
 
   @override
@@ -109,6 +110,27 @@ class AnnotationToolbar extends StatelessWidget {
                   shortcut: shortcuts ? 'R' : null,
                   selected: controller.tool == AnnoTool.eraser,
                   onTap: () => controller.setTool(AnnoTool.eraser),
+                ),
+                // 撤销 / 重做（快捷键 Ctrl+Z / Ctrl+Y）
+                _ToolIcon(
+                  icon: Icons.undo,
+                  label: '撤销',
+                  shortcut: shortcuts ? 'Ctrl+Z' : null,
+                  color: controller.canUndo
+                      ? ac.textSecondary
+                      : ac.textTertiary.withOpacity(0.45),
+                  selected: false,
+                  onTap: controller.canUndo ? controller.undo : null,
+                ),
+                _ToolIcon(
+                  icon: Icons.redo,
+                  label: '重做',
+                  shortcut: shortcuts ? 'Ctrl+Y' : null,
+                  color: controller.canRedo
+                      ? ac.textSecondary
+                      : ac.textTertiary.withOpacity(0.45),
+                  selected: false,
+                  onTap: controller.canRedo ? controller.redo : null,
                 ),
                 // 选择/移动（REQ-010，仅持久批注；快捷键 S）
                 if (persistent) ...[
@@ -226,7 +248,7 @@ class _ToolIcon extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool selected;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final Color? color;
   final String? shortcut;
 
@@ -236,18 +258,19 @@ class _ToolIcon extends StatelessWidget {
     final effective = color ?? ac.textSecondary;
     return Tooltip(
       message: shortcut == null ? label : '$label ($shortcut)',
-      child: InkWell(
-        onTap: onTap,
+      child: Material(
+        // accentSoft 放外层 Material，避免遮挡 InkWell 的 hover 反馈
+        color: selected ? ac.accentSoft : Colors.transparent,
         borderRadius: MaoRadius.smallBorder,
-        child: Container(
-          padding: const EdgeInsets.symmetric(
-              horizontal: MaoSpace.xs, vertical: MaoSpace.xs - 3),
-          decoration: BoxDecoration(
-            // accentSoft 在暗色下才有足够对比（旧版 withOpacity(0.12) 几乎看不见）
-            color: selected ? ac.accentSoft : null,
-            borderRadius: MaoRadius.smallBorder,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: MaoRadius.smallBorder,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+                horizontal: MaoSpace.xs, vertical: MaoSpace.xs - 3),
+            child: Icon(icon, size: 19, color: selected ? ac.accent : effective),
           ),
-          child: Icon(icon, size: 19, color: selected ? ac.accent : effective),
         ),
       ),
     );

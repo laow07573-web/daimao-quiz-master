@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/question.dart';
 import '../../models/question_note.dart';
@@ -9,6 +10,7 @@ import '../../utils/cloze_parser.dart';
 import '../../utils/design_tokens.dart';
 import '../../utils/math_text_renderer.dart';
 import '../../utils/question_image_tokens.dart';
+import '../../utils/responsive.dart';
 import '../kit/mj_kit.dart';
 import '../markdown_note_view.dart';
 
@@ -43,10 +45,10 @@ Future<QuestionNoteResult?> showQuestionNoteDrawer({
 }) {
   return showGeneralDialog<QuestionNoteResult>(
     context: context,
-    barrierDismissible: true,
+    barrierDismissible: false,
     barrierLabel: '关闭题目笔记',
-    barrierColor: Colors.black54,
-    transitionDuration: MaoMotion.effective(context, MaoMotion.normal),
+    barrierColor: MaoScrim.modal,
+    transitionDuration: MaoMotion.effective(context, MaoMotion.sheetEnter),
     pageBuilder: (dialogCtx, _, __) {
       return _QuestionNoteSlidePanel(
         question: question,
@@ -62,19 +64,108 @@ Future<QuestionNoteResult?> showQuestionNoteDrawer({
         onSave: onSave,
       );
     },
-    transitionBuilder: (_, animation, __, child) {
-      final isReverse = animation.status == AnimationStatus.reverse;
-      final curve = isReverse ? Curves.easeInCubic : Curves.easeOutCubic;
-      final pos = animation.drive(
-        Tween<Offset>(begin: const Offset(1.0, 0.0), end: Offset.zero)
-            .chain(CurveTween(curve: curve)),
-      );
-      return SlideTransition(
-        position: pos,
+    transitionBuilder: (ctx, animation, __, child) {
+      final window = MaoMotion.effective(ctx, MaoMotion.sheetEnter);
+      if (window == Duration.zero) return child;
+      final exit = MaoMotion.effective(ctx, MaoMotion.sheetExit);
+      return _NoteDrawerSlideTransition(
+        animation: animation,
+        window: window,
+        exit: exit,
         child: child,
       );
     },
   );
+}
+
+class _NoteDrawerSlideTransition extends StatefulWidget {
+  const _NoteDrawerSlideTransition({
+    required this.animation,
+    required this.window,
+    required this.exit,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Duration window;
+  final Duration exit;
+  final Widget child;
+
+  @override
+  State<_NoteDrawerSlideTransition> createState() =>
+      _NoteDrawerSlideTransitionState();
+}
+
+class _NoteDrawerSlideTransitionState
+    extends State<_NoteDrawerSlideTransition> {
+  static final CurveTween _enterCurveTween =
+      CurveTween(curve: MaoMotion.fluidOut);
+
+  late bool _isReverse;
+  late Animation<Offset> _pos;
+
+  @override
+  void initState() {
+    super.initState();
+    _isReverse = widget.animation.status == AnimationStatus.reverse;
+    widget.animation.addStatusListener(_onStatus);
+    _rebuildAnim();
+  }
+
+  void _onStatus(AnimationStatus status) {
+    final next = status == AnimationStatus.reverse;
+    if (next == _isReverse || !mounted) return;
+    setState(() {
+      _isReverse = next;
+      _rebuildAnim();
+    });
+  }
+
+  void _rebuildAnim() {
+    final curveTween = _isReverse
+        ? CurveTween(
+            curve: MaoExitCurve(
+              window: widget.window,
+              motion: widget.exit,
+              curve: MaoMotion.exitCurve,
+            ),
+          )
+        : _enterCurveTween;
+    _pos = widget.animation.drive(
+      Tween<Offset>(begin: const Offset(1.0, 0.0), end: Offset.zero)
+          .chain(curveTween),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _NoteDrawerSlideTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final animChanged = oldWidget.animation != widget.animation;
+    if (animChanged) {
+      oldWidget.animation.removeStatusListener(_onStatus);
+      widget.animation.addStatusListener(_onStatus);
+      _isReverse = widget.animation.status == AnimationStatus.reverse;
+    }
+    if (animChanged ||
+        oldWidget.window != widget.window ||
+        oldWidget.exit != widget.exit) {
+      _rebuildAnim();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.animation.removeStatusListener(_onStatus);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SlideTransition(
+      position: _pos,
+      child: RepaintBoundary(child: widget.child),
+    );
+  }
 }
 
 class _QuestionNoteSlidePanel extends StatefulWidget {
@@ -201,15 +292,47 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
     setState(() {});
   }
 
+  Animation<double>? _routeAnim;
+  bool _focusScheduled = false;
+
+  void _onRouteAnimStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed &&
+        mounted &&
+        _mode == _NoteMode.edit &&
+        !_closing) {
+      _focusNode.requestFocus();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_focusScheduled) return;
+    _focusScheduled = true;
+    final anim = ModalRoute.of(context)?.animation;
+    if (anim != null && !anim.isCompleted) {
+      _routeAnim = anim;
+      anim.addStatusListener(_onRouteAnimStatus);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _mode == _NoteMode.edit && !_closing) {
+          _focusNode.requestFocus();
+        }
+      });
+    }
+  }
+
   @override
   void dispose() {
+    _routeAnim?.removeStatusListener(_onRouteAnimStatus);
     _focusNode.dispose();
     _controller.dispose();
     super.dispose();
   }
 
   Future<void> _saveAndClose() async {
-    if (_saving) return;
+    if (_saving || _closing) return;
+    _closing = true;
     final text = _controller.text.trim();
     final stars = text.isEmpty ? 0 : _stars;
     setState(() => _saving = true);
@@ -222,6 +345,7 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
         );
       }
     } catch (e) {
+      _closing = false;
       if (!mounted) return;
       setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -229,6 +353,8 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
       );
     }
   }
+
+  bool _closing = false;
 
   Future<void> _autoSaveIfDirty() async {
     if (_saved || _saving) return;
@@ -239,6 +365,34 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
     }
     _saved = true;
     await widget.onSave(text, stars);
+  }
+
+  Future<void> _closeWithAutoSave() async {
+    if (_closing || _saving) return;
+    _closing = true;
+    final wasSavedBefore = _saved;
+    try {
+      await _autoSaveIfDirty();
+    } catch (e) {
+      _saved = false;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('自动保存笔记失败：$e')),
+        );
+      }
+      _closing = false;
+      return;
+    }
+    if (!mounted) return;
+    final text = _controller.text.trim();
+    final stars = text.isEmpty ? 0 : _stars;
+    if (!wasSavedBefore && _saved) {
+      Navigator.of(context).pop(
+        QuestionNoteResult(content: text, stars: stars),
+      );
+    } else {
+      Navigator.of(context).pop();
+    }
   }
 
   /// 将完整原题 Markdown 块一键插入光标处，便于划重点批注。
@@ -833,25 +987,57 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
     final size = MediaQuery.sizeOf(context);
-    final panelWidth = math.min(size.width * 0.9, 460.0);
+    final panelWidth =
+        math.min(size.width * 0.9, isWideLayout(context) ? 540.0 : 460.0);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    return PopScope(
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) _autoSaveIfDirty();
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): _closeWithAutoSave,
+        const SingleActivator(LogicalKeyboardKey.keyS, control: true):
+            _closeWithAutoSave,
+        const SingleActivator(LogicalKeyboardKey.keyB, control: true): () =>
+            _wrapSelection('**', '**', '加粗'),
+        const SingleActivator(LogicalKeyboardKey.keyI, control: true): () =>
+            _wrapSelection('*', '*', '斜体'),
+        const SingleActivator(LogicalKeyboardKey.keyH,
+            control: true, shift: true): () =>
+            _wrapSelection('==', '==', '高亮'),
+        const SingleActivator(LogicalKeyboardKey.keyP, control: true): () =>
+            setState(() => _mode =
+                _mode == _NoteMode.edit ? _NoteMode.preview : _NoteMode.edit),
       },
-      child: Align(
-        alignment: Alignment.centerRight,
-        child: Material(
-          color: ac.surface,
-          elevation: 16,
-          child: SizedBox(
-            width: panelWidth,
-            height: size.height,
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _closeWithAutoSave();
+        },
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: _closeWithAutoSave,
+                child: const SizedBox.expand(),
+              ),
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: ac.surface,
+                  border: Border(
+                    left: BorderSide(color: ac.border, width: MaoLine.width),
+                  ),
+                ),
+                child: Material(
+                  color: Colors.transparent,
+                  elevation: 0,
+                  child: SizedBox(
+                width: panelWidth,
+                height: size.height,
             child: SafeArea(
-              child: AnimatedPadding(
-                duration: MaoMotion.effective(context, MaoMotion.tap),
-                curve: Curves.easeOut,
+              child: Padding(
                 padding: EdgeInsets.only(bottom: bottomInset),
                 child: LayoutBuilder(
                   builder: (context, avail) {
@@ -929,7 +1115,6 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
                             ? TextField(
                                 controller: _controller,
                                 focusNode: _focusNode,
-                                autofocus: true,
                                 maxLines: null,
                                 expands: true,
                                 textAlignVertical: TextAlignVertical.top,
@@ -1061,7 +1246,11 @@ class _QuestionNoteSlidePanelState extends State<_QuestionNoteSlidePanel> {
               ),
             ),
           ),
-        ),
+          ),
+          ),
+          ),
+        ],
+      ),
       ),
     );
   }

@@ -17,12 +17,16 @@ class PenChannel {
   static double? _lastPressure;
   static int _lastMs = 0;
   static int _sampleCount = 0;
+  static bool _eraserActive = false;
 
   /// 收到的样本总数（调试用）。
   static int get sampleCount => _sampleCount;
 
   /// 最近一次收到的笔压，没有或太旧则为 null。
   static double? get lastPressure => _lastPressure;
+
+  /// 原生侧报告当前手写笔是否处于橡皮/倒置端。
+  static bool get isEraserActive => _eraserActive;
 
   /// 注册回调；必须在 Flutter 绑定初始化之后调用（runApp 之后即可）。
   static void install() {
@@ -39,6 +43,12 @@ class PenChannel {
           debugPrint('[Pen] pressure=${value.toStringAsFixed(2)} '
               '(n=$_sampleCount)');
         }
+      } else if (call.method == 'penUp') {
+        _lastPressure = null;
+        _lastMs = 0;
+        _eraserActive = false;
+      } else if (call.method == 'eraser' && call.arguments is bool) {
+        _eraserActive = call.arguments as bool;
       }
       return null;
     });
@@ -58,5 +68,6 @@ class PenChannel {
     _lastPressure = null;
     _lastMs = 0;
     _sampleCount = 0;
+    _eraserActive = false;
   }
 }

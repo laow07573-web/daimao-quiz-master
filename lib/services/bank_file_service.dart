@@ -190,11 +190,46 @@ class BankFileService {
           .where((e) => e.isNotEmpty)
           .toList();
     }
-    // 逐项剥选项前缀（"A. xxx" → "xxx"；首个无前缀、后续带前缀的情况也处理）
-    options = options
-        .map((o) => o.replaceFirst(RegExp(r'^[A-Z][\.、．]\s*'), '').trim())
-        .where((o) => o.isNotEmpty)
-        .toList();
+    // 逐项剥选项前缀：结合整组前缀一致性与已知拉丁学名双名守卫，
+    // 既正常剥离 "A. apple / B. decrease"，也防止误剥 "E. coli" / "S. aureus" 等拉丁学名。
+    final knownLatinBinomial = RegExp(
+      r'^\s*[A-Z]\.\s*(?:coli|aureus|pylori|tuberculosis|aeruginosa|pneumoniae|'
+      r'subtilis|difficile|pallidum|gonorrhoeae|albicans|influenzae|enteritidis|'
+      r'typhi|cholerae|pestis|anthracis|botulinum|tetani|perfringens|diphtheriae|'
+      r'pertussis|meningitidis|epidermidis|faecalis|pyogenes|mutans|salivarius|'
+      r'trachomatis|burgdorferi|fragilis|melanogaster|elegans|cerevisiae|thaliana)\b',
+    );
+    final generalLatinBinomial = RegExp(r'^\s*[A-Z]\.\s+[a-z][a-z\-]+\b');
+    var prefixedCount = 0;
+    for (var i = 0; i < options.length; i++) {
+      final expected = i < 26 ? String.fromCharCode(65 + i) : null;
+      if (expected != null &&
+          RegExp('^\\s*$expected[\\.、．\\)）]\\s*').hasMatch(options[i])) {
+        prefixedCount++;
+      }
+    }
+    final strippedOptions = <String>[];
+    for (var i = 0; i < options.length; i++) {
+      final o = options[i];
+      final expected = i < 26 ? String.fromCharCode(65 + i) : null;
+      if (expected != null) {
+        final match = RegExp('^\\s*$expected[\\.、．\\)）]\\s*').firstMatch(o);
+        if (match != null) {
+          final isLoneLatin = prefixedCount == 1 &&
+              options.length >= 2 &&
+              generalLatinBinomial.hasMatch(o);
+          if (knownLatinBinomial.hasMatch(o) || isLoneLatin) {
+            strippedOptions.add(o);
+            continue;
+          }
+          final cleaned = o.substring(match.end).trim();
+          if (cleaned.isNotEmpty) strippedOptions.add(cleaned);
+          continue;
+        }
+      }
+      strippedOptions.add(o);
+    }
+    options = strippedOptions;
 
     final rawAnswer =
         (_first(m, ['correct_answer', 'answer', 'correctAnswer', '答案']) ?? '')
@@ -206,7 +241,11 @@ class BankFileService {
     String? declaredType;
     if (typeRaw.contains('multi') || typeRaw.contains('多选')) {
       declaredType = 'multi_choice';
-    } else if (typeRaw.contains('true') || typeRaw.contains('判断')) {
+    } else if (typeRaw.contains('single') || typeRaw.contains('单选')) {
+      declaredType = 'single_choice';
+    } else if (typeRaw.contains('true') ||
+        typeRaw.contains('判断') ||
+        typeRaw.contains('是非')) {
       declaredType = 'true_false';
     } else if (typeRaw.contains('occlusion') ||
         typeRaw.contains('图遮') ||
@@ -223,11 +262,15 @@ class BankFileService {
       declaredType = 'cloze';
     } else if (typeRaw.contains('fill') || typeRaw.contains('填空')) {
       declaredType = 'fill_blank';
-    } else if (typeRaw.contains('ming') || typeRaw.contains('名解')) {
+    } else if (typeRaw.contains('ming') ||
+        typeRaw.contains('名解') ||
+        typeRaw.contains('名词')) {
       declaredType = 'ming_jie';
     } else if (typeRaw.contains('jian') || typeRaw.contains('简答')) {
       declaredType = 'jian_da';
-    } else if (typeRaw.contains('jie') || typeRaw.contains('问答')) {
+    } else if (typeRaw.contains('jie') ||
+        typeRaw.contains('问答') ||
+        typeRaw.contains('解答')) {
       declaredType = 'jie_da';
     }
 
@@ -237,10 +280,28 @@ class BankFileService {
     final titleStr = title.toString().trim();
     final hasCloze = ClozeParser.hasClozeSyntax(titleStr);
     final choiceAnswer = _normalizeChoiceAnswer(rawAnswer);
+    final isTrueFalseText = const {
+      '对',
+      '错',
+      '正确',
+      '错误',
+      '是',
+      '否',
+      'true',
+      'false',
+      't',
+      'f',
+      '√',
+      '×',
+      '✓',
+      '✗',
+    }.contains(rawAnswer.toLowerCase());
     final questionType = declaredType ??
         (hasCloze
             ? 'cloze'
-            : (choiceAnswer.contains(',') ? 'multi_choice' : 'single_choice'));
+            : (options.isEmpty
+                ? (isTrueFalseText ? 'true_false' : 'fill_blank')
+                : (choiceAnswer.contains(',') ? 'multi_choice' : 'single_choice')));
     final isChoice =
         questionType == 'single_choice' || questionType == 'multi_choice';
     var correctAnswer = isChoice ? choiceAnswer : rawAnswer;

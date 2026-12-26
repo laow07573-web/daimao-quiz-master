@@ -3,6 +3,8 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <algorithm>
+
 #include "resource.h"
 
 namespace {
@@ -14,6 +16,15 @@ namespace {
 /// See: https://docs.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
 #endif
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
@@ -128,17 +139,36 @@ bool Win32Window::Create(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  const POINT primary_point = {0, 0};
+  HMONITOR monitor =
+      MonitorFromPoint(primary_point, MONITOR_DEFAULTTOPRIMARY);
+  UINT dpi = monitor ? FlutterDesktopGetDpiForMonitor(monitor) : 96;
   double scale_factor = dpi / 96.0;
 
+  int win_w = Scale(size.width, scale_factor);
+  int win_h = Scale(size.height, scale_factor);
+  int win_x = Scale(origin.x, scale_factor);
+  int win_y = Scale(origin.y, scale_factor);
+
+  MONITORINFO mi = {};
+  mi.cbSize = sizeof(mi);
+  if (monitor && GetMonitorInfo(monitor, &mi)) {
+    const int work_w = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+    const int work_h = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+    const int margin = Scale(24, scale_factor);
+    const int max_w = std::max(1, work_w - margin);
+    const int max_h = std::max(1, work_h - margin);
+    const int min_w = std::min(Scale(680, scale_factor), work_w);
+    const int min_h = std::min(Scale(520, scale_factor), work_h);
+    win_w = std::clamp(win_w, min_w, max_w);
+    win_h = std::clamp(win_h, min_h, max_h);
+    win_x = static_cast<int>(mi.rcWork.left) + (work_w - win_w) / 2;
+    win_y = static_cast<int>(mi.rcWork.top) + (work_h - win_h) / 2;
+  }
+
   HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
-      nullptr, nullptr, GetModuleHandle(nullptr), this);
+      window_class, title.c_str(), WS_OVERLAPPEDWINDOW, win_x, win_y, win_w,
+      win_h, nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
     return false;
@@ -207,14 +237,31 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
 
+    case WM_ERASEBKGND:
+      if (bg_brush_ != nullptr) {
+        RECT rect = {};
+        GetClientRect(hwnd, &rect);
+        FillRect(reinterpret_cast<HDC>(wparam), &rect, bg_brush_);
+        return 1;
+      }
+      break;
+
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;
 
+    case WM_SETTINGCHANGE:
+      if (!custom_theme_applied_) {
+        UpdateTheme(hwnd);
+      }
+      break;
+
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-      UpdateTheme(hwnd);
+      if (!custom_theme_applied_) {
+        UpdateTheme(hwnd);
+      }
       return 0;
 
     // v1.0.3 window adaptivity: enforce a minimum window size so the layout
@@ -237,6 +284,11 @@ Win32Window::MessageHandler(HWND hwnd,
 
 void Win32Window::Destroy() {
   OnDestroy();
+
+  if (bg_brush_ != nullptr) {
+    DeleteObject(bg_brush_);
+    bg_brush_ = nullptr;
+  }
 
   if (window_handle_) {
     DestroyWindow(window_handle_);
@@ -284,6 +336,28 @@ bool Win32Window::OnCreate() {
 
 void Win32Window::OnDestroy() {
   // No-op; provided for subclasses.
+}
+
+void Win32Window::ApplyWindowTheme(bool is_dark, COLORREF caption_color,
+                                   COLORREF text_color, COLORREF border_color,
+                                   COLORREF bg_color) {
+  if (!window_handle_) {
+    return;
+  }
+  BOOL dark = is_dark ? TRUE : FALSE;
+  DwmSetWindowAttribute(window_handle_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                        sizeof(dark));
+  DwmSetWindowAttribute(window_handle_, DWMWA_CAPTION_COLOR, &caption_color,
+                        sizeof(caption_color));
+  DwmSetWindowAttribute(window_handle_, DWMWA_TEXT_COLOR, &text_color,
+                        sizeof(text_color));
+  DwmSetWindowAttribute(window_handle_, DWMWA_BORDER_COLOR, &border_color,
+                        sizeof(border_color));
+  if (bg_brush_ != nullptr) {
+    DeleteObject(bg_brush_);
+  }
+  bg_brush_ = CreateSolidBrush(bg_color);
+  custom_theme_applied_ = true;
 }
 
 void Win32Window::UpdateTheme(HWND const window) {

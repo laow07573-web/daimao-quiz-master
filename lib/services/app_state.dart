@@ -280,6 +280,9 @@ class AppState extends ChangeNotifier {
   // 设置
   AppSettings _settings = AppSettings();
   AppSettings get settings => _settings;
+  int _settingsReloadRevision = 0;
+  int get settingsReloadRevision => _settingsReloadRevision;
+  Future<void> _seqProgressChain = Future<void>.value();
 
   // 题库
   List<QuestionBank> _banks = [];
@@ -802,13 +805,14 @@ class AppState extends ChangeNotifier {
         // v1.32：3 页并行（渲染仍串行），页图按编号归位，题目顺序不受影响。
         final byPage = <int, List<Question>>{};
         final pageErrors = <int, String>{};
+        var hitPermanentError = false;
         final now = DateTime.now().toIso8601String();
         await PdfImportService.forEachScannedPage(
           file.path,
           startPage: startPage,
           endPage: endPage,
           parallel: 3,
-          isCancelled: () => cancelToken.isCancelled,
+          isCancelled: () => cancelToken.isCancelled || hitPermanentError,
           onProgress: (d, t) {
             if (cancelToken.isCancelled) return;
             _importStatus = '扫描版 PDF：视觉切题 ($d/$t 页)';
@@ -819,11 +823,21 @@ class AppState extends ChangeNotifier {
             notifyListeners();
           },
           onPage: (i, t, jpeg) async {
-            if (cancelToken.isCancelled) return;
-            final r = await _aiService!
-                .parseOnePageImage(jpeg, 0, now, cancelToken: cancelToken);
+            if (cancelToken.isCancelled || hitPermanentError) return;
+            final r = await _aiService!.parseOnePageImage(
+              jpeg,
+              0,
+              now,
+              cancelToken: cancelToken,
+              preservePermanentMarker: true,
+            );
             byPage[i] = r.$1;
-            if (r.$2 != null) pageErrors[i] = r.$2!;
+            if (r.$2 != null) {
+              if (AIService.isPermanentErrorMarker(r.$2)) {
+                hitPermanentError = true;
+              }
+              pageErrors[i] = AIService.stripInternalMarkers(r.$2!);
+            }
           },
         );
         if (cancelToken.isCancelled) {
@@ -1101,13 +1115,21 @@ class AppState extends ChangeNotifier {
     if (_aiService == null) _initAIService();
   }
 
+  void cancelInFlightAiStreams() {
+    _cancelAnalysisStream();
+    for (final qid in _subjectiveGradeSubs.keys.toList()) {
+      _subjectiveGradeGen[qid] = (_subjectiveGradeGen[qid] ?? 0) + 1;
+      _subjectiveGradeSubs[qid]?.cancel();
+    }
+    _subjectiveGradeSubs.clear();
+    _deferredGradingGen++;
+  }
+
   void _initAIService() {
     // v1.0.2 设计审查修复：重建前关闭旧实例的 http.Client，
     // 避免每次保存设置/启动都泄漏一个 socket 连接。
-    // 流式改造补充：先取消在途的流（含主观题后台精批）——旧 client 被 close 时
-    // 进行中的流会抛异常，不取消的话「保存设置」会把正在显示的解析打崩。
-    _cancelAnalysisStream();
-    clearSubjectiveGrades();
+    // 仅取消在途 AI 流（不清空活跃会话的 FSRS 基线、跳过记录与待判分多模态队列）。
+    cancelInFlightAiStreams();
     _aiService?.dispose();
     _aiService = AIService(_settings, client: _aiClientOverride);
   }
@@ -1115,10 +1137,28 @@ class AppState extends ChangeNotifier {
   AIService? get aiService => _aiService;
 
   /// F2 导入校对：对预览题目做 AI 质检，返回 [{index, issue, suggestion}]
-  /// index 为 previewQuestions 的 0 起下标。
-  Future<List<Map<String, dynamic>>> proofreadPreviewQuestions() async {
+  /// index 为 previewQuestions 的 0 起下标（支持排除待删除题并保留原始下标）。
+  Future<List<Map<String, dynamic>>> proofreadPreviewQuestions({
+    Set<int> excludedIndices = const {},
+  }) async {
     if (_aiService == null || _previewQuestions.isEmpty) return [];
-    return _aiService!.proofreadQuestions(_previewQuestions);
+    final origIndices = <int>[];
+    final subset = <Question>[];
+    for (var i = 0; i < _previewQuestions.length; i++) {
+      if (excludedIndices.contains(i)) continue;
+      origIndices.add(i);
+      subset.add(_previewQuestions[i]);
+    }
+    if (subset.isEmpty) return [];
+    final raw = await _aiService!.proofreadQuestions(subset);
+    return raw.map((item) {
+      final mapped = Map<String, dynamic>.from(item);
+      final localIdx = (mapped['index'] as num?)?.toInt();
+      if (localIdx != null && localIdx >= 0 && localIdx < origIndices.length) {
+        mapped['index'] = origIndices[localIdx];
+      }
+      return mapped;
+    }).toList();
   }
 
   /// F2：把校对后的修改应用回预览（AI 建议由用户手动改，这里只留口）。
@@ -1198,6 +1238,10 @@ class AppState extends ChangeNotifier {
     final visionApiEndpoint =
         await _db.getSetting('vision_api_endpoint') ?? '';
     final visionModel = await _db.getSetting('vision_model') ?? '';
+    final autoAdvanceOnCorrect =
+        (await _db.getSetting('auto_advance_on_correct') ?? '1') != '0';
+    final autoShowLocalAnalysis =
+        (await _db.getSetting('auto_show_local_analysis') ?? '0') == '1';
     var visionApiKey = await SecureKeyStorage.readVisionApiKey();
     if (visionApiKey == null || visionApiKey.isEmpty) {
       final storedVisionKey = await _db.getSetting('vision_api_key') ?? '';
@@ -1231,6 +1275,8 @@ class AppState extends ChangeNotifier {
       visionApiEndpoint: visionApiEndpoint,
       visionApiKey: visionApiKey,
       visionModel: visionModel,
+      autoAdvanceOnCorrect: autoAdvanceOnCorrect,
+      autoShowLocalAnalysis: autoShowLocalAnalysis,
     );
     // v1.0.2 新增设置
     _vacationModeEnabled =
@@ -1247,6 +1293,7 @@ class AppState extends ChangeNotifier {
         ? QuizOrderMode.original
         : QuizOrderMode.smart;
     _initAIService();
+    _settingsReloadRevision++;
     notifyListeners();
   }
 
@@ -1585,6 +1632,7 @@ class AppState extends ChangeNotifier {
     List<QuestionImage>? images,
     bool resetRecords = false,
   }) async {
+    if (original.id == null) return;
     final keep = images ?? original.images;
     final deletedSlots = original.images.map((i) => i.position).toSet()
       ..removeAll(keep.map((i) => i.position).toSet());
@@ -1607,7 +1655,10 @@ class AppState extends ChangeNotifier {
         original.id!, cleaned.title, answer, nextType,
         options: cleaned.options, analysis: cleaned.analysis);
     await _db.replaceQuestionImages(original.id!, keep);
-    if (resetRecords) await _db.resetQuestionRecords(original.id!);
+    if (resetRecords) {
+      await _db.resetQuestionRecords(original.id!);
+      await clearActiveSessionStateForQuestion(original.id!);
+    }
     final updatedQuestion = Question(
       id: original.id,
       bankId: original.bankId,
@@ -2009,12 +2060,16 @@ class AppState extends ChangeNotifier {
     return _db.getQuestionTypeCountsByBanks(_selectedBankIds.toList());
   }
 
-  Future<void> startQuiz({
+  Future<bool> startQuiz({
     bool persistSession = true,
     QuizOrderMode? orderMode,
     Set<String>? questionTypes,
+    List<int>? bankIds,
   }) async {
-    if (_selectedBankIds.isEmpty) return;
+    final targetBankIds = (bankIds != null && bankIds.isNotEmpty)
+        ? bankIds
+        : _selectedBankIds.toList();
+    if (targetBankIds.isEmpty) return false;
 
     // v1.0.2 设计审查修复：skipFSRS 复位收口到会话生命周期
     // （startQuiz/abortSession/endSession），不再依赖 QuizScreen.dispose 的
@@ -2024,8 +2079,8 @@ class AppState extends ChangeNotifier {
     final effectiveOrder =
         orderMode ?? (_noShuffle ? QuizOrderMode.original : _quizOrderMode);
     await _quizService.startQuiz(
-      bankIds: _selectedBankIds.toList(),
-      mode: _selectedBankIds.length > 1 ? 'mixed' : 'single',
+      bankIds: targetBankIds,
+      mode: targetBankIds.length > 1 ? 'mixed' : 'single',
       questionCount: _selectedQuestionCount,
       noShuffle: effectiveOrder == QuizOrderMode.original,
       orderMode: effectiveOrder,
@@ -2052,9 +2107,12 @@ class AppState extends ChangeNotifier {
     _sequentialOrdinals = null;
     if (_quizQuestions.isEmpty) {
       _clearActiveQuizMemory();
+      notifyListeners();
+      return false;
     }
 
     notifyListeners();
+    return true;
   }
 
   void _clearActiveQuizMemory() {
@@ -2267,14 +2325,22 @@ class AppState extends ChangeNotifier {
   }
 
   /// 上次停在第几题（题号，1 起）；无记录返回 null。
-  /// 优先用「停下的位置」，没有才回落到上次区间的起点。
+  /// 优先用按题库隔离的「停下的位置」，兼容旧版单题库结构，没有才回落到上次区间的起点。
   Future<int?> getSequentialResumePoint(int bankId) async {
     final raw = await _db.getSetting(_sequentialProgressKey);
     if (raw != null && raw.isNotEmpty) {
       try {
         final m = jsonDecode(raw);
-        if (m is Map && m['bankId'] == bankId && m['ordinal'] is int) {
-          return m['ordinal'] as int;
+        if (m is Map) {
+          final banks = m['banks'];
+          if (banks is Map) {
+            final entry = banks['$bankId'];
+            if (entry is Map && entry['ordinal'] is int) {
+              return entry['ordinal'] as int;
+            }
+          } else if (m['bankId'] == bankId && m['ordinal'] is int) {
+            return m['ordinal'] as int;
+          }
         }
       } catch (_) {
         // 数据坏了就当没有，别让「继续」按钮挡住刷题
@@ -2285,13 +2351,8 @@ class AppState extends ChangeNotifier {
     return history.first.from;
   }
 
-  /// 记录当前进度（仅循序渐进会话）。不 await：这是给下次进页面的提示，
-  /// 写失败也不该打断刷题节奏。
+  /// 记录当前进度（仅循序渐进会话），按 bankId 独立保存，避免切换题库覆盖旧进度。
   void _saveSequentialProgress() {
-    // 代码审查修复：原来只凭 _sequentialBankId/_sequentialFrom 判断，而这两个
-    // 字段在会话结束后从不清理 —— 之后随便再刷一场（换题库也算），都会按
-    // 「旧题库的 from + 当前题号」覆盖掉正确的进度，设置页的「从上次继续」
-    // 就会跳到错误题号。会话模式不是 sequential 时一律不写。
     if (_currentSession?.mode != 'sequential') return;
     final bankId = _sequentialBankId;
     final from = _sequentialFrom;
@@ -2303,14 +2364,31 @@ class AppState extends ChangeNotifier {
         : (from + _currentQuestionIndex);
     final to = _sequentialTo ?? ordinal;
     final clamped = ordinal > to ? to : ordinal;
-    unawaited(_db.setSetting(
-      _sequentialProgressKey,
-      jsonEncode({
-        'bankId': bankId,
-        'ordinal': clamped,
-        'at': DateTime.now().toIso8601String(),
-      }),
-    ));
+    final nowIso = DateTime.now().toIso8601String();
+    _seqProgressChain = _seqProgressChain.catchError((_) {}).then((_) async {
+      try {
+        final existingRaw = await _db.getSetting(_sequentialProgressKey);
+        final banks = <String, dynamic>{};
+        if (existingRaw != null && existingRaw.isNotEmpty) {
+          final decoded = jsonDecode(existingRaw);
+          if (decoded is Map) {
+            if (decoded['banks'] is Map) {
+              banks.addAll(Map<String, dynamic>.from(decoded['banks'] as Map));
+            } else if (decoded['bankId'] is int && decoded['ordinal'] is int) {
+              banks['${decoded['bankId']}'] = {
+                'ordinal': decoded['ordinal'],
+                'at': decoded['at'] ?? nowIso,
+              };
+            }
+          }
+        }
+        banks['$bankId'] = {'ordinal': clamped, 'at': nowIso};
+        await _db.setSetting(
+          _sequentialProgressKey,
+          jsonEncode({'banks': banks}),
+        );
+      } catch (_) {}
+    });
   }
 
   Future<void> _recordSequentialRange(int bankId, int from, int to) async {
@@ -2585,6 +2663,11 @@ class AppState extends ChangeNotifier {
     final idx = _currentQuestionIndex;
     if (idx < 0 || idx >= _quizQuestions.length) return;
     if (idx < _answerHistory.length && _answerHistory[idx] != null) return;
+    final qid = _quizQuestions[idx].id;
+    if (qid != null) {
+      _pendingMultimodalByQid.remove(qid);
+      _multimodalByQid.remove(qid);
+    }
     _skippedIndices.add(idx);
     notifyListeners();
   }
@@ -2592,9 +2675,15 @@ class AppState extends ChangeNotifier {
   // 本轮多模态作答上下文与结算统一判分队列
   final Map<int, PendingMultimodalSubmission> _pendingMultimodalByQid = {};
   final Map<int, MultimodalAnswerContext> _multimodalByQid = {};
+  final Set<int> _overridingMultimodalQids = {};
   bool _deferredGradingActive = false;
   int _deferredGradingDone = 0;
   int _deferredGradingTotal = 0;
+  int _deferredGradingGen = 0;
+  QuizSession? _activeSummarySession;
+
+  bool isOverridingMultimodal(int questionId) =>
+      _overridingMultimodalQids.contains(questionId);
 
   MultimodalAnswerContext? multimodalContextFor(int? questionId) =>
       questionId == null ? null : _multimodalByQid[questionId];
@@ -2657,10 +2746,11 @@ class AppState extends ChangeNotifier {
     required Uint8List imageBytes,
     required String imagePath,
     String typedAnswer = '',
+    int? questionIndex,
   }) async {
     final qid = question.id;
     if (qid == null) return;
-    _skippedIndices.remove(_currentQuestionIndex);
+    _skippedIndices.remove(questionIndex ?? _currentQuestionIndex);
     if (_aiService == null || !_settings.isVisionConfigured) {
       final err = _settings.useIndependentVisionModel
           ? '请先在「设置 → AI 接口」配置视觉模型 API Key 与模型名。'
@@ -2749,128 +2839,216 @@ class AppState extends ChangeNotifier {
     if (_pendingMultimodalByQid.isEmpty) return baseSession;
     final items = _pendingMultimodalByQid.values.toList()
       ..sort((a, b) => a.questionIndex.compareTo(b.questionIndex));
+    final myGen = ++_deferredGradingGen;
+    _activeSummarySession = baseSession;
     _deferredGradingActive = true;
     _deferredGradingDone = 0;
     _deferredGradingTotal = items.length;
-    var session = baseSession;
     notifyListeners();
 
-    for (final item in items) {
-      final qid = item.question.id!;
-      _pendingMultimodalByQid.remove(qid);
+    try {
+      for (final item in items) {
+        if (_disposed || myGen != _deferredGradingGen) break;
+        final qid = item.question.id!;
+        _pendingMultimodalByQid.remove(qid);
 
-      if (_aiService == null || !_settings.isVisionConfigured) {
-        final err = _settings.useIndependentVisionModel
-            ? '未配置独立视觉模型，请在结算页手动评分或前往设置配置。'
-            : '未配置 AI API Key，请在结算页手动评分或前往设置配置。';
+        if (_aiService == null || !_settings.isVisionConfigured) {
+          final err = _settings.useIndependentVisionModel
+              ? '未配置独立视觉模型，请在结算页手动评分或前往设置配置。'
+              : '未配置 AI API Key，请在结算页手动评分或前往设置配置。';
+          _multimodalByQid[qid] = MultimodalAnswerContext(
+            questionId: qid,
+            question: item.question,
+            imagePath: item.imagePath,
+            typedAnswer: item.typedAnswer,
+            isDeferred: true,
+            loading: false,
+            error: err,
+          );
+          _deferredGradingDone++;
+          notifyListeners();
+          continue;
+        }
+
         _multimodalByQid[qid] = MultimodalAnswerContext(
           questionId: qid,
           question: item.question,
           imagePath: item.imagePath,
           typedAnswer: item.typedAnswer,
           isDeferred: true,
-          loading: false,
-          error: err,
+          loading: true,
+          stage: _settings.useIndependentVisionModel ? '视觉模型识图中…' : '多模态判分中…',
         );
-        _deferredGradingDone++;
         notifyListeners();
-        continue;
-      }
 
-      _multimodalByQid[qid] = MultimodalAnswerContext(
-        questionId: qid,
-        question: item.question,
-        imagePath: item.imagePath,
-        typedAnswer: item.typedAnswer,
-        isDeferred: true,
-        loading: true,
-        stage: _settings.useIndependentVisionModel ? '视觉模型识图中…' : '多模态判分中…',
-      );
-      notifyListeners();
+        final res = await _aiService!.gradeMultimodalAnswer(
+          question: item.question,
+          imageBytes: item.imageBytes,
+          typedAnswer: item.typedAnswer,
+          bankSubject: _subjectForQuestion(item.question),
+          onStage: (stage) {
+            if (_disposed || myGen != _deferredGradingGen) return;
+            final cur = _multimodalByQid[qid];
+            if (cur != null) {
+              _multimodalByQid[qid] = cur.copyWith(stage: stage);
+              notifyListeners();
+            }
+          },
+        );
 
-      final res = await _aiService!.gradeMultimodalAnswer(
-        question: item.question,
-        imageBytes: item.imageBytes,
-        typedAnswer: item.typedAnswer,
-        bankSubject: _subjectForQuestion(item.question),
-        onStage: (stage) {
-          if (_disposed) return;
-          final cur = _multimodalByQid[qid];
-          if (cur != null) {
-            _multimodalByQid[qid] = cur.copyWith(stage: stage);
-            notifyListeners();
+        if (_disposed || myGen != _deferredGradingGen) break;
+
+        // 若 AI 判分飞行期间用户已在结算页手动改判或正在改判中，保留用户判分结果，仅补全展示文本。
+        final latestCtx = _multimodalByQid[qid];
+        if ((latestCtx != null && latestCtx.committedRating != null) ||
+            _overridingMultimodalQids.contains(qid)) {
+          if (latestCtx != null) {
+            _multimodalByQid[qid] = latestCtx.copyWith(
+              transcription:
+                  res.transcription.isNotEmpty ? res.transcription : null,
+              gradeFeedback:
+                  res.rawFeedback.isNotEmpty ? res.rawFeedback : null,
+              header: res.header,
+              loading: false,
+              stage: res.error == null ? '判分完成' : '',
+              error: res.error,
+              clearError: res.error == null,
+            );
           }
-        },
-      );
+          _deferredGradingDone++;
+          onProgress?.call(_activeSummarySession ?? baseSession);
+          notifyListeners();
+          continue;
+        }
 
-      final ctx = MultimodalAnswerContext(
-        questionId: qid,
-        question: item.question,
-        imagePath: item.imagePath,
-        typedAnswer: item.typedAnswer,
-        transcription: res.transcription,
-        gradeFeedback: res.rawFeedback,
-        header: res.header,
-        isDeferred: true,
-        loading: false,
-        stage: res.error == null ? '判分完成' : '',
-        error: res.error,
-      );
-
-      if (res.header != null && res.error == null) {
-        final passed = res.header!.passed;
-        final rating = res.header!.suggestedRating;
-        final record = AnswerRecord(
-          sessionId: session.id,
+        final ctx = MultimodalAnswerContext(
           questionId: qid,
-          userAnswer: ctx.displayAnswer,
-          isCorrect: passed,
-          answeredAt: DateTime.now().toIso8601String(),
+          question: item.question,
+          imagePath: item.imagePath,
+          typedAnswer: item.typedAnswer,
+          transcription: res.transcription,
+          gradeFeedback: res.rawFeedback,
+          header: res.header,
+          isDeferred: true,
+          loading: false,
+          stage: res.error == null ? '判分完成' : '',
+          error: res.error,
         );
-        final recId = await _db.insertAnswerRecord(record);
-        if (!passed) {
-          await _db.addToErrorBook(qid);
+
+        if (res.header != null && res.error == null) {
+          final locked = _overridingMultimodalQids.add(qid);
+          final midCtx = _multimodalByQid[qid];
+          if (!locked || (midCtx != null && midCtx.committedRating != null)) {
+            if (locked) _overridingMultimodalQids.remove(qid);
+            if (midCtx != null) {
+              _multimodalByQid[qid] = midCtx.copyWith(
+                transcription:
+                    res.transcription.isNotEmpty ? res.transcription : null,
+                gradeFeedback:
+                    res.rawFeedback.isNotEmpty ? res.rawFeedback : null,
+                header: res.header,
+                loading: false,
+                stage: '判分完成',
+                clearError: true,
+              );
+            }
+            _deferredGradingDone++;
+            onProgress?.call(_activeSummarySession ?? baseSession);
+            notifyListeners();
+            continue;
+          }
+          try {
+            final passed = res.header!.passed;
+            final rating = res.header!.suggestedRating;
+            final session = _activeSummarySession ?? baseSession;
+            // 防止「重新作答 → 暂存多模态判分」在同一会话内插入重复作答记录
+            final existing = session.id != null
+                ? await _db.getAnswerRecordBySessionQuestion(session.id!, qid)
+                : null;
+            int recId;
+            var correctDelta = 0;
+            var wrongDelta = 0;
+            if (existing != null && existing.id != null) {
+              recId = existing.id!;
+              await _db.updateAnswerRecordAnswer(
+                recId,
+                ctx.displayAnswer,
+                passed,
+                DateTime.now(),
+              );
+              if (existing.isCorrect != passed) {
+                correctDelta = passed ? 1 : -1;
+                wrongDelta = passed ? -1 : 1;
+              }
+            } else {
+              final record = AnswerRecord(
+                sessionId: session.id,
+                questionId: qid,
+                userAnswer: ctx.displayAnswer,
+                isCorrect: passed,
+                answeredAt: DateTime.now().toIso8601String(),
+              );
+              recId = await _db.insertAnswerRecord(record);
+              correctDelta = passed ? 1 : 0;
+              wrongDelta = passed ? 0 : 1;
+            }
+            if (_disposed || myGen != _deferredGradingGen) break;
+            // 注意：error_book 表代表「手动收藏」，不再在自动判分失败时静默写入收藏
+            await _applyFsrsRating(qid, rating);
+            final curSession = _activeSummarySession ?? session;
+            final nextCorrect = (curSession.correctCount + correctDelta)
+                .clamp(0, QuizService.maxSessionCount);
+            final nextWrong = (curSession.wrongCount + wrongDelta)
+                .clamp(0, QuizService.maxSessionCount);
+            final nextSession = QuizSession(
+              id: curSession.id,
+              bankIds: curSession.bankIds,
+              mode: curSession.mode,
+              totalQuestions:
+                  curSession.totalQuestions >= (nextCorrect + nextWrong)
+                      ? curSession.totalQuestions
+                      : nextCorrect + nextWrong,
+              correctCount: nextCorrect,
+              wrongCount: nextWrong,
+              startTime: curSession.startTime,
+              endTime: curSession.endTime,
+              durationSeconds: curSession.durationSeconds,
+              source: curSession.source,
+            );
+            _activeSummarySession = nextSession;
+            if (nextSession.id != null) {
+              await _db.updateSession(nextSession);
+            }
+            if (_disposed || myGen != _deferredGradingGen) break;
+            _multimodalByQid[qid] = ctx.copyWith(
+              committedRating: rating,
+              committedIsCorrect: passed,
+              answerRecordId: recId,
+            );
+          } finally {
+            _overridingMultimodalQids.remove(qid);
+          }
+        } else {
+          _multimodalByQid[qid] = ctx;
         }
-        await _applyFsrsRating(qid, rating);
-        session = QuizSession(
-          id: session.id,
-          bankIds: session.bankIds,
-          mode: session.mode,
-          totalQuestions:
-              session.totalQuestions > (session.correctCount + session.wrongCount)
-                  ? session.totalQuestions
-                  : session.correctCount + session.wrongCount + 1,
-          correctCount: session.correctCount + (passed ? 1 : 0),
-          wrongCount: session.wrongCount + (passed ? 0 : 1),
-          startTime: session.startTime,
-          endTime: session.endTime,
-          durationSeconds: session.durationSeconds,
-          source: session.source,
-        );
-        if (session.id != null) {
-          await _db.updateSession(session);
-        }
-        _multimodalByQid[qid] = ctx.copyWith(
-          committedRating: rating,
-          committedIsCorrect: passed,
-          answerRecordId: recId,
-        );
-      } else {
-        _multimodalByQid[qid] = ctx;
+
+        _deferredGradingDone++;
+        onProgress?.call(_activeSummarySession ?? baseSession);
+        notifyListeners();
       }
-
-      _deferredGradingDone++;
-      onProgress?.call(session);
-      notifyListeners();
+    } finally {
+      if (myGen == _deferredGradingGen) {
+        _deferredGradingActive = false;
+        if (!_disposed) {
+          await bumpStatsRevision();
+          notifyListeners();
+        }
+      }
     }
-
-    _deferredGradingActive = false;
-    await bumpStatsRevision();
-    notifyListeners();
-    return session;
+    return _activeSummarySession ?? baseSession;
   }
 
-  /// 在结算页手动改判/补判某道多模态题（幂等更新 FSRS、错题本与会话统计）。
+  /// 在结算页手动改判/补判某道多模态题（幂等更新 FSRS、错题本与会话统计，防并发双击重复写库）。
   Future<QuizSession> overrideDeferredMultimodalRating(
     QuizSession currentSession,
     Question question,
@@ -2879,73 +3057,124 @@ class AppState extends ChangeNotifier {
   ) async {
     final qid = question.id;
     final ctx = qid == null ? null : _multimodalByQid[qid];
-    if (qid == null || ctx == null) return currentSession;
-    if (ctx.committedRating == rating) return currentSession;
-
-    final prevCorrect = ctx.committedIsCorrect;
-    var session = currentSession;
-    int? recordId = ctx.answerRecordId;
-
-    if (recordId == null) {
-      recordId = await _db.insertAnswerRecord(AnswerRecord(
-        sessionId: session.id,
-        questionId: qid,
-        userAnswer: ctx.displayAnswer,
-        isCorrect: isCorrect,
-        answeredAt: DateTime.now().toIso8601String(),
-      ));
-      session = QuizSession(
-        id: session.id,
-        bankIds: session.bankIds,
-        mode: session.mode,
-        totalQuestions:
-            session.totalQuestions > (session.correctCount + session.wrongCount)
-                ? session.totalQuestions
-                : session.correctCount + session.wrongCount + 1,
-        correctCount: session.correctCount + (isCorrect ? 1 : 0),
-        wrongCount: session.wrongCount + (isCorrect ? 0 : 1),
-        startTime: session.startTime,
-        endTime: session.endTime,
-        durationSeconds: session.durationSeconds,
-        source: session.source,
-      );
-      if (session.id != null) await _db.updateSession(session);
-    } else if (prevCorrect != isCorrect) {
-      await _db.updateAnswerRecordAnswer(
-        recordId,
-        ctx.displayAnswer,
-        isCorrect,
-        DateTime.now(),
-      );
-      session = QuizSession(
-        id: session.id,
-        bankIds: session.bankIds,
-        mode: session.mode,
-        totalQuestions: session.totalQuestions,
-        correctCount: (session.correctCount + (isCorrect ? 1 : -1))
-            .clamp(0, QuizService.maxSessionCount),
-        wrongCount: (session.wrongCount + (isCorrect ? -1 : 1))
-            .clamp(0, QuizService.maxSessionCount),
-        startTime: session.startTime,
-        endTime: session.endTime,
-        durationSeconds: session.durationSeconds,
-        source: session.source,
-      );
-      if (session.id != null) await _db.updateSession(session);
+    if (qid == null || ctx == null) return _activeSummarySession ?? currentSession;
+    if (ctx.committedRating == rating) return _activeSummarySession ?? currentSession;
+    if (!_overridingMultimodalQids.add(qid)) {
+      return _activeSummarySession ?? currentSession;
     }
-
-    if (!isCorrect) {
-      await _db.addToErrorBook(qid);
-    }
-    await _applyFsrsRating(qid, rating);
-    _multimodalByQid[qid] = ctx.copyWith(
-      committedRating: rating,
-      committedIsCorrect: isCorrect,
-      answerRecordId: recordId,
-    );
-    await bumpStatsRevision();
+    final myGen = _deferredGradingGen;
     notifyListeners();
-    return session;
+    try {
+      final prevCorrect = ctx.committedIsCorrect;
+      var session = _activeSummarySession ?? currentSession;
+      int? recordId = ctx.answerRecordId;
+      AnswerRecord? existingRec;
+      if (recordId == null && session.id != null) {
+        existingRec =
+            await _db.getAnswerRecordBySessionQuestion(session.id!, qid);
+        if (_disposed || myGen != _deferredGradingGen) {
+          return _activeSummarySession ?? currentSession;
+        }
+        recordId = existingRec?.id;
+      }
+
+      if (recordId == null) {
+        recordId = await _db.insertAnswerRecord(AnswerRecord(
+          sessionId: session.id,
+          questionId: qid,
+          userAnswer: ctx.displayAnswer,
+          isCorrect: isCorrect,
+          answeredAt: DateTime.now().toIso8601String(),
+        ));
+        if (_disposed || myGen != _deferredGradingGen) {
+          return _activeSummarySession ?? currentSession;
+        }
+        session = _activeSummarySession ?? currentSession;
+        session = QuizSession(
+          id: session.id,
+          bankIds: session.bankIds,
+          mode: session.mode,
+          totalQuestions:
+              session.totalQuestions > (session.correctCount + session.wrongCount)
+                  ? session.totalQuestions
+                  : session.correctCount + session.wrongCount + 1,
+          correctCount: session.correctCount + (isCorrect ? 1 : 0),
+          wrongCount: session.wrongCount + (isCorrect ? 0 : 1),
+          startTime: session.startTime,
+          endTime: session.endTime,
+          durationSeconds: session.durationSeconds,
+          source: session.source,
+        );
+        _activeSummarySession = session;
+        if (session.id != null) await _db.updateSession(session);
+        if (_disposed || myGen != _deferredGradingGen) {
+          return _activeSummarySession ?? currentSession;
+        }
+      } else {
+        final priorCorrect =
+            existingRec != null ? existingRec.isCorrect : prevCorrect;
+        if (priorCorrect != isCorrect) {
+          await _db.updateAnswerRecordAnswer(
+            recordId,
+            ctx.displayAnswer,
+            isCorrect,
+            DateTime.now(),
+          );
+          if (_disposed || myGen != _deferredGradingGen) {
+            return _activeSummarySession ?? currentSession;
+          }
+          if (priorCorrect != null) {
+            session = _activeSummarySession ?? currentSession;
+            session = QuizSession(
+              id: session.id,
+              bankIds: session.bankIds,
+              mode: session.mode,
+              totalQuestions: session.totalQuestions,
+              correctCount: (session.correctCount + (isCorrect ? 1 : -1))
+                  .clamp(0, QuizService.maxSessionCount),
+              wrongCount: (session.wrongCount + (isCorrect ? -1 : 1))
+                  .clamp(0, QuizService.maxSessionCount),
+              startTime: session.startTime,
+              endTime: session.endTime,
+              durationSeconds: session.durationSeconds,
+              source: session.source,
+            );
+            _activeSummarySession = session;
+            if (session.id != null) await _db.updateSession(session);
+            if (_disposed || myGen != _deferredGradingGen) {
+              return _activeSummarySession ?? currentSession;
+            }
+          }
+        } else if (existingRec != null &&
+            existingRec.userAnswer != ctx.displayAnswer) {
+          await _db.updateAnswerRecordAnswer(
+            recordId,
+            ctx.displayAnswer,
+            isCorrect,
+            DateTime.now(),
+          );
+          if (_disposed || myGen != _deferredGradingGen) {
+            return _activeSummarySession ?? currentSession;
+          }
+        }
+      }
+
+      // 注意：error_book 表代表「手动收藏」，改判不污染收藏列表
+      await _applyFsrsRating(qid, rating);
+      if (_disposed || myGen != _deferredGradingGen) {
+        return _activeSummarySession ?? currentSession;
+      }
+      _multimodalByQid[qid] = ctx.copyWith(
+        committedRating: rating,
+        committedIsCorrect: isCorrect,
+        answerRecordId: recordId,
+      );
+      await bumpStatsRevision();
+      return session;
+    } finally {
+      _overridingMultimodalQids.remove(qid);
+      if (!_disposed) notifyListeners();
+    }
   }
 
   Future<void> _applyFsrsRating(int questionId, int rating) async {
@@ -2976,15 +3205,49 @@ class AppState extends ChangeNotifier {
     _skippedIndices.clear();
     _pendingMultimodalByQid.clear();
     _multimodalByQid.clear();
+    _overridingMultimodalQids.clear();
+    _deferredGradingGen++;
     _deferredGradingActive = false;
     _deferredGradingDone = 0;
     _deferredGradingTotal = 0;
+    _activeSummarySession = null;
+  }
+
+  /// 编辑题目并勾选「重置该题记录」后，同步清理活跃会话里该题的缓存记录与 FSRS 基线，
+  /// 避免后续误触发旧基线重判而复活已删除的 FSRS 卡片。
+  Future<void> clearActiveSessionStateForQuestion(int questionId) async {
+    _fsrsBaselineByQid.remove(questionId);
+    _committedRatingByQid.remove(questionId);
+    _resumedAnsweredQids.remove(questionId);
+    _pendingMultimodalByQid.remove(questionId);
+    _multimodalByQid.remove(questionId);
+    _subjectiveGradeSubs.remove(questionId)?.cancel();
+    _subjectiveGrades.remove(questionId);
+    for (var i = 0; i < _quizQuestions.length; i++) {
+      if (_quizQuestions[i].id == questionId) {
+        if (i < _answerHistory.length) _answerHistory[i] = null;
+        _skippedIndices.remove(i);
+      }
+    }
+    if (currentQuestion?.id == questionId) {
+      _lastAnswerRecord = null;
+      _currentFsrsCard = null;
+      _currentQuestionStats = await _quizService.getQuestionStats(questionId);
+    }
+    notifyListeners();
   }
 
   /// v1.0.2 设计审查修复：进入「重新作答」只清 UI 展示状态。
   /// 保留 _answerHistory 记录 → 再提交时 hasPrev 为 true，走 resubmitAnswer
   /// 更新路径（不新增记录、不双计会话统计）；此前置 null 会走新增路径
   void resetCurrentAnswer() {
+    final qid = currentQuestion?.id;
+    if (qid != null) {
+      _pendingMultimodalByQid.remove(qid);
+      _multimodalByQid.remove(qid);
+      _subjectiveGradeSubs.remove(qid)?.cancel();
+      _subjectiveGrades.remove(qid);
+    }
     _lastAnswerRecord = null;
     _clearQuestionContext();
     _currentAnalysis = null;
@@ -3270,18 +3533,23 @@ class AppState extends ChangeNotifier {
     final q = currentQuestion;
     if (q?.id != null) {
       final qid = q!.id!;
-      _quizService.getQuestionStats(qid).then((stats) {
-        if (!_disposed && _quizService.currentQuestion?.id == qid) {
+      Future.wait<Object?>([
+        _quizService.getQuestionStats(qid).then<Object?>((v) => v).catchError((_) => null),
+        _db.getFSRSCard(qid).then<Object?>((v) => v).catchError((_) => null),
+      ]).then((results) {
+        if (_disposed || _quizService.currentQuestion?.id != qid) return;
+        final stats = results[0] as Map<String, int>?;
+        final card = results[1] as FSRSCardState?;
+        var changed = false;
+        if (stats != null) {
           _currentQuestionStats = stats;
-          notifyListeners();
+          changed = true;
         }
-      }).catchError((_) {});
-      // v1.0.2 FSRS 可见化：切题异步读复习卡（竞态守卫）
-      _db.getFSRSCard(qid).then((card) {
-        if (!_disposed && _quizService.currentQuestion?.id == qid) {
+        if (card != _currentFsrsCard) {
           _currentFsrsCard = card;
-          notifyListeners();
+          changed = true;
         }
+        if (changed) notifyListeners();
       }).catchError((_) {});
     }
   }
@@ -3307,7 +3575,7 @@ class AppState extends ChangeNotifier {
   /// 作答记录已逐题落库，下次继续时不丢进度
   Future<void> pauseSession() async {
     _skipFSRS = false;
-    _quizService.pauseSession();
+    await _quizService.pauseSession();
     _quizService.reset();
     _currentSession = null;
     _quizQuestions = [];
@@ -3346,6 +3614,31 @@ class AppState extends ChangeNotifier {
     _analysisLoading = false;
     _answerHistory.clear();
     _answerHistory.length = questions.length;
+    if (session.mode == 'sequential') {
+      final parsedBankIds = session.bankIds
+          .split(',')
+          .map((s) => int.tryParse(s.trim()))
+          .whereType<int>()
+          .toList();
+      if (parsedBankIds.length == 1) {
+        final bankId = parsedBankIds.first;
+        final overview = await getBankSequentialOverview(bankId);
+        final ordinalById = <int, int>{
+          for (final s in overview) s.id: s.ordinal,
+        };
+        final ordinals = <int>[
+          for (var i = 0; i < questions.length; i++)
+            (questions[i].id != null ? ordinalById[questions[i].id!] : null) ??
+                (i + 1),
+        ];
+        final minOrd = ordinals.reduce((a, b) => a < b ? a : b);
+        final maxOrd = ordinals.reduce((a, b) => a > b ? a : b);
+        _sequentialBankId = bankId;
+        _sequentialFrom = minOrd;
+        _sequentialTo = maxOrd;
+        _sequentialOrdinals = ordinals;
+      }
+    }
     for (var i = 0; i < questions.length; i++) {
       final q = questions[i];
       if (q.id != null && records.containsKey(q.id)) {
@@ -3376,6 +3669,10 @@ class AppState extends ChangeNotifier {
   Future<List<String>> getSessionBankNames(int sessionId) =>
       _db.getSessionBankNames(sessionId);
 
+  Future<Map<int, List<String>>> getSessionBankNamesBatch(
+          List<int> sessionIds) =>
+      _db.getSessionBankNamesBatch(sessionIds);
+
   /// v1.0.2 FSRS 可见化：批量取题目复习卡（错题本知识点弹窗逐题展示用）
   Future<Map<int, FSRSCardState>> getFsrsCardsByIds(List<int> questionIds) =>
       _db.getFsrsCardsByIds(questionIds);
@@ -3403,45 +3700,14 @@ class AppState extends ChangeNotifier {
       {List<QuestionImage>? images, String? analysis}) async {
     final q = currentQuestion;
     if (q == null) return;
-    final keep = images ?? q.images;
-    final newAnalysis = analysis ?? q.analysis;
-    final deletedSlots = q.images
-        .map((i) => i.position)
-        .toSet()
-        .difference(keep.map((i) => i.position).toSet());
-    final cleaned = deletedSlots.isEmpty
-        ? (
-            title: title,
-            options: q.options,
-            analysis: newAnalysis,
-            material: q.material,
-          )
-        : stripDeletedImageSlots(
-            title: title,
-            options: q.options,
-            analysis: newAnalysis,
-            material: q.material,
-            deletedSlots: deletedSlots,
-          );
-    await _db.updateQuestion(
-        q.id!, cleaned.title, answer, type ?? q.questionType,
-        options: cleaned.options, analysis: cleaned.analysis);
-    await _db.replaceQuestionImages(q.id!, keep);
-    final updated = q.copyWith(
-      title: cleaned.title,
-      options: cleaned.options,
-      analysis: cleaned.analysis,
-      correctAnswer: answer,
-      questionType: type ?? q.questionType,
-      images: keep,
+    await saveQuestionEdits(
+      q,
+      title: title,
+      answer: answer,
+      type: type,
+      images: images,
+      analysis: analysis ?? q.analysis,
     );
-    for (var i = 0; i < _quizQuestions.length; i++) {
-      if (_quizQuestions[i].id == q.id) {
-        _quizQuestions[i] = updated;
-      }
-    }
-    _quizService.replaceQuestionById(updated);
-    notifyListeners();
   }
 
   /// 配图随题装载（v12）：图片是题目的一部分，
@@ -3459,6 +3725,8 @@ class AppState extends ChangeNotifier {
     if (_quizQuestions.isEmpty) return;
     final retainedQs = <Question>[];
     final retainedHistory = <AnswerRecord?>[];
+    final retainedSkipped = <int>{};
+    final indexMap = <int, int>{};
     final retainedOrdinals = _sequentialOrdinals != null ? <int>[] : null;
     var removedAny = false;
     for (var i = 0; i < _quizQuestions.length; i++) {
@@ -3469,12 +3737,20 @@ class AppState extends ChangeNotifier {
           _fsrsBaselineByQid.remove(q.id);
           _committedRatingByQid.remove(q.id);
           _resumedAnsweredQids.remove(q.id);
+          _pendingMultimodalByQid.remove(q.id);
+          _multimodalByQid.remove(q.id);
+          _overridingMultimodalQids.remove(q.id);
           _subjectiveGradeSubs.remove(q.id)?.cancel();
           _subjectiveGrades.remove(q.id);
         }
       } else {
+        final newIdx = retainedQs.length;
+        indexMap[i] = newIdx;
         retainedQs.add(q);
         retainedHistory.add(i < _answerHistory.length ? _answerHistory[i] : null);
+        if (_skippedIndices.contains(i)) {
+          retainedSkipped.add(newIdx);
+        }
         if (retainedOrdinals != null &&
             _sequentialOrdinals != null &&
             i < _sequentialOrdinals!.length) {
@@ -3488,6 +3764,24 @@ class AppState extends ChangeNotifier {
     _answerHistory
       ..clear()
       ..addAll(retainedHistory);
+    _skippedIndices
+      ..clear()
+      ..addAll(retainedSkipped);
+    for (final qid in _pendingMultimodalByQid.keys.toList()) {
+      final item = _pendingMultimodalByQid[qid]!;
+      final remapped = indexMap[item.questionIndex];
+      if (remapped == null) {
+        _pendingMultimodalByQid.remove(qid);
+      } else if (remapped != item.questionIndex) {
+        _pendingMultimodalByQid[qid] = PendingMultimodalSubmission(
+          questionIndex: remapped,
+          question: item.question,
+          imagePath: item.imagePath,
+          imageBytes: item.imageBytes,
+          typedAnswer: item.typedAnswer,
+        );
+      }
+    }
     _sequentialOrdinals = retainedOrdinals;
     if (_quizQuestions.isEmpty) {
       _currentSession = null;
