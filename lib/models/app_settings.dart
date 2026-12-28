@@ -1,3 +1,4 @@
+import '../services/api_endpoint.dart';
 import '../services/key_crypto.dart';
 
 /// 预设供应商（v1.28）：一键填入端点 + 模型，降低第三方接入门槛。
@@ -73,6 +74,51 @@ enum MultimodalGradeTiming {
       };
 }
 
+/// F6 在线文件解析服务商通道。
+enum OnlineOcrProvider {
+  /// DeepSeek 官方瞬时 OCR（POST /v1/tools/ocr）
+  deepseek,
+
+  /// 月之暗面 Kimi 文件提取（POST /v1/files → GET /v1/files/{id}/content）
+  moonshot,
+
+  /// 智谱 BigModel 免费 Lite 异步文件解析（POST /files/parser/create）
+  zhipu,
+
+  /// 自定义 OpenAI file-extract 兼容通道
+  custom;
+
+  String get label => switch (this) {
+        OnlineOcrProvider.deepseek => 'DeepSeek 官方 OCR',
+        OnlineOcrProvider.moonshot => 'Kimi（Moonshot）',
+        OnlineOcrProvider.zhipu => '智谱 BigModel',
+        OnlineOcrProvider.custom => '自定义兼容通道',
+      };
+
+  String get defaultBaseUrl => switch (this) {
+        OnlineOcrProvider.deepseek => 'https://api.deepseek.com',
+        OnlineOcrProvider.moonshot => 'https://api.moonshot.cn/v1',
+        OnlineOcrProvider.zhipu => 'https://open.bigmodel.cn/api/paas/v4',
+        OnlineOcrProvider.custom => '',
+      };
+
+  int get maxFileSizeBytes => switch (this) {
+        OnlineOcrProvider.zhipu => 50 * 1024 * 1024,
+        _ => 100 * 1024 * 1024,
+      };
+
+  String get hint => switch (this) {
+        OnlineOcrProvider.deepseek =>
+          '调用 DeepSeek 官方 /v1/tools/ocr（text_recognition，≤100MB），服务端瞬时识别不留存文件',
+        OnlineOcrProvider.moonshot =>
+          '调用 Kimi /v1/files（file-extract，≤100MB）提取文档正文，提取完成后自动删除云端文件',
+        OnlineOcrProvider.zhipu =>
+          '调用智谱 BigModel 文件解析 Lite 免费通道（≤50MB）异步提取纯文本，支持 PDF/DOCX/扫描件',
+        OnlineOcrProvider.custom =>
+          '兼容 OpenAI file-extract 协议（POST /files → GET /files/{id}/content → DELETE），请填写安全基址与 Key',
+      };
+}
+
 /// AI 解析/追问的回答详细程度（v1.28）
 enum AnalysisDetail {
   /// 简洁：总字数 ≤150，每项 ≤2 句（默认）
@@ -118,11 +164,17 @@ class AppSettings {
   /// F2 导入校对：导入完成后 AI 自动检查可疑题，默认关闭
   bool importProofread;
 
-  /// F6 在线解析：使用 DeepSeek 官方文件 API 进行 OCR + 解析，默认关闭
+  /// F6 在线解析：使用云端文件解析 / OCR 通道提取 PDF/DOCX 正文，默认关闭
   bool onlineOcrEnabled;
 
-  /// F6 DeepSeek 官方 API Key（专用于在线文件解析，与主 AI Key 独立）
+  /// F6 在线解析专用 API Key（沿用历史字段名以保持 Keystore 与备份兼容）
   String deepseekOfficialKey;
+
+  /// F6 在线解析服务商通道（默认 DeepSeek 官方 OCR）
+  OnlineOcrProvider onlineOcrProvider;
+
+  /// F6 自定义兼容通道基址（仅 [OnlineOcrProvider.custom] 使用）
+  String onlineOcrEndpoint;
 
   /// 刷题交互：答对后自动跳下一题（默认开启；关闭后停留当前题方便看解析）
   bool autoAdvanceOnCorrect;
@@ -162,6 +214,8 @@ class AppSettings {
     this.importProofread = false,
     this.onlineOcrEnabled = false,
     this.deepseekOfficialKey = '',
+    this.onlineOcrProvider = OnlineOcrProvider.deepseek,
+    this.onlineOcrEndpoint = '',
     this.autoAdvanceOnCorrect = true,
     this.autoShowLocalAnalysis = false,
     this.customAnalysisPrompt = '',
@@ -188,6 +242,45 @@ class AppSettings {
           effectiveVisionModel.trim().isNotEmpty)
       : isConfigured;
 
+  static bool _httpsHostMatches(Uri uri, String domain) {
+    final host = uri.host.toLowerCase();
+    return uri.scheme == 'https' &&
+        (host == domain || host.endsWith('.$domain'));
+  }
+
+  /// 是否允许在未填写专用在线解析 Key 时自动复用主 API Key（严格匹配官方 HTTPS 域名）。
+  /// 禁止经过 [ApiEndpoint.resolve] 的 fallback 逻辑，避免空地址/私有 HTTP 网关的主 Key 泄露至 DeepSeek。
+  bool get canReuseMainKeyForOnlineOcr {
+    if (apiKey.trim().isEmpty) return false;
+    final raw = apiEndpoint.trim();
+    if (raw.isEmpty || !ApiEndpoint.isSafeEndpoint(raw)) return false;
+    final normalized = raw.contains('://') ? raw : 'https://$raw';
+    final mainUri = Uri.tryParse(normalized);
+    if (mainUri == null || mainUri.scheme != 'https') return false;
+    return switch (onlineOcrProvider) {
+      OnlineOcrProvider.deepseek => ApiEndpoint.isDeepSeek(mainUri),
+      OnlineOcrProvider.moonshot => _httpsHostMatches(mainUri, 'moonshot.cn') ||
+          _httpsHostMatches(mainUri, 'moonshot.ai'),
+      OnlineOcrProvider.zhipu => _httpsHostMatches(mainUri, 'bigmodel.cn'),
+      OnlineOcrProvider.custom => false,
+    };
+  }
+
+  /// 实际生效的在线解析 Key：优先使用专用 Key；留空且官方域名匹配时复用主 Key。
+  String get effectiveOnlineOcrKey {
+    final dedicated = deepseekOfficialKey.trim();
+    if (dedicated.isNotEmpty) return dedicated;
+    return canReuseMainKeyForOnlineOcr ? apiKey.trim() : '';
+  }
+
+  /// 当前在线解析是否已满足发起请求的条件。
+  bool get isOnlineOcrReady =>
+      onlineOcrEnabled &&
+      effectiveOnlineOcrKey.isNotEmpty &&
+      (onlineOcrProvider != OnlineOcrProvider.custom ||
+          (onlineOcrEndpoint.trim().isNotEmpty &&
+              ApiEndpoint.isSafeEndpoint(onlineOcrEndpoint)));
+
   Map<String, String> toMap() {
     return {
       'api_key': KeyCrypto.encrypt(apiKey),
@@ -198,6 +291,8 @@ class AppSettings {
       'import_proofread': importProofread ? '1' : '0',
       'online_ocr_enabled': onlineOcrEnabled ? '1' : '0',
       'deepseek_official_key': KeyCrypto.encrypt(deepseekOfficialKey),
+      'online_ocr_provider': onlineOcrProvider.name,
+      'online_ocr_endpoint': onlineOcrEndpoint,
       'nickname': nickname,
       'auto_sync': autoSync ? '1' : '0',
       'device_name': deviceName,
@@ -233,6 +328,11 @@ class AppSettings {
       importProofread: map['import_proofread'] == '1',
       onlineOcrEnabled: map['online_ocr_enabled'] == '1',
       deepseekOfficialKey: KeyCrypto.decrypt(map['deepseek_official_key'] ?? ''),
+      onlineOcrProvider: OnlineOcrProvider.values
+              .where((p) => p.name == (map['online_ocr_provider'] ?? ''))
+              .firstOrNull ??
+          OnlineOcrProvider.deepseek,
+      onlineOcrEndpoint: map['online_ocr_endpoint'] ?? '',
       autoAdvanceOnCorrect: map['auto_advance_on_correct'] != '0',
       autoShowLocalAnalysis: map['auto_show_local_analysis'] == '1',
       customAnalysisPrompt: map['custom_analysis_prompt'] ?? '',
@@ -261,6 +361,8 @@ class AppSettings {
     bool? importProofread,
     bool? onlineOcrEnabled,
     String? deepseekOfficialKey,
+    OnlineOcrProvider? onlineOcrProvider,
+    String? onlineOcrEndpoint,
     bool? autoAdvanceOnCorrect,
     bool? autoShowLocalAnalysis,
     String? customAnalysisPrompt,
@@ -284,6 +386,8 @@ class AppSettings {
       importProofread: importProofread ?? this.importProofread,
       onlineOcrEnabled: onlineOcrEnabled ?? this.onlineOcrEnabled,
       deepseekOfficialKey: deepseekOfficialKey ?? this.deepseekOfficialKey,
+      onlineOcrProvider: onlineOcrProvider ?? this.onlineOcrProvider,
+      onlineOcrEndpoint: onlineOcrEndpoint ?? this.onlineOcrEndpoint,
       autoAdvanceOnCorrect: autoAdvanceOnCorrect ?? this.autoAdvanceOnCorrect,
       autoShowLocalAnalysis:
           autoShowLocalAnalysis ?? this.autoShowLocalAnalysis,

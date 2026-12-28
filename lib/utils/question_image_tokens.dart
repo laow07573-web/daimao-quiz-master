@@ -146,8 +146,9 @@ class MaterializeResult {
 /// 导入物化：把 AI 解析出的题目（文本带文档级全局 `{{img:N}}`）重编为题内槽位，
 /// 并把 [pool] 里的图挂到各题上（图片是题目的一部分，随题走）。
 ///
-/// AI 丢掉占位符的图不静默丢：按 anchor 的期望题序补挂到对应题末，
-/// 仍挂不上的留在 [MaterializeResult.orphans]，由预览页手动指派。
+/// AI 丢掉占位符的图不静默丢：结合单调区间与已匹配邻居漂移做安全补挂
+/// （解答图 `:ans` 落进 `analysis` 而非 `title`）；有歧义或越界的留在
+/// [MaterializeResult.orphans]，由预览页手动指派，绝不乱串给相邻题。
 MaterializeResult materializeQuestionImages({
   required List<Question> questions,
   required Map<int, QuestionImage> pool,
@@ -165,17 +166,27 @@ MaterializeResult materializeQuestionImages({
   ];
 
   // 「上图所示」版式：图在两题之间时，占位符会以上一题的尾巴收场。
-  // 下一题首行提到上图/前图的，把尾巴上的占位符搬到该题最前——
-  // 原地顺次更新不跳过 i+1，连续两题都是「上图」也能逐题正确搬移。
-  final trailing = RegExp(r'(?:\{\{img:\d+\}\}\s*)+$');
+  // 下一题首行提到上图/前图且本身尚未带前置图、上一题未明示「如图/下图」归己时，
+  // 把尾巴上连续的非解答占位符搬到该题最前——原地顺次更新不跳过 i+1，连续两题都是「上图」也能逐题搬移。
+  final trailingSingle = RegExp(r'\{\{img:(\d+)\}\}\s*$');
+  final leadingImgPattern = RegExp(r'^\s*\{\{img:\d+\}\}');
+  final prevOwnsFigurePattern = RegExp(r'(?:如图|下图|图示|见图)\s*$');
   for (var i = 0; i + 1 < moved.length; i++) {
+    if (leadingImgPattern.hasMatch(moved[i + 1].title)) continue;
     if (RegExp(r'上图|前图').hasMatch(moved[i + 1].title.split('\n').first)) {
-      final title = moved[i].title.trimRight();
-      final m = trailing.firstMatch(title);
-      if (m != null) {
-        final tokens = m.group(0)!.trim();
-        final trimmedTitle = title.replaceRange(m.start, m.end, '').trimRight();
-        moved[i] = moved[i].copyWith(title: trimmedTitle);
+      var title = moved[i].title.trimRight();
+      final peeled = <String>[];
+      while (true) {
+        final m = trailingSingle.firstMatch(title);
+        if (m == null) break;
+        final g = int.tryParse(m.group(1)!);
+        if (g == null || isAnswerFigureAnchor(pool[g]?.anchor)) break;
+        peeled.add(m.group(0)!.trim());
+        title = title.substring(0, m.start).trimRight();
+      }
+      if (peeled.isNotEmpty && !prevOwnsFigurePattern.hasMatch(title)) {
+        final tokens = peeled.reversed.join(' ');
+        moved[i] = moved[i].copyWith(title: title);
         moved[i + 1] =
             moved[i + 1].copyWith(title: '$tokens\n${moved[i + 1].title}');
       }
@@ -183,14 +194,31 @@ MaterializeResult materializeQuestionImages({
   }
 
   final used = <int>{};
-  for (final q in moved) {
-    used.addAll(imageSlotsIn(q.title));
-    for (final o in q.options) {
-      used.addAll(imageSlotsIn(o));
+  final slotQuestions = <int, Set<int>>{};
+  for (var qi = 0; qi < moved.length; qi++) {
+    final q = moved[qi];
+    void record(String? s) {
+      if (s == null) return;
+      for (final g in imageSlotsIn(s)) {
+        used.add(g);
+        if (pool.containsKey(g)) {
+          (slotQuestions[g] ??= <int>{}).add(qi);
+        }
+      }
     }
-    if (q.analysis != null) used.addAll(imageSlotsIn(q.analysis!));
-    if (q.material != null) used.addAll(imageSlotsIn(q.material!));
+
+    record(q.title);
+    for (final o in q.options) {
+      record(o);
+    }
+    record(q.analysis);
+    record(q.material);
   }
+  // 仅采信存在于 pool 中且未跨题重复引用的槽位作为单调边界锚点（防 AI 幻觉 {{img:999}} 污染区间）
+  final matchedSlotToQ = <int, int>{};
+  slotQuestions.forEach((g, qs) {
+    if (qs.length == 1) matchedSlotToQ[g] = qs.single;
+  });
 
   final out = <Question>[];
   for (final q in moved) {
@@ -213,27 +241,109 @@ MaterializeResult materializeQuestionImages({
   final orphans = <int, QuestionImage>{};
   pool.forEach((g, img) {
     if (used.contains(g)) return;
-    final ordinal = expectedQuestionIndexFromAnchor(img.anchor);
-    if (ordinal == null || ordinal < 0 || ordinal >= out.length) {
+    final rawOrdinal = expectedQuestionIndexFromAnchor(img.anchor);
+    if (rawOrdinal == null) {
       orphans[g] = img;
       return;
     }
-    final q = out[ordinal];
+
+    int? targetIdx;
+    if (matchedSlotToQ.isEmpty) {
+      // 没有任何已匹配邻居时（如单图题或全部丢 token），沿用直接期望下标校验
+      if (rawOrdinal >= 0 && rawOrdinal < out.length) {
+        targetIdx = rawOrdinal;
+      }
+    } else {
+      // 计算单调区间 [lo, hi]：全局槽位递增 → 归属题序单调不减
+      var lo = 0;
+      var hi = out.length - 1;
+      int? leftSlot;
+      int? rightSlot;
+      matchedSlotToQ.forEach((k, actualQ) {
+        if (k < g) {
+          if (actualQ > lo) lo = actualQ;
+          if (leftSlot == null || k > leftSlot!) leftSlot = k;
+        } else if (k > g) {
+          if (actualQ < hi) hi = actualQ;
+          if (rightSlot == null || k < rightSlot!) rightSlot = k;
+        }
+      });
+
+      if (lo > hi || out.isEmpty) {
+        orphans[g] = img;
+        return;
+      }
+
+      final leftExp = leftSlot == null
+          ? null
+          : expectedQuestionIndexFromAnchor(pool[leftSlot!]?.anchor);
+      final rightExp = rightSlot == null
+          ? null
+          : expectedQuestionIndexFromAnchor(pool[rightSlot!]?.anchor);
+      final leftDrift = (leftSlot != null && leftExp != null)
+          ? matchedSlotToQ[leftSlot!]! - leftExp
+          : null;
+      final rightDrift = (rightSlot != null && rightExp != null)
+          ? matchedSlotToQ[rightSlot!]! - rightExp
+          : null;
+
+      if (lo == hi && leftSlot != null && rightSlot != null) {
+        // 左右两端均有真实锚点夹住同一题时唯一确定
+        targetIdx = lo;
+      } else if (leftDrift != null && rightDrift != null) {
+        if (leftDrift == rightDrift) {
+          final adjusted = rawOrdinal + leftDrift;
+          if (adjusted >= lo && adjusted <= hi) {
+            targetIdx = adjusted;
+          }
+        }
+      } else {
+        // 仅单侧邻居（如首块/尾块失败）时，必须零漂移且原期望题序落在区间内才补挂
+        final onlyDrift = leftDrift ?? rightDrift;
+        if (onlyDrift == 0 && rawOrdinal >= lo && rawOrdinal <= hi) {
+          targetIdx = rawOrdinal;
+        }
+      }
+    }
+
+    if (targetIdx == null || targetIdx < 0 || targetIdx >= out.length) {
+      orphans[g] = img;
+      return;
+    }
+
+    final q = out[targetIdx];
     final slot = nextFreeSlot(q);
-    out[ordinal] = q.copyWith(
-      title: '${q.title}\n{{img:$slot}}',
-      images: [...q.images, img.asDraftAt(slot)],
-    );
+    if (isAnswerFigureAnchor(img.anchor)) {
+      final prevAnalysis = q.analysis?.trim() ?? '';
+      out[targetIdx] = q.copyWith(
+        analysis: prevAnalysis.isEmpty
+            ? '{{img:$slot}}'
+            : '$prevAnalysis\n{{img:$slot}}',
+        images: [...q.images, img.asDraftAt(slot)],
+      );
+    } else {
+      out[targetIdx] = q.copyWith(
+        title: '${q.title}\n{{img:$slot}}',
+        images: [...q.images, img.asDraftAt(slot)],
+      );
+    }
   });
   return MaterializeResult(questions: out, orphans: orphans);
 }
 
-/// anchor 里的期望题序（`页码:y:题序` 第三段）
+/// anchor 里的期望题序（`页码:y:题序` 或 `页码:y:题序:ans` 第三段）
 int? expectedQuestionIndexFromAnchor(String? anchor) {
   if (anchor == null) return null;
   final parts = anchor.split(':');
   if (parts.length < 3) return null;
   return int.tryParse(parts[2]);
+}
+
+/// 判断图片 anchor 是否标记为解答/解析区插图（第 4 段为 `ans`）。
+bool isAnswerFigureAnchor(String? anchor) {
+  if (anchor == null) return false;
+  final parts = anchor.split(':');
+  return parts.length >= 4 && parts[3] == 'ans';
 }
 
 /// 该题下一个可用图片槽位（已用槽位取 max+1；跳过悬空位防串图）

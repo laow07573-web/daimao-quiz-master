@@ -8,8 +8,24 @@ import 'package:pdfrx/pdfrx.dart';
 
 import '../models/question_image.dart';
 import '../utils/math_symbol_normalizer.dart';
+import '../utils/pdf_figure_detector.dart';
 import '../utils/pdf_layout.dart';
 import 'ai_service.dart';
+
+/// 导入前的轻量 PDF 探测结果（零渲染，仅读页数与前几页文字层）。
+class PdfProbeInfo {
+  const PdfProbeInfo({
+    required this.pageCount,
+    required this.likelyScanned,
+    required this.hasFormulaWarning,
+    this.warningHint,
+  });
+
+  final int pageCount;
+  final bool likelyScanned;
+  final bool hasFormulaWarning;
+  final String? warningHint;
+}
 
 /// PDF 抽取失败（[message] 可直接展示给用户）。
 /// [scanned] = 判定为扫描件/图片字（无文字层）——这不是损坏，
@@ -31,6 +47,7 @@ class PdfExtractResult {
     required this.pageCount,
     required this.charCount,
     this.hasMathLayoutWarning = false,
+    this.mathWarningReason,
   });
 
   final String rawText;
@@ -41,8 +58,11 @@ class PdfExtractResult {
   final int pageCount;
   final int charCount;
 
-  /// 检测到较多 Windows Symbol / MT Extra 私用区公式碎片（如高数/线代矩阵 PPT PDF）。
+  /// 检测到较多 PUA 公式碎片、豆腐块缺字、残缺等式或行内公式图。
   final bool hasMathLayoutWarning;
+
+  /// 面向用户的质量警告说明（null 表示未检测到异常）。
+  final String? mathWarningReason;
 }
 
 /// PDF 题库抽取：文本行按阅读序交织图区占位符，图区光栅化压缩进图片池。
@@ -76,7 +96,15 @@ class PdfImportService {
   /// 没有文字层、把整轮成果丢掉。实测 470 页这一趟白烧了 17 分 40 秒。
   static const int _scanProbePages = 10;
 
-  static Future<PdfExtractResult> extract(String filePath) async {
+  static final RegExp _answerSectionPattern = RegExp(
+    r'^\s*(?:【(?:参考|正确)?答案】|【解析】|(?:参考|正确)?答案(?:\s*[：:;；]|\s|$)|解析(?:\s*[：:;；]|\s|$)|解答\s*[：:;；]|(?:解|答)\s*[：:;；]|(?:解|答)$)',
+  );
+  static final RegExp _inlineAnswerPattern = RegExp(
+    r'(?:【(?:参考|正确)?答案】|【解析】|(?:参考|正确)?答案\s*[：:]|解析\s*[：:]|解答\s*[：:]|\b(?:解|答)\s*[：:])',
+  );
+
+  /// 轻量探测 PDF（零渲染，只读页数与前 5 页文字层）：供导入页显示页数、扫描件判断与公式乱码提示。
+  static Future<PdfProbeInfo> probe(String filePath) async {
     final PdfDocument doc;
     try {
       doc = await PdfDocument.openFile(filePath);
@@ -84,48 +112,21 @@ class PdfImportService {
       throw PdfExtractException('无法打开 PDF 文件（可能已加密或已损坏）');
     }
     try {
-      if (doc.pages.isEmpty) {
-        throw PdfExtractException('PDF 没有任何页面');
-      }
-
-      // 扫描件预检（只抽文字、不渲图）：前 [_scanProbePages] 页抽不到文字就
-      // 直接判定扫描件并抛 scanned，避免对整册白跑一遍「找图区 → 光栅化 →
-      // 编码」再丢弃。前几页恰是扫描封面/彩页的情况，再均匀抽样一轮兜底。
-      var probeChars = 0;
-      final firstN = math.min(_scanProbePages, doc.pages.length);
-      for (var i = 0; i < firstN; i++) {
-        probeChars += await _pageTextChars(doc.pages[i]);
-      }
-      if (probeChars < _minTextChars && doc.pages.length > firstN) {
-        final step = math.max(1, doc.pages.length ~/ _scanProbePages);
-        for (var i = firstN; i < doc.pages.length; i += step) {
-          probeChars += await _pageTextChars(doc.pages[i]);
-        }
-      }
-      if (probeChars < _minTextChars) {
-        throw PdfExtractException(
-            '该 PDF 没有文字层（扫描件/图片型），文字是画在图片里的。',
-            scanned: true);
-      }
-
-      final out = StringBuffer();
-      final pool = <int, QuestionImage>{};
-      var slot = 0;
-      var charCount = 0;
-      var seenQuestions = 0; // 已见题号行数（图归属期望题序用）
-
-      for (final page in doc.pages) {
-        final pageBox = (
-          left: 0.0,
-          top: page.height,
-          right: page.width,
-          bottom: 0.0,
+      final total = doc.pages.length;
+      if (total == 0) {
+        return const PdfProbeInfo(
+          pageCount: 0,
+          likelyScanned: false,
+          hasFormulaWarning: false,
         );
-
-        var lines = <PdfTextLine>[];
+      }
+      final sampleCount = math.min(5, total);
+      final buf = StringBuffer();
+      var chars = 0;
+      for (var i = 0; i < sampleCount; i++) {
         try {
-          final text = await page.loadText();
-          lines = groupTextLines([
+          final text = await doc.pages[i].loadText();
+          final lines = groupTextLines([
             for (final f in text.fragments)
               PdfTextItem(
                 f.text,
@@ -137,24 +138,195 @@ class PdfImportService {
                 ),
               ),
           ]);
-        } catch (_) {
-          lines = const []; // 整页取不出文字：按整页候选处理
+          for (final l in lines) {
+            final t = l.text.trim();
+            if (t.isNotEmpty) {
+              chars += t.length;
+              buf.writeln(t);
+            }
+          }
+        } catch (_) {}
+      }
+      // 前 5 页恰是图片封面/空白页时，跨册再抽样 5 页，防止误判为扫描件
+      if (chars < 20 && total > sampleCount) {
+        final step = math.max(1, (total - sampleCount) ~/ 5);
+        for (var i = sampleCount; i < total; i += step) {
+          try {
+            final text = await doc.pages[i].loadText();
+            final lines = groupTextLines([
+              for (final f in text.fragments)
+                PdfTextItem(
+                  f.text,
+                  (
+                    left: f.bounds.left,
+                    top: f.bounds.top,
+                    right: f.bounds.right,
+                    bottom: f.bounds.bottom,
+                  ),
+                ),
+            ]);
+            for (final l in lines) {
+              final t = l.text.trim();
+              if (t.isNotEmpty) {
+                chars += t.length;
+                buf.writeln(t);
+              }
+            }
+          } catch (_) {}
         }
+      }
+      final likelyScanned = chars < math.min(_minTextChars, sampleCount * 20);
+      if (likelyScanned) {
+        return PdfProbeInfo(
+          pageCount: total,
+          likelyScanned: true,
+          hasFormulaWarning: false,
+        );
+      }
+      final quality = MathSymbolNormalizer.analyzeDocumentQuality(buf.toString());
+      return PdfProbeInfo(
+        pageCount: total,
+        likelyScanned: false,
+        hasFormulaWarning: quality.hasWarning,
+        warningHint: quality.warningReason,
+      );
+    } finally {
+      await doc.dispose();
+    }
+  }
+
+  static Future<PdfExtractResult> extract(
+    String filePath, {
+    int startPage = 0,
+    int? endPage,
+    bool Function()? isCancelled,
+  }) async {
+    final PdfDocument doc;
+    try {
+      doc = await PdfDocument.openFile(filePath);
+    } catch (_) {
+      throw PdfExtractException('无法打开 PDF 文件（可能已加密或已损坏）');
+    }
+    try {
+      if (doc.pages.isEmpty) {
+        throw PdfExtractException('PDF 没有任何页面');
+      }
+
+      final totalPages = doc.pages.length;
+      final fromPage = startPage.clamp(0, totalPages);
+      final toPage = (endPage ?? totalPages).clamp(fromPage, totalPages);
+      if (toPage <= fromPage) {
+        throw PdfExtractException('所选页范围无效，请检查起始页与结束页');
+      }
+
+      // 扫描件预检（只抽文字、不渲图）：按选定页数缩放门槛，避免小页范围（1~2 页）图多字少误判扫描件
+      var probeChars = 0;
+      final rangeLen = toPage - fromPage;
+      final effectiveMinChars =
+          math.min(_minTextChars, math.max(15, rangeLen * 25));
+      final firstN = math.min(_scanProbePages, rangeLen);
+      for (var i = fromPage; i < fromPage + firstN; i++) {
+        if (isCancelled?.call() == true) {
+          throw PdfExtractException('已取消导入');
+        }
+        probeChars += await _pageTextChars(doc.pages[i]);
+      }
+      if (probeChars < effectiveMinChars && rangeLen > firstN) {
+        final step = math.max(1, rangeLen ~/ _scanProbePages);
+        for (var i = fromPage + firstN; i < toPage; i += step) {
+          if (isCancelled?.call() == true) {
+            throw PdfExtractException('已取消导入');
+          }
+          probeChars += await _pageTextChars(doc.pages[i]);
+        }
+      }
+      if (probeChars < effectiveMinChars) {
+        throw PdfExtractException(
+            '该 PDF 没有文字层（扫描件/图片型），文字是画在图片里的。',
+            scanned: true);
+      }
+
+      final out = StringBuffer();
+      final pool = <int, QuestionImage>{};
+      var slot = 0;
+      var charCount = 0;
+      var seenQuestions = 0; // 已见顶层题号行数（图归属期望题序用）
+      var inAnswerSection = false;
+      var totalInlineGraphicLines = 0;
+
+      for (var pi = fromPage; pi < toPage; pi++) {
+        if (isCancelled?.call() == true) {
+          throw PdfExtractException('已取消导入');
+        }
+        final page = doc.pages[pi];
+        final pageBox = (
+          left: 0.0,
+          top: page.height,
+          right: page.width,
+          bottom: 0.0,
+        );
+
+        final textItems = <PdfTextItem>[];
+        try {
+          final text = await page.loadText();
+          for (final f in text.fragments) {
+            textItems.add(PdfTextItem(
+              f.text,
+              (
+                left: f.bounds.left,
+                top: f.bounds.top,
+                right: f.bounds.right,
+                bottom: f.bounds.bottom,
+              ),
+            ));
+          }
+        } catch (_) {
+          // 整页取不出文字：留空，按整页候选处理
+        }
+
+        // 单页一次低分整页渲染 → 纯图形墨迹过滤图内漂浮标注 + 完整图区裁切 + 行内公式墨迹统计
+        final maxDim =
+            math.max(1.0, math.max(boxWidth(pageBox), boxHeight(pageBox)));
+        final scale = math.min(0.6, 1600.0 / maxDim);
+        final fullWidth = math.max(1, (boxWidth(pageBox) * scale).round());
+        final fullHeight = math.max(1, (boxHeight(pageBox) * scale).round());
+        final rendered = await page.render(
+          x: 0,
+          y: 0,
+          width: fullWidth,
+          height: fullHeight,
+          fullWidth: fullWidth.toDouble(),
+          fullHeight: fullHeight.toDouble(),
+        );
+
+        List<PdfTextLine> lines;
+        List<PdfBox> figures;
+        if (rendered != null) {
+          final img.Image raster;
+          try {
+            raster = _decode(rendered);
+          } finally {
+            rendered.dispose();
+          }
+          final det = detectPdfFiguresFromRaster(
+            pageRaster: raster,
+            textItems: textItems,
+            pageBox: pageBox,
+            startsNewQuestion: AIService.isQuestionStart,
+          );
+          lines = det.proseLines;
+          figures = det.figures;
+          totalInlineGraphicLines += det.inlineGraphicLineCount;
+        } else {
+          lines = groupTextLines(textItems);
+          figures = const [];
+        }
+
         for (final l in lines) {
           charCount += l.text.trim().length;
         }
 
-        // 行间空隙 → 取样判图 → 裁紧到墨迹范围
-        // （不做相邻合并：被页脚/页码切开的整页图会各归各块，
-        //  拆开显示好过猜错合并——两块通常同属一题，归属不受影响）
-        final gaps = findGapCandidates(lines: lines, page: pageBox);
-        final figures = <PdfBox>[];
-        for (final gap in gaps) {
-          final fig = await _detectFigure(page, gap.bounds, pageBox: pageBox);
-          if (fig != null) figures.add(fig);
-        }
-
-        // 图文交织 + 图归属（「下图所示」原位 / 「上图所示」挂到下一题号前）
+        // 图文交织 + 图归属（「下图所示」原位 / 显式「上图所示」挂到下一题号后）
         final flow = assemblePageFlow(
           lines: lines,
           figures: figures,
@@ -163,17 +335,28 @@ class PdfImportService {
 
         for (final item in flow) {
           if (item is PdfFlowTextItem) {
-            out.writeln(item.line.text);
-            if (AIService.isQuestionStart(item.line.text)) seenQuestions++;
+            final t = item.line.text;
+            out.writeln(t);
+            final isSubStepInAns = inAnswerSection &&
+                RegExp(r'^\s*(?:[（\(]\s*\d+\s*[）\)]|\d+[\)）])').hasMatch(t);
+            if (!isSubStepInAns && AIService.isQuestionStart(t)) {
+              seenQuestions++;
+              inAnswerSection = _inlineAnswerPattern.hasMatch(t);
+            } else if (_answerSectionPattern.hasMatch(t)) {
+              inAnswerSection = true;
+            }
           } else if (item is PdfFlowFigureItem) {
-            // 期望题序：占位符都落在归属题号行之后，统一属当前题（seen-1）
+            // 期望题序：占位符都落在归属题号行之后，统一属当前题（seen-1）；
+            // 若仍处于解答段（含小步 (2) 前的插图），保留 :ans 标记
             final ordinal = math.max(0, seenQuestions - 1);
+            final isAnsFig = inAnswerSection;
             final image = await _renderFigure(
               page,
               item.bounds,
               pageBox: pageBox,
               slot: slot,
               expectedQuestion: ordinal,
+              isAnswerFigure: isAnsFig,
             );
             if (image == null) continue;
             pool[slot] = image;
@@ -183,21 +366,25 @@ class PdfImportService {
         out.writeln(); // 页间空行，防跨页两行粘连
       }
 
-      if (charCount < _minTextChars) {
+      if (charCount < effectiveMinChars) {
         // 扫描件/图片字：不是损坏，标记 scanned 让调用方改走视觉切题通道
         throw PdfExtractException(
             '该 PDF 没有文字层（扫描件/图片型），文字是画在图片里的。',
             scanned: true);
       }
       final rawJoined = out.toString();
-      final puaReport = MathSymbolNormalizer.analyzePua(rawJoined);
+      final quality = MathSymbolNormalizer.analyzeDocumentQuality(
+        rawJoined,
+        inlineGraphicLines: totalInlineGraphicLines,
+      );
       final normalized = MathSymbolNormalizer.normalize(rawJoined);
       return PdfExtractResult(
         rawText: normalized,
         imagePool: pool,
-        pageCount: doc.pages.length,
+        pageCount: rangeLen,
         charCount: charCount,
-        hasMathLayoutWarning: puaReport.hasHeavyMathLayout,
+        hasMathLayoutWarning: quality.hasWarning,
+        mathWarningReason: quality.warningReason,
       );
     } finally {
       await doc.dispose();
@@ -359,85 +546,6 @@ class PdfImportService {
     return pages;
   }
 
-  /// 图区取样：低分辨率渲染空隙带，找墨迹包围盒（裁紧），过滤无图/线状噪声。
-  /// 找不到真图返回 null。
-  static Future<PdfBox?> _detectFigure(
-    PdfPage page,
-    PdfBox gap, {
-    required PdfBox pageBox,
-  }) async {
-    if (boxHeight(gap) < 12) return null;
-    final maxDim = math.max(1.0, math.max(boxWidth(pageBox), boxHeight(pageBox)));
-    final scale = math.min(0.6, 1600.0 / maxDim);
-    final fullWidth = math.max(1, (boxWidth(pageBox) * scale).round());
-    final fullHeight = math.max(1, (boxHeight(pageBox) * scale).round());
-    final px = _clampPx(
-        pdfBoxToPixels(gap, pageBox, fullWidth: fullWidth, fullHeight: fullHeight),
-        fullWidth,
-        fullHeight);
-    final rendered = await page.render(
-      x: px.x,
-      y: px.y,
-      width: px.width,
-      height: px.height,
-      fullWidth: fullWidth.toDouble(),
-      fullHeight: fullHeight.toDouble(),
-    );
-    if (rendered == null) return null;
-    final img.Image im;
-    try {
-      im = _decode(rendered);
-    } finally {
-      rendered.dispose();
-    }
-
-    var minX = im.width, minY = im.height, maxX = -1, maxY = -1, ink = 0;
-    for (var y = 0; y < im.height; y++) {
-      for (var x = 0; x < im.width; x++) {
-        final p = im.getPixel(x, y);
-        if (p.r < 242 || p.g < 242 || p.b < 242) {
-          ink++;
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    if (ink < 30 || maxX < 0) return null;
-
-    // 内部墨迹校验：行间缝隙里只有文字边缘的抗锯齿辉光时，
-    // 墨迹全贴在带边——要求去掉 4px 边框后仍有实墨，才认作图
-    var innerInk = 0;
-    for (var y = 4; y < im.height - 4; y++) {
-      for (var x = 4; x < im.width - 4; x++) {
-        final p = im.getPixel(x, y);
-        if (p.r < 242 || p.g < 242 || p.b < 242) innerInk++;
-      }
-    }
-    if (innerInk < 20) return null;
-
-    // 墨迹包围盒（带 1px 松弛）回写 PDF 点
-    final box = pixelsToPdfBox(
-      px.x + minX - 1,
-      px.y + minY - 1,
-      maxX - minX + 3,
-      maxY - minY + 3,
-      pageBox,
-      fullWidth: fullWidth,
-      fullHeight: fullHeight,
-    );
-    final tight = (
-      left: math.max(pageBox.left, box.left),
-      top: math.min(gap.top, box.top),
-      right: math.min(pageBox.right, box.right),
-      bottom: math.max(gap.bottom, box.bottom),
-    );
-    // 最小尺寸过滤：横线/装订线等噪声不入图
-    if (boxWidth(tight) < 24 || boxHeight(tight) < 16) return null;
-    return tight;
-  }
-
   /// 图区成品：2 倍分辨率光栅化 + JPEG 压缩（位图/矢量/线图一视同仁）
   static Future<QuestionImage?> _renderFigure(
     PdfPage page,
@@ -445,6 +553,7 @@ class PdfImportService {
     required PdfBox pageBox,
     required int slot,
     required int expectedQuestion,
+    bool isAnswerFigure = false,
   }) async {
     final maxDim = math.max(1.0, math.max(boxWidth(pageBox), boxHeight(pageBox)));
     final figMaxDim = math.max(1.0, math.max(boxWidth(fig), boxHeight(fig)));
@@ -480,9 +589,9 @@ class PdfImportService {
       position: slot,
       width: enc.width,
       height: enc.height,
-      // anchor：页码:y 中心:期望题序（丢 token 抢修按期望题序补挂）
+      // anchor：页码:y 中心:期望题序[:ans]（丢 token 抢修按期望题序与单调区间安全补挂）
       anchor:
-          '${page.pageNumber}:${((fig.top + fig.bottom) / 2).toStringAsFixed(1)}:$expectedQuestion',
+          '${page.pageNumber}:${((fig.top + fig.bottom) / 2).toStringAsFixed(1)}:$expectedQuestion${isAnswerFigure ? ':ans' : ''}',
       content: enc.bytes,
     );
   }

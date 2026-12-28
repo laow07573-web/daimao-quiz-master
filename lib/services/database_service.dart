@@ -4124,6 +4124,12 @@ class DatabaseService {
               !ApiEndpoint.isSafeEndpoint(vep)) {
             await setSetting('vision_api_endpoint', '');
           }
+          final oep = await getSetting('online_ocr_endpoint');
+          if (oep != null &&
+              oep.trim().isNotEmpty &&
+              !ApiEndpoint.isSafeEndpoint(oep)) {
+            await setSetting('online_ocr_endpoint', '');
+          }
         } catch (_) {}
         DebugLogService.instance.log('DB', 'importBackup success');
         return null;

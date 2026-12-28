@@ -15,7 +15,7 @@ import '../models/follow_up_message.dart';
 import '../models/app_settings.dart';
 import 'database_service.dart';
 import 'device_service.dart';
-import 'deepseek_file_service.dart';
+import 'online_file_parse_service.dart';
 import '../utils/question_image_tokens.dart';
 import '../utils/doc_boxes.dart';
 import 'doc_parser_service.dart';
@@ -35,6 +35,30 @@ import 'export_storage.dart';
 import 'fsrs_service.dart';
 import 'key_crypto.dart';
 import 'secure_key_storage.dart';
+
+/// PDF / 文档导入解析模式。
+enum PdfImportMode {
+  /// 本地图文提取（默认；无文字层扫描件自动走 OCR / 视觉）
+  standard,
+
+  /// 忽略残缺文字层，逐页交视觉模型识公式与电路图
+  pageVision,
+
+  /// 走设置中配置的 DeepSeek / 智谱 / Kimi / 自定义在线 OCR
+  onlineOcr;
+
+  String get label => switch (this) {
+        PdfImportMode.standard => '标准提取',
+        PdfImportMode.pageVision => '整页视觉',
+        PdfImportMode.onlineOcr => '在线 OCR',
+      };
+
+  String get hint => switch (this) {
+        PdfImportMode.standard => '本地图文提取，速度快；无文字层扫描件自动识别',
+        PdfImportMode.pageVision => '忽略残缺文字层，逐页交视觉模型识公式/电路图',
+        PdfImportMode.onlineOcr => '走设置中配置的 DeepSeek / 智谱 / Kimi 云端 OCR',
+      };
+}
 
 /// 循序渐进的一次刷题区间记录（用于「上次刷题区间」「最常刷题区间」）
 class SequentialRange {
@@ -521,6 +545,10 @@ class AppState extends ChangeNotifier {
   List<String> _previewParseErrors = [];
   List<String> get previewParseErrors => _previewParseErrors;
 
+  /// 预览质量提醒（混排公式缺失、豆腐块乱码、残缺等式、跳过 WMF/EMF 等）
+  String? _previewQualityWarning;
+  String? get previewQualityWarning => _previewQualityWarning;
+
   /// 文档视图的源 PDF 路径（只有 PDF 导入才有；模板 / JSON 导入为 null）
   String? _previewDocPath;
   String? get previewDocPath => _previewDocPath;
@@ -535,10 +563,14 @@ class AppState extends ChangeNotifier {
   }
 
   /// 解析文件并在预览中展示（不保存到数据库）
-  Future<void> parseForPreview(List<String> filePaths) async {
+  Future<void> parseForPreview(
+    List<String> filePaths, {
+    PdfImportMode? pdfMode,
+  }) async {
     _previewQuestions = [];
     _previewParseErrors = [];
     _previewOrphans = {};
+    _previewQualityWarning = null;
     _importProgress = 0;
     _importStatus = '正在解析...';
     notifyListeners();
@@ -570,40 +602,85 @@ class AppState extends ChangeNotifier {
       return;
     }
 
-    // 每次解析新建取消令牌：UI 的「取消」置位后，解析侧停止后续请求/页。
+    // 每次解析新建取消令牌：UI 的「取消」置位后，解析侧停止后续请求/页；
+    // finally 中清理引用，避免 _cancelled.future 永不完成造成整份响应常驻内存。
     final cancelToken = AIParseCancellationToken();
     _importCancelToken = cancelToken;
+    try {
+      await _parseForPreviewBody(
+        files.first,
+        cancelToken: cancelToken,
+        pdfMode: pdfMode,
+      );
+    } finally {
+      if (identical(_importCancelToken, cancelToken)) {
+        _importCancelToken = null;
+      }
+    }
+  }
 
-    final file = files.first;
+  Future<void> _parseForPreviewBody(
+    File file, {
+    required AIParseCancellationToken cancelToken,
+    PdfImportMode? pdfMode,
+  }) async {
     final fileName = file.path.split('/').last.split('\\').last;
 
     final isPdf = file.path.toLowerCase().endsWith('.pdf');
+    final effectiveMode = pdfMode ??
+        (_settings.isOnlineOcrReady
+            ? PdfImportMode.onlineOcr
+            : PdfImportMode.standard);
 
-    // F6 在线解析：DeepSeek 官方文件 API 提取文本，替代本地解析。
-    // 扫描件/复杂排版走这里效果更好，但需要官方 Key 且消耗在线额度。
-    if (_settings.onlineOcrEnabled && _settings.deepseekOfficialKey.isNotEmpty) {
-      DebugLogService.instance.log('IMPORT',
-          'online OCR path: file=$fileName type=${isPdf ? "pdf" : "docx"}');
+    // 显式选择「在线 OCR」但未配置密钥/通道时给出明确指引
+    if (effectiveMode == PdfImportMode.onlineOcr &&
+        !_settings.isOnlineOcrReady) {
+      _importStatus =
+          '尚未配置「在线解析」通道或 API Key，请前往「设置 → 高级 → 在线解析」完成配置后重试';
+      notifyListeners();
+      return;
+    }
+
+    // F6 在线解析：支持 DeepSeek 官方 OCR / Kimi / 智谱 BigModel / 自定义兼容通道。
+    if (pdfMode == null &&
+        _settings.onlineOcrEnabled &&
+        !_settings.isOnlineOcrReady) {
+      DebugLogService.instance.log(
+        'ONLINE_OCR',
+        'skip (missing key or unsafe endpoint): provider=${_settings.onlineOcrProvider.name} fallback=local',
+      );
+    }
+    if (effectiveMode == PdfImportMode.onlineOcr &&
+        _settings.isOnlineOcrReady) {
+      final ocrProvider = _settings.onlineOcrProvider;
+      DebugLogService.instance.log(
+        'IMPORT',
+        'online OCR path: provider=${ocrProvider.name} file=$fileName type=${isPdf ? "pdf" : "docx"}',
+      );
       _previewBankName = fileName.replaceAll(
           RegExp(r'\.(pdf|docx|doc)$', caseSensitive: false), '');
       _previewDocPath = isPdf ? file.path : null;
       _previewDocBoxes = [];
-      _importStatus = '在线解析：上传文件至 DeepSeek...';
+      _importStatus = '在线解析（${ocrProvider.label}）：上传文件...';
       notifyListeners();
       try {
-        final ds = DeepSeekFileService(_settings.deepseekOfficialKey);
+        final svc = OnlineFileParseService(
+          provider: ocrProvider,
+          apiKey: _settings.effectiveOnlineOcrKey,
+          customBaseUrl: _settings.onlineOcrEndpoint,
+        );
         final String onlineText;
         try {
-          onlineText = await ds.extractText(
+          onlineText = await svc.extractText(
             file,
             onStatus: (m) {
-              _importStatus = '在线解析 · $m';
+              _importStatus = '在线解析（${ocrProvider.label}）· $m';
               notifyListeners();
             },
             cancelToken: cancelToken,
           );
         } finally {
-          ds.dispose();
+          svc.dispose();
         }
         if (cancelToken.isCancelled) {
           _importStatus = '已取消导入';
@@ -615,7 +692,7 @@ class AppState extends ChangeNotifier {
           notifyListeners();
           return;
         }
-        // 在线提取的文本交给当前 AI 切题（可能是任意 provider，不必官方）
+        // 在线提取的文本交给当前 AI 切题（可能是任意 provider，不必与 OCR 同源）
         _importStatus = '在线解析完成，AI 切题中...';
         notifyListeners();
         final onlineResult = await _aiService!.parseQuestionsFromRawText(
@@ -640,20 +717,28 @@ class AppState extends ChangeNotifier {
         _previewOrphans = onlineMaterialized.orphans;
         _previewParseErrors = onlineResult.errors;
         DebugLogService.instance.log('IMPORT',
-            'online OCR done: questions=${_previewQuestions.length} errors=${_previewParseErrors.length}');
+            'online OCR done: provider=${ocrProvider.name} questions=${_previewQuestions.length} errors=${_previewParseErrors.length}');
         _importProgress = 1.0;
+        if (_previewQuestions.isEmpty && _previewParseErrors.isNotEmpty) {
+          _importStatus = '解析失败：${_previewParseErrors.first}';
+          notifyListeners();
+          return;
+        }
         _importStatus =
-            '解析完成，共 ${_previewQuestions.length} 道题目，请预览确认';
+            '解析完成，共 ${_previewQuestions.length} 道题目，请预览确认'
+            '${_previewParseErrors.isNotEmpty ? '（${_previewParseErrors.length} 个分块失败，已跳过）' : ''}';
         notifyListeners();
         return;
-      } on DeepSeekFileException catch (e) {
+      } on OnlineFileParseException catch (e) {
         DebugLogService.instance.log('ONLINE_OCR', 'failed: ${e.message}');
-        _importStatus = '在线解析失败：${e.message}\n可在设置中关闭「在线解析」改用本地解析';
+        _importStatus =
+            '在线解析失败（${ocrProvider.label}）：${e.message}\n可在设置中切换解析通道或关闭「在线解析」改用本地解析';
         notifyListeners();
         return;
       } catch (e) {
         DebugLogService.instance.log('ONLINE_OCR', 'unexpected: $e');
-        _importStatus = '在线解析出错：$e\n可在设置中关闭「在线解析」改用本地解析';
+        _importStatus =
+            '在线解析出错（${ocrProvider.label}）：$e\n可在设置中切换解析通道或关闭「在线解析」改用本地解析';
         notifyListeners();
         return;
       }
@@ -667,24 +752,44 @@ class AppState extends ChangeNotifier {
     String rawText = '';
     var imagePool = <int, QuestionImage>{};
     var scannedPdf = false;
+    var forcePageVision = false;
+    final startPage = ((importPageFrom ?? 1) - 1).clamp(0, 1 << 30);
+    final endPage = importPageTo?.clamp(0, 1 << 30);
     if (isPdf) {
-      // PDF：本地抽图文（图片是题目的一部分，随 {{img:N}} 占位符进解析流）
       _previewBankName =
           fileName.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '');
-      _importStatus = '正在提取 PDF 图文...';
-      notifyListeners();
-      try {
-        final extracted = await PdfImportService.extract(file.path);
-        rawText = extracted.rawText;
-        imagePool = extracted.imagePool;
-      } on PdfExtractException catch (e) {
-        if (!e.scanned) {
-          _importStatus = '「$fileName」${e.message}';
-          notifyListeners();
-          return;
+      if (effectiveMode == PdfImportMode.pageVision) {
+        // 用户显式选择「整页视觉」：绕过残缺文字层和端上 OCR，逐页交视觉模型识公式与图
+        forcePageVision = true;
+      } else {
+        // PDF：本地抽图文（图片是题目的一部分，随 {{img:N}} 占位符进解析流）
+        _importStatus = '正在提取 PDF 图文...';
+        notifyListeners();
+        try {
+          final extracted = await PdfImportService.extract(
+            file.path,
+            startPage: startPage,
+            endPage: endPage,
+            isCancelled: () => cancelToken.isCancelled,
+          );
+          rawText = extracted.rawText;
+          imagePool = extracted.imagePool;
+          if (extracted.hasMathLayoutWarning) {
+            _previewQualityWarning = extracted.mathWarningReason;
+          }
+        } on PdfExtractException catch (e) {
+          if (cancelToken.isCancelled) {
+            _abortImportIfCancelled(cancelToken);
+            return;
+          }
+          if (!e.scanned) {
+            _importStatus = '「$fileName」${e.message}';
+            notifyListeners();
+            return;
+          }
+          // 扫描件/图片字：字画在图里、无文字层——改走视觉切题通道
+          scannedPdf = true;
         }
-        // 扫描件/图片字：字画在图里、无文字层——改走视觉切题通道
-        scannedPdf = true;
       }
     } else {
       // 检测格式：不允许旧版二进制 .doc
@@ -702,11 +807,80 @@ class AppState extends ChangeNotifier {
       }
       _previewBankName = fileName.replaceAll(
           RegExp(r'\.(docx|doc)$', caseSensitive: false), '');
-      rawText = await DocParserService.extractRawText(file.path);
+      _importStatus = '正在提取 Word 图文...';
+      notifyListeners();
+      final extracted = await DocParserService.extractDocument(file.path);
+      rawText = extracted.rawText;
+      imagePool = extracted.imagePool;
+      if (extracted.hasMathLayoutWarning) {
+        _previewQualityWarning = extracted.mathWarningReason;
+      }
     }
 
     final AIParseResult result;
-    if (scannedPdf) {
+    if (forcePageVision) {
+      final byPage = <int, List<Question>>{};
+      final pageErrors = <int, String>{};
+      var hitPermanentError = false;
+      final now = DateTime.now().toIso8601String();
+      _importStatus = '整页视觉解析：准备页图...';
+      notifyListeners();
+      try {
+        final totalPages = await PdfImportService.pageCount(file.path);
+        if (endPage != null && (endPage <= startPage || startPage >= totalPages)) {
+          _importStatus = '「$fileName」所选页范围无效，请检查起始页与结束页';
+          notifyListeners();
+          return;
+        }
+        await PdfImportService.forEachScannedPage(
+          file.path,
+          startPage: startPage,
+          endPage: endPage,
+          parallel: 3,
+          isCancelled: () => cancelToken.isCancelled || hitPermanentError,
+          onProgress: (d, t) {
+            if (cancelToken.isCancelled) return;
+            _importStatus = '整页视觉解析 ($d/$t 页)';
+            _importProgress =
+                (_bgProgressBase + _bgProgressSpan * (t > 0 ? d / t : 0))
+                    .clamp(0.0, 1.0);
+            notifyListeners();
+          },
+          onPage: (i, t, jpeg) async {
+            if (cancelToken.isCancelled || hitPermanentError) return;
+            final r = await _aiService!.parseOnePageImage(
+              jpeg,
+              0,
+              now,
+              cancelToken: cancelToken,
+              preservePermanentMarker: true,
+            );
+            byPage[i] = r.$1;
+            if (r.$2 != null) {
+              if (AIService.isPermanentErrorMarker(r.$2)) {
+                hitPermanentError = true;
+              }
+              pageErrors[i] = AIService.stripInternalMarkers(r.$2!);
+            }
+          },
+        );
+      } on PdfExtractException catch (e) {
+        _importStatus = '「$fileName」${e.message}';
+        notifyListeners();
+        return;
+      }
+      if (cancelToken.isCancelled) {
+        _abortImportIfCancelled(cancelToken);
+        return;
+      }
+      final pageKeys = byPage.keys.toList()..sort();
+      final errKeys = pageErrors.keys.toList()..sort();
+      final all = [for (final k in pageKeys) ...byPage[k]!];
+      final errors = [
+        for (final k in errKeys) '第 ${startPage + k + 1} 页：${pageErrors[k]}'
+      ];
+      result = AIParseResult(all, errors.length, errors);
+    } else if (scannedPdf) {
       // 扫描件：**流式**逐页处理，不再整册驻留内存。
       // 实测 470 页 / 363MB 扫描件整册驻留时 PSS 到 810MB；流式后峰值只剩 1~2 页。
       // Android 先用端上 OCR 认文字（离线、免 Key），认不出再退视觉切题。
@@ -1002,6 +1176,7 @@ class AppState extends ChangeNotifier {
         '${renamed ? '（检测到同名题库，已自动命名为「$uniqueName」）' : ''}';
     _previewQuestions = [];
     _previewOrphans = {};
+    _previewQualityWarning = null;
     notifyListeners();
     await bumpStatsRevision();
     return bankId;
@@ -1044,6 +1219,7 @@ class AppState extends ChangeNotifier {
     _previewQuestions = List.of(questions);
     _previewParseErrors = List.of(errors);
     _previewOrphans = {};
+    _previewQualityWarning = null;
     _previewBankName = bankName;
     // 模板导入没有 PDF 画面
     _previewDocPath = null;
@@ -1076,6 +1252,7 @@ class AppState extends ChangeNotifier {
   void clearPreview() {
     _previewQuestions = [];
     _previewBankName = '';
+    _previewQualityWarning = null;
     _previewDocPath = null;
     _previewDocBoxes = [];
     _importStatus = "";
@@ -1225,6 +1402,14 @@ class AppState extends ChangeNotifier {
         (await _db.getSetting('import_proofread') ?? '0') == '1';
     final onlineOcrEnabled =
         (await _db.getSetting('online_ocr_enabled') ?? '0') == '1';
+    final onlineOcrProviderRaw =
+        await _db.getSetting('online_ocr_provider') ?? '';
+    final onlineOcrProvider = OnlineOcrProvider.values
+            .where((p) => p.name == onlineOcrProviderRaw)
+            .firstOrNull ??
+        OnlineOcrProvider.deepseek;
+    final onlineOcrEndpoint =
+        await _db.getSetting('online_ocr_endpoint') ?? '';
     final customAnalysisPrompt =
         await _db.getSetting('custom_analysis_prompt') ?? '';
     final multimodalTimingRaw =
@@ -1269,6 +1454,8 @@ class AppState extends ChangeNotifier {
       importProofread: importProofread,
       onlineOcrEnabled: onlineOcrEnabled,
       deepseekOfficialKey: deepseekOfficialKey,
+      onlineOcrProvider: onlineOcrProvider,
+      onlineOcrEndpoint: onlineOcrEndpoint,
       customAnalysisPrompt: customAnalysisPrompt,
       multimodalGradeTiming: multimodalGradeTiming,
       useIndependentVisionModel: useIndependentVisionModel,
@@ -1748,7 +1935,8 @@ class AppState extends ChangeNotifier {
         _importStatus = '正在提取文本: $fileName';
         notifyListeners();
 
-        final rawText = await DocParserService.extractRawText(file.path);
+        final extracted = await DocParserService.extractDocument(file.path);
+        final rawText = extracted.rawText;
         if (rawText.isEmpty) {
           // 空文本：清理刚建的空题库，避免残留 0 题题库
           await _db.deleteBank(bankId);
@@ -1767,7 +1955,11 @@ class AppState extends ChangeNotifier {
             notifyListeners();
           },
         );
-        questions = result.questions;
+        final materialized = materializeQuestionImages(
+          questions: result.questions,
+          pool: extracted.imagePool,
+        );
+        questions = materialized.questions;
         failedChunksTotal += result.failedChunks;
       } else {
         // ===== 正则解析模式（原有逻辑）=====
@@ -1832,6 +2024,7 @@ class AppState extends ChangeNotifier {
   Future<void> startBackgroundImport({
     List<String> jsonFiles = const [],
     List<String> aiFiles = const [],
+    PdfImportMode? pdfMode,
   }) async {
     if (_importTaskActive) return;
     if (jsonFiles.isEmpty && aiFiles.isEmpty) return;
@@ -1885,7 +2078,7 @@ class AppState extends ChangeNotifier {
               '已选 ${aiFiles.length} 个文档，本次仅解析第一个：${_fileName(aiFiles.first)}';
           notifyListeners();
         }
-        await parseForPreview(aiFiles);
+        await parseForPreview(aiFiles, pdfMode: pdfMode);
       }
     } catch (e) {
       _importStatus = '导入异常：$e';

@@ -14,6 +14,32 @@
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-29
+
+### 新增
+- **DOCX 内嵌图片提取与 Word 原生公式（OMML）转换**：
+  - `DocParserService.extractDocument` 解析 `word/_rels/document.xml.rels` 与 `word/media/*`（兼容 `<a:blip>` 与 `<v:imagedata>`、`./media/` 相对路径及百分比编码，过滤 `mc:Fallback`、修订删除 `<w:del>`、空目录与外部引用）；
+  - 透明背景黑字公式 PNG 自动合成为纯白不透明画布（兼容 2 通道灰度+透明与 16 位 PNG，小尺寸公式保无损 PNG、大图压 JPEG、合规 JPEG 零解码直通）；
+  - 新增 `OmmlConverter`，将分式、根式、上下标、前上下标、积分/求和、矩阵、定界符与修饰符转换为可读 LaTeX，`MathTextRenderer` 补齐 `\hat`/`\dot`/`\ddot`/`\widetilde` 与中文下标（如 `$U_线$`）。
+- **PDF 栅格图区检测重构与漂浮标注过滤**：
+  - 新增 `pdf_figure_detector.dart`，每页仅一次低分整页渲染，自适应采样背景色，识别并剔除矢量电路图/受力图内的漂浮短标注（不再把电路图横切半截或把 `UV2ZV1VWZZ` 混进题干），增加邻行粘边防误裁、垂直白缝合并/拆分与行内公式墨迹密度统计；
+  - `PdfImportService` 新增零渲染轻量探测 `probe()`，并为 `extract()` 开放 `startPage..endPage` 页范围与取消检查。
+- **混排公式/乱码质量预警与解析模式切换**：
+  - `MathSymbolNormalizer.analyzeDocumentQuality` 综合检测 PUA 旧公式符号、连续豆腐块缺字、残缺等式/跨行空选项、行内公式墨迹与跳过的 WMF/EMF 图；
+  - 导入页选中 PDF 时新增「标准提取 / 整页视觉 / 在线 OCR」三模式切换与异常预警；选中 DOCX 且在线解析已就绪时支持切换「本地提取（保留 Word 图片）/ 在线 OCR（纯文本）」；预览页同步展示质量警告横幅与 `〔解析含图〕` 标签；同步更新 8 模块新手导览。
+- **多通道「在线解析」重构（根治 `HTTP 550` 上传失败）**：
+  - 新增 `OnlineFileParseService`，支持 **DeepSeek 官方 OCR**（`POST /v1/tools/ocr`）、**Kimi（Moonshot）**、**智谱 BigModel Lite 免费通道** 与 **自定义兼容通道**，提供轻量连通性测试与清晰中文错误排障文案。
+
+### 改进
+- **小公式图与全屏查看清晰度优化**：`MjRichQuestionText` 对紧凑公式图不再拉满整屏宽度，支持单行 `Wrap` 排布、轻量缺图占位（防 `RenderFlex overflow`），并在缩略图与全屏看图器统一垫白底防止深色模式隐身；同题重复占位符 Hero tag 去重。
+- **独立视觉模型直通整页视觉切题**：开启独立视觉模型后，PDF 整页视觉解析直接走 `visionApiEndpoint` / `visionModel` / `visionApiKey`，提示词加强数学/物理/电工符号与 `$...$` LaTeX 保留。
+- **正式版版本号升至 `2.0.2+24`**（`v2.0.2.24`），全量自动化测试增至 **1112 项**。
+
+### 修复
+- **安全与密钥隔离加固**：修复 `canReuseMainKeyForOnlineOcr` 因 `resolve()` fallback 可能向 DeepSeek 误传私有/空地址主 Key；切换在线解析服务商时清空旧专用 Key 并作废在途测试；拦截 3xx 重定向与元数据 IPv4-mapped / 阿里云 `100.100.100.200` / AWS IPv6 IMDS / 尾点域名 SSRF；`formatHttpError` 脱敏回显密钥；`_readStreamUtf8` 改用 `BytesBuilder` 并限制 32MB 响应上限；修复 `_importCancelToken` 长期引用泄露与取消赛跑 Socket 泄露。
+- **防跨题串图与状态边界**：`assemblePageFlow` 保护多行解答段与页顶图不被下一题偷挂；`materializeQuestionImages` 对单调边界锚点排除幻觉槽位并仅在左右双侧夹逼时采信 `lo == hi`，`:ans` 解答图不被「上图所示」搬走且抢修落入 `analysis`；修复导入页旧页范围残留截断新 PDF、`_probePdf` 异步竞态与智谱轮询 HTTP 200 `success:false` 空转。
+- **DOCX 容错与防 DoS**：两趟 ZIP 扫描懒解压媒体（超限不中断 `document.xml` 发现），单媒体损坏不毁整份文档，为 `OmmlConverter`（深度 48）与 DOCX XML 遍历（深度 64）加装递归上限。
+
 ## [2.0.1] - 2026-12-26
 
 ### 新增

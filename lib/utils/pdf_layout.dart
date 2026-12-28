@@ -40,12 +40,23 @@ class PdfTextLine {
   double get height => bounds.top - bounds.bottom;
 }
 
-/// 片段合并成行：自上而下、行内自左到右。
-/// 同一行判定按垂直重叠（不同字号混排也稳），行内水平空隙 ≥ [wordGap] 补空格。
-List<PdfTextLine> groupTextLines(List<PdfTextItem> items,
+/// 文本行及其组成片段（供栅格图区检测精确清除文字墨迹）。
+class PdfTextLineWithItems {
+  const PdfTextLineWithItems(this.line, this.items);
+  final PdfTextLine line;
+  final List<PdfTextItem> items;
+}
+
+/// 片段合并成带原始片段列表的行：自上而下、行内自左到右。
+List<PdfTextLineWithItems> groupTextLinesWithItems(List<PdfTextItem> items,
     {double wordGap = 1.5}) {
   if (items.isEmpty) return const [];
-  final sorted = [...items]
+  final nonBlank = [
+    for (final it in items)
+      if (it.text.trim().isNotEmpty) it,
+  ];
+  if (nonBlank.isEmpty) return const [];
+  final sorted = nonBlank
     ..sort((x, y) {
       final c = y.bounds.top.compareTo(x.bounds.top); // 页首在前
       return c != 0 ? c : x.bounds.left.compareTo(y.bounds.left);
@@ -73,14 +84,14 @@ List<PdfTextLine> groupTextLines(List<PdfTextItem> items,
     }
   }
 
-  final lines = <PdfTextLine>[];
+  final result = <PdfTextLineWithItems>[];
   for (final g in groups) {
-    final items = [...g]
+    final rowItems = [...g]
       ..sort((x, y) => x.bounds.left.compareTo(y.bounds.left));
-    var box = items.first.bounds;
+    var box = rowItems.first.bounds;
     final buf = StringBuffer();
     double? prevRight;
-    for (final it in items) {
+    for (final it in rowItems) {
       if (prevRight != null && it.bounds.left - prevRight > wordGap) {
         buf.write(' ');
       }
@@ -90,12 +101,21 @@ List<PdfTextLine> groupTextLines(List<PdfTextItem> items,
       box = mergeBox(box, it.bounds);
     }
     // 空白行丢弃：空行会把图区空隙切碎，归属判定跟着失真
-    if (buf.toString().trim().isEmpty) continue;
-    lines.add(PdfTextLine(buf.toString(), box));
+    final trimmed = buf.toString().trim();
+    if (trimmed.isEmpty) continue;
+    result.add(PdfTextLineWithItems(PdfTextLine(trimmed, box), rowItems));
   }
-  lines.sort((x, y) => y.bounds.top.compareTo(x.bounds.top));
-  return lines;
+  result.sort((x, y) => y.line.bounds.top.compareTo(x.line.bounds.top));
+  return result;
 }
+
+/// 片段合并成行：自上而下、行内自左到右。
+/// 同一行判定按垂直重叠（不同字号混排也稳），行内水平空隙 ≥ [wordGap] 补空格。
+List<PdfTextLine> groupTextLines(List<PdfTextItem> items,
+    {double wordGap = 1.5}) =>
+    [
+      for (final lw in groupTextLinesWithItems(items, wordGap: wordGap)) lw.line,
+    ];
 
 /// 行间空隙候选（含页顶/页底空隙）。带宽取满页宽——图可能只占部分宽度，
 /// 实际范围由调用方渲染取样后裁紧。
@@ -174,11 +194,16 @@ List<PdfGap> findGapCandidates({
   }
   final sx = fullWidth / pw;
   final sy = fullHeight / ph;
-  final x = (box.left - page.left) * sx;
-  final y = (page.top - box.top) * sy; // y 翻转
-  final w = boxWidth(box) * sx;
-  final h = boxHeight(box) * sy;
-  return (x: x.floor(), y: y.floor(), width: w.ceil(), height: h.ceil());
+  final x0 = ((box.left - page.left) * sx).floor();
+  final y0 = ((page.top - box.top) * sy).floor(); // y 翻转
+  final x1 = ((box.right - page.left) * sx).ceil();
+  final y1 = ((page.top - box.bottom) * sy).ceil();
+  return (
+    x: x0,
+    y: y0,
+    width: math.max(0, x1 - x0),
+    height: math.max(0, y1 - y0),
+  );
 }
 
 /// 渲染像素矩形 → PDF 点（取样裁紧后的图区回写）
@@ -222,23 +247,48 @@ class PdfFlowFigureItem extends PdfFlowItem {
   final bool attachToNext;
 }
 
+final RegExp _explicitAboveFigurePattern =
+    RegExp(r'上图|前图|上两图|上面.*图');
+final RegExp _answerLeadLinePattern = RegExp(
+  r'^(?:【(?:参考|正确)?答案】|【解析】|(?:参考|正确)?答案(?:\s*[：:;；]|\s|$)|解析(?:\s*[：:;；]|\s|$)|解答\s*[：:;；]|(?:解|答)\s*[：:;；]|(?:解|答)$|所以|因此|故|由图|代入|证明|综上|如图所示)',
+);
+
 /// 自上而下把文本行与图区交织成阅读流，并做图归属：
 ///
 /// - 图落在题干与选项之间等位置 → 留在原位（「下图所示」版式）；
-/// - 图贴着下一题号行、且离它比离上一行更近 → 前置图（「上图所示」版式），
-///   占位符移到该行之前。
+/// - 下一题明确提及「上图/前图」且图离它不比离上一行远 → 前置图（挂到该行之后以落入该题块）；
+/// - 下一题未明确提及「上图/前图」时：
+///   - 若上方处于解答/结论段（含多行解答）→ 绝不偷挂给下一题；
+///   - 若为页顶图（`above == null`）→ 仅在紧贴下一题（`gapBelow <= 48pt`）时才视为前置图，防跨页偷图；
+///   - 否则要求明显贴近下一题（`gapBelow * 1.4 <= gapAbove`）才视为前置图。
 List<PdfFlowItem> assemblePageFlow({
   required List<PdfTextLine> lines,
   required List<PdfBox> figures,
   required bool Function(String lineText) startsNewQuestion,
 }) {
+  // 预扫描多行解答段状态，避免第 2+ 行答案下的公式图被下一题偷走
+  final sortedLines = [...lines]
+    ..sort((a, b) => b.bounds.top.compareTo(a.bounds.top));
+  final lineInAnswer = <PdfTextLine, bool>{};
+  var inAns = false;
+  for (final l in sortedLines) {
+    final t = l.text.trim();
+    final isSubStep = inAns && RegExp(r'^\s*[（\(]\s*\d+\s*[）\)]').hasMatch(t);
+    if (!isSubStep && startsNewQuestion(t)) {
+      inAns = false;
+    } else if (_answerLeadLinePattern.hasMatch(t)) {
+      inAns = true;
+    }
+    lineInAnswer[l] = inAns;
+  }
+
   final attachTo = <PdfBox, PdfTextLine>{}; // 前置图 → 归属行
   final attachBoxes = <PdfBox>{};
 
   for (final fig in figures) {
     PdfTextLine? above;
     PdfTextLine? below;
-    for (final l in lines) {
+    for (final l in sortedLines) {
       if (l.bounds.bottom >= fig.top) {
         if (above == null || l.bounds.bottom < above.bounds.bottom) above = l;
       } else if (l.bounds.top <= fig.bottom) {
@@ -249,13 +299,23 @@ List<PdfFlowItem> assemblePageFlow({
         above == null ? double.infinity : above.bounds.bottom - fig.top;
     final gapBelow =
         below == null ? double.infinity : fig.bottom - below.bounds.top;
-    if (below != null && startsNewQuestion(below.text) && gapBelow <= gapAbove) {
-      attachTo[fig] = below;
-      attachBoxes.add(fig);
+    if (below != null && startsNewQuestion(below.text)) {
+      final explicitAbove = _explicitAboveFigurePattern.hasMatch(below.text);
+      final aboveIsAnswer =
+          above != null && (lineInAnswer[above] == true || _answerLeadLinePattern.hasMatch(above.text.trim()));
+      final shouldAttach = explicitAbove
+          ? gapBelow <= gapAbove
+          : (above == null
+              ? gapBelow <= 48.0
+              : (!aboveIsAnswer && gapBelow * 1.4 <= gapAbove));
+      if (shouldAttach) {
+        attachTo[fig] = below;
+        attachBoxes.add(fig);
+      }
     }
   }
 
-  // 阅读序合并：前置图不占原位，改挂到归属行之前
+  // 阅读序合并：前置图不占原位，改挂到归属行之后（以落进该题的文本块）
   final entries = <({double topY, PdfTextLine? line, PdfBox? fig})>[
     for (final l in lines) (topY: l.bounds.top, line: l, fig: null),
     for (final f in figures)

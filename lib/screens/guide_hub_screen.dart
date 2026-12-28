@@ -114,7 +114,7 @@ const List<_GuideModuleSpec> _kGuideModules = [
     points: [
       _GuideFeaturePoint(
         'AI 智能解析（PDF / DOCX）',
-        '导入试卷或讲义文档，自动提取题干、选项、答案、解析与配图，已专门适配医学/药学常见 B 型配伍共用选项题，且支持后台解析不中断。',
+        '导入试卷或讲义文档，自动提取题干、选项、答案、解析与配图，已专门适配医学/药学常见 B 型配伍共用选项题，且支持后台解析不中断。Word（DOCX）自动提取内嵌图片、透明公式自动白底适配并转换原生数学公式（OMML）；PDF 支持矢量电路图完整裁切（过滤图内漂浮标注不腰斩）、针对混排公式/乱码 PDF 切换「标准提取 / 整页视觉 / 在线 OCR」三种模式，以及自定义页范围（适用于标准提取与整页视觉；在线 OCR 会上传整份文档，可在「设置 → 高级 → 在线解析」启用 DeepSeek 官方 OCR / Kimi / 智谱 BigModel / 自定义通道）。',
       ),
       _GuideFeaturePoint(
         '模板导入（Excel / CSV / Word）',

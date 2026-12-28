@@ -199,6 +199,54 @@ class _ImportPreviewScreenState extends State<ImportPreviewScreen> {
                             ),
                           ),
 
+                        // 混排公式/缺字乱码/跳过 WMF 提醒横幅
+                        if (appState.previewQualityWarning != null)
+                          Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.fromLTRB(
+                                MaoSpace.sm, MaoSpace.xs, MaoSpace.sm, 0),
+                            padding: const EdgeInsets.all(MaoSpace.sm),
+                            decoration: BoxDecoration(
+                              color: ac.warning.withOpacity(0.08),
+                              borderRadius: MaoRadius.smallBorder,
+                              border: Border.all(
+                                  color: ac.warning.withOpacity(0.5),
+                                  width: MaoLine.width),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(Icons.warning_amber_rounded,
+                                    size: 16, color: ac.warning),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        appState.previewQualityWarning!,
+                                        style: TextStyle(
+                                            fontSize: MaoType.caption,
+                                            fontWeight: FontWeight.w600,
+                                            color: ac.warning),
+                                      ),
+                                      if (appState.previewDocPath != null) ...[
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '若发现公式或符号缺失，可取消并返回导入页切换「整页视觉」或「在线 OCR」重试',
+                                          style: TextStyle(
+                                              fontSize: MaoType.caption,
+                                              color: ac.textSecondary),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+
                         // v12 配图：待指派图（AI 丢占位符又挂不上题）——显性列出、手动挂题，
                         // 图片必须随题保存，宁可待指派也不静默丢
                         if (appState.previewOrphans.isNotEmpty)
@@ -938,14 +986,29 @@ class _QuestionCard extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.fromLTRB(
                 MaoSpace.sm, 0, MaoSpace.sm, MaoSpace.xxs),
-            child: Text(
-              '答案: ${question.correctAnswer.isEmpty ? '(未识别)' : question.correctAnswer}',
-              textDirection: detectTextDirection(question.correctAnswer),
-              style: TextStyle(
-                fontSize: MaoType.body,
-                color: question.correctAnswer.isEmpty ? ac.danger : ac.success,
-                fontWeight: FontWeight.w500,
-              ),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '答案: ${question.correctAnswer.isEmpty ? '(未识别)' : question.correctAnswer}',
+                  textDirection: detectTextDirection(question.correctAnswer),
+                  style: TextStyle(
+                    fontSize: MaoType.body,
+                    color:
+                        question.correctAnswer.isEmpty ? ac.danger : ac.success,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (question.analysis != null &&
+                    imageSlotsIn(question.analysis!).isNotEmpty)
+                  Text(
+                    '〔解析含图〕',
+                    style: TextStyle(
+                        fontSize: MaoType.caption, color: ac.textTertiary),
+                  ),
+              ],
             ),
           ),
 

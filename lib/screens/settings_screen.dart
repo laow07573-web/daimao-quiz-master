@@ -8,9 +8,11 @@ import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../models/question.dart';
 import '../services/ai_service.dart';
+import '../services/api_endpoint.dart';
 import '../services/app_state.dart';
 import '../services/debug_log_service.dart';
 import '../services/keepalive_service.dart';
+import '../services/online_file_parse_service.dart';
 import '../services/reminder_service.dart';
 import '../models/app_settings.dart';
 import '../services/device_service.dart';
@@ -237,6 +239,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   final _modelController = TextEditingController();
   final _nicknameController = TextEditingController();
   final _dsOfficialKeyCtrl = TextEditingController();
+  final _onlineOcrEndpointCtrl = TextEditingController();
   final _customPromptController = TextEditingController();
   final _visionEndpointController = TextEditingController();
   final _visionApiKeyController = TextEditingController();
@@ -247,6 +250,11 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _saving = false;
   bool _visionTestOk = false;
   String? _visionTestResult;
+  bool _obscureOnlineOcrKey = true;
+  bool _onlineOcrTesting = false;
+  bool _onlineOcrTestOk = false;
+  String? _onlineOcrTestResult;
+  int _onlineOcrTestSeq = 0;
   MultimodalGradeTiming _multimodalTiming = MultimodalGradeTiming.instant;
 
   /// 对端识别码输入框（2026-10-08：接入端必须输入识别码才能同步）
@@ -526,6 +534,10 @@ class _SettingsScreenState extends State<SettingsScreen>
         (settings.onlineOcrEnabled &&
             _dsOfficialKeyCtrl.text.trim() !=
                 settings.deepseekOfficialKey.trim()) ||
+        (settings.onlineOcrEnabled &&
+            settings.onlineOcrProvider == OnlineOcrProvider.custom &&
+            _onlineOcrEndpointCtrl.text.trim() !=
+                settings.onlineOcrEndpoint.trim()) ||
         _detail != settings.analysisDetail ||
         _keywordHighlight != settings.keywordHighlight ||
         _customPromptController.text.trim() !=
@@ -557,6 +569,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     _modelController.text = settings.model;
     _nicknameController.text = settings.nickname;
     _dsOfficialKeyCtrl.text = settings.deepseekOfficialKey;
+    _onlineOcrEndpointCtrl.text = settings.onlineOcrEndpoint;
     _customPromptController.text = settings.customAnalysisPrompt;
     _visionEndpointController.text = settings.visionApiEndpoint;
     _visionApiKeyController.text = settings.visionApiKey;
@@ -617,6 +630,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       _modelController.addListener(_onFieldChanged);
       _nicknameController.addListener(_onFieldChanged);
       _dsOfficialKeyCtrl.addListener(_onFieldChanged);
+      _onlineOcrEndpointCtrl.addListener(_onFieldChanged);
       _customPromptController.addListener(_onFieldChanged);
       _visionEndpointController.addListener(_onFieldChanged);
       _visionApiKeyController.addListener(_onFieldChanged);
@@ -711,14 +725,78 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
   }
 
-  /// F6：保存 DeepSeek 官方 Key（立即持久化）
-  void _saveDsOfficialKey(AppState appState, BuildContext ctx) {
+  /// F6：保存当前在线解析配置（专用 Key + 自定义兼容基址）
+  Future<void> _saveOnlineOcrConfig(
+      AppState appState, BuildContext ctx) async {
+    final messenger = ScaffoldMessenger.of(ctx);
+    final provider = appState.settings.onlineOcrProvider;
     final key = _dsOfficialKeyCtrl.text.trim();
-    appState.updateSettings(appState.settings.copyWith(deepseekOfficialKey: key));
-    ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(
-      content: Text(key.isEmpty ? '已清除官方 Key' : '官方 Key 已保存'),
+    final endpoint = _onlineOcrEndpointCtrl.text.trim();
+    if (provider == OnlineOcrProvider.custom &&
+        endpoint.isNotEmpty &&
+        !ApiEndpoint.isSafeEndpoint(endpoint)) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('自定义解析地址不安全或格式无效（仅支持 HTTPS 或本机回环地址）'),
+        duration: Duration(seconds: 3),
+      ));
+      return;
+    }
+    await appState.updateSettings(appState.settings.copyWith(
+      deepseekOfficialKey: key,
+      onlineOcrEndpoint:
+          provider == OnlineOcrProvider.custom ? endpoint : appState.settings.onlineOcrEndpoint,
+    ));
+    if (!mounted) return;
+    _refreshDirty();
+    messenger.showSnackBar(SnackBar(
+      content: Text(
+        key.isEmpty && !appState.settings.canReuseMainKeyForOnlineOcr
+            ? '已保存在线解析配置（当前未填 Key，导入将回退本地解析）'
+            : '已保存 ${provider.label} 解析配置',
+      ),
       duration: const Duration(seconds: 2),
     ));
+  }
+
+  /// F6：轻量测试在线解析通道连通性（不上传文件，零解析费用）
+  Future<void> _testOnlineOcrConnection(AppState appState) async {
+    if (_onlineOcrTesting) return;
+    final settings = appState.settings;
+    final provider = settings.onlineOcrProvider;
+    final customEndpoint = _onlineOcrEndpointCtrl.text.trim();
+    final temp = settings.copyWith(
+      deepseekOfficialKey: _dsOfficialKeyCtrl.text.trim(),
+      onlineOcrEndpoint: customEndpoint,
+    );
+    final effectiveKey = temp.effectiveOnlineOcrKey;
+    if (effectiveKey.isEmpty) {
+      setState(() {
+        _onlineOcrTestOk = false;
+        _onlineOcrTestResult = '请先填写 ${provider.label} 的 API Key';
+      });
+      return;
+    }
+    setState(() {
+      _onlineOcrTesting = true;
+      _onlineOcrTestResult = null;
+    });
+    final seq = ++_onlineOcrTestSeq;
+    final svc = OnlineFileParseService(
+      provider: provider,
+      apiKey: effectiveKey,
+      customBaseUrl: customEndpoint,
+    );
+    try {
+      final (ok, msg) = await svc.testConnection();
+      if (!mounted || seq != _onlineOcrTestSeq) return;
+      setState(() {
+        _onlineOcrTesting = false;
+        _onlineOcrTestOk = ok;
+        _onlineOcrTestResult = msg;
+      });
+    } finally {
+      svc.dispose();
+    }
   }
 
   Future<void> _fetchBalance() async {
@@ -748,6 +826,8 @@ class _SettingsScreenState extends State<SettingsScreen>
     _nicknameController.dispose();
     _dsOfficialKeyCtrl.removeListener(_onFieldChanged);
     _dsOfficialKeyCtrl.dispose();
+    _onlineOcrEndpointCtrl.removeListener(_onFieldChanged);
+    _onlineOcrEndpointCtrl.dispose();
     _customPromptController.removeListener(_onFieldChanged);
     _customPromptController.dispose();
     _visionEndpointController.removeListener(_onFieldChanged);
@@ -1625,6 +1705,22 @@ class _SettingsScreenState extends State<SettingsScreen>
                               setState(() => _saving = true);
                               final curSettings =
                                   context.read<AppState>().settings;
+                              final customOcrEp =
+                                  _onlineOcrEndpointCtrl.text.trim();
+                              if (curSettings.onlineOcrEnabled &&
+                                  curSettings.onlineOcrProvider ==
+                                      OnlineOcrProvider.custom &&
+                                  customOcrEp.isNotEmpty &&
+                                  !ApiEndpoint.isSafeEndpoint(customOcrEp)) {
+                                setState(() => _saving = false);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                        '自定义解析地址不安全或格式无效（仅支持 HTTPS 或本机回环地址）'),
+                                  ),
+                                );
+                                return;
+                              }
                               final newSettings = curSettings.copyWith(
                                         apiKey: _apiKeyController.text.trim(),
                                         apiEndpoint: _endpointController.text
@@ -1644,6 +1740,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                                                 ? _dsOfficialKeyCtrl.text.trim()
                                                 : curSettings
                                                     .deepseekOfficialKey,
+                                        onlineOcrEndpoint: curSettings
+                                                    .onlineOcrEnabled &&
+                                                curSettings.onlineOcrProvider ==
+                                                    OnlineOcrProvider.custom
+                                            ? customOcrEp
+                                            : curSettings.onlineOcrEndpoint,
                                         analysisDetail: _detail,
                                         keywordHighlight: _keywordHighlight,
                                         customAnalysisPrompt:
@@ -2005,7 +2107,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                       .copyWith(importProofread: v));
                                 },
                               ),
-                              // F6 在线解析：DeepSeek 官方文件 API
+                              // F6 在线解析：多通道云端文件解析 / OCR
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: Text(
@@ -2016,7 +2118,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                                         fontSize: MaoType.body,
                                         color: ac.textPrimary)),
                                 subtitle: Text(
-                                    '使用 DeepSeek 官方文件 API 解析 PDF/DOCX（含扫描件 OCR），需填写官方 Key。关闭时走本地解析。',
+                                    '使用云端文件解析 / OCR 通道提取 PDF/DOCX 正文（含扫描件），关闭时走本地解析（保留题目配图）。',
                                     style: TextStyle(
                                         fontSize: MaoType.caption,
                                         color: ac.textSecondary)),
@@ -2034,35 +2136,181 @@ class _SettingsScreenState extends State<SettingsScreen>
                                       .copyWith(onlineOcrEnabled: v));
                                 },
                               ),
-                              if (appState.settings.onlineOcrEnabled)
-                                Padding(
+                              MJCollapse(
+                                expanded: appState.settings.onlineOcrEnabled,
+                                child: Padding(
                                   padding: const EdgeInsets.only(
                                       left: 4, right: 4, bottom: 12),
-                                  child: TextField(
-                                    controller: _dsOfficialKeyCtrl,
-                                    obscureText: true,
-                                    decoration: InputDecoration(
-                                      labelText:
-                                          'DeepSeek 官方 API Key（sk-开头）',
-                                      hintText: '仅用于在线文件解析',
-                                      border: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                              MaoRadius.control)),
-                                      isDense: true,
-                                      suffixIcon: IconButton(
-                                        icon: const Icon(Icons.save_outlined,
-                                            size: 18),
-                                        tooltip: '保存 Key',
-                                        onPressed: () => _saveDsOfficialKey(
-                                            appState, context),
-                                      ),
-                                    ),
-                                    style: const TextStyle(
-                                        fontSize: MaoType.body),
-                                    onSubmitted: (_) =>
-                                        _saveDsOfficialKey(appState, context),
+                                  child: Builder(
+                                    builder: (ctx) {
+                                      final s = appState.settings;
+                                      final provider = s.onlineOcrProvider;
+                                      final effectiveHint = s
+                                              .canReuseMainKeyForOnlineOcr
+                                          ? '留空将自动复用主 API Key'
+                                          : '填写 ${provider.label} 的 API Key';
+                                      return Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          const SizedBox(height: 6),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 6,
+                                            children: [
+                                              for (final p
+                                                  in OnlineOcrProvider.values)
+                                                MJChip(
+                                                  dense: true,
+                                                  label: p.label,
+                                                  selected: provider == p,
+                                                  onTap: () {
+                                                    if (p == provider) return;
+                                                    // 切换在线解析通道时清空旧专用 Key 并作废在途测试，防止旧密钥被带到第三方 custom 通道
+                                                    setState(() {
+                                                      _onlineOcrTestSeq++;
+                                                      _onlineOcrTesting = false;
+                                                      _onlineOcrTestResult =
+                                                          null;
+                                                      _dsOfficialKeyCtrl
+                                                          .clear();
+                                                    });
+                                                    appState.updateSettings(
+                                                      s.copyWith(
+                                                        onlineOcrProvider: p,
+                                                        deepseekOfficialKey: '',
+                                                      ),
+                                                    );
+                                                    _refreshDirty();
+                                                  },
+                                                ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 8),
+                                          Text(
+                                            provider.hint,
+                                            style: MaoType.captionStyle
+                                                .copyWith(
+                                                    color: ac.textSecondary),
+                                          ),
+                                          if (provider ==
+                                              OnlineOcrProvider.custom) ...[
+                                            const SizedBox(height: 10),
+                                            TextField(
+                                              key: const ValueKey(
+                                                  'online-ocr-endpoint-field'),
+                                              controller:
+                                                  _onlineOcrEndpointCtrl,
+                                              style: TextStyle(
+                                                fontSize: MaoType.body,
+                                                color: ac.textPrimary,
+                                              ),
+                                              decoration: InputDecoration(
+                                                labelText: '自定义解析基址',
+                                                hintText:
+                                                    '如 https://example.com/v1',
+                                                border: OutlineInputBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                          MaoRadius.control),
+                                                ),
+                                                isDense: true,
+                                              ),
+                                            ),
+                                          ],
+                                          const SizedBox(height: 10),
+                                          TextField(
+                                            key: const ValueKey(
+                                                'online-ocr-key-field'),
+                                            controller: _dsOfficialKeyCtrl,
+                                            obscureText: _obscureOnlineOcrKey,
+                                            decoration: InputDecoration(
+                                              labelText: '在线解析 API Key',
+                                              hintText: effectiveHint,
+                                              border: OutlineInputBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                          MaoRadius.control)),
+                                              isDense: true,
+                                              suffixIcon: IconButton(
+                                                icon: Icon(
+                                                  _obscureOnlineOcrKey
+                                                      ? Icons
+                                                          .visibility_outlined
+                                                      : Icons
+                                                          .visibility_off_outlined,
+                                                  size: 18,
+                                                ),
+                                                tooltip: _obscureOnlineOcrKey
+                                                    ? '显示密钥'
+                                                    : '隐藏密钥',
+                                                onPressed: () => setState(() =>
+                                                    _obscureOnlineOcrKey =
+                                                        !_obscureOnlineOcrKey),
+                                              ),
+                                            ),
+                                            style: TextStyle(
+                                              fontSize: MaoType.body,
+                                              color: ac.textPrimary,
+                                            ),
+                                            onSubmitted: (_) =>
+                                                _saveOnlineOcrConfig(
+                                                    appState, ctx),
+                                          ),
+                                          if (!s.isOnlineOcrReady) ...[
+                                            const SizedBox(height: 8),
+                                            Text(
+                                              '当前未填写有效密钥或地址，导入文档时将自动回退本地解析',
+                                              style: MaoType.microStyle
+                                                  .copyWith(color: ac.warning),
+                                            ),
+                                          ],
+                                          const SizedBox(height: 10),
+                                          Wrap(
+                                            spacing: 8,
+                                            runSpacing: 8,
+                                            children: [
+                                              MJButton(
+                                                label: '保存解析配置',
+                                                dense: true,
+                                                icon: Icons.save_outlined,
+                                                onPressed: () =>
+                                                    _saveOnlineOcrConfig(
+                                                        appState, ctx),
+                                              ),
+                                              MJButton(
+                                                label: _onlineOcrTesting
+                                                    ? '测试中…'
+                                                    : '测试在线解析',
+                                                kind: MJButtonKind.secondary,
+                                                dense: true,
+                                                icon: Icons.wifi_tethering,
+                                                onPressed: _onlineOcrTesting
+                                                    ? null
+                                                    : () =>
+                                                        _testOnlineOcrConnection(
+                                                            appState),
+                                              ),
+                                            ],
+                                          ),
+                                          if (_onlineOcrTestResult != null) ...[
+                                            const SizedBox(height: 8),
+                                            Text(
+                                              _onlineOcrTestResult!,
+                                              style:
+                                                  MaoType.captionStyle.copyWith(
+                                                color: _onlineOcrTestOk
+                                                    ? ac.success
+                                                    : ac.danger,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      );
+                                    },
                                   ),
                                 ),
+                              ),
                             ],
                           ),
                         ),

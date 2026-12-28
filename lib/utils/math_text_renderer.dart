@@ -341,13 +341,13 @@ class MathTextRenderer {
 
   static bool _isSpace(int cu) => cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D;
 
-  /// 防货币误判：如「价格 $100 到 $200」中间含中文且不含反斜杠/数学运算符时不判作公式。
+  /// 防货币误判：如「价格 $100 到 $200」中间含中文且不含反斜杠/上下标时不判作公式；
+  /// 但允许 `$U_线$`、`$I_总$`、`$R_{等效}$` 等理工科中文下标公式。
   static bool _looksLikeMath(String expr) {
     if (expr.isEmpty) return false;
     final hasCjk = _cjkRegex.hasMatch(expr);
     if (!hasCjk) return true;
-    // 允许 \text{中文} 等显式 LaTeX 命令
-    return expr.contains(r'\');
+    return expr.contains(r'\') || RegExp(r'[A-Za-z][_^]').hasMatch(expr);
   }
 
   // ── 公式内部解析 → InlineSpan ──────────────────────────────────────────
@@ -537,11 +537,23 @@ class MathTextRenderer {
           continue;
         }
 
-        // \vec{x} 向量箭头
-        if (cmd == 'vec') {
+        // \vec{x} / \hat{x} / \dot{x} / \ddot{x} / \widetilde{x} 组合修饰符
+        if (cmd == 'vec' ||
+            cmd == 'hat' ||
+            cmd == 'dot' ||
+            cmd == 'ddot' ||
+            cmd == 'widetilde') {
           final arg = _readArg(expr, i);
           i = arg.nextIndex;
-          buf.write('${_toPlainMath(arg.content)}\u20D7');
+          final combining = switch (cmd) {
+            'vec' => '\u20D7',
+            'hat' => '\u0302',
+            'dot' => '\u0307',
+            'ddot' => '\u0308',
+            'widetilde' => '\u0303',
+            _ => '\u0302',
+          };
+          buf.write('${_toPlainMath(arg.content)}$combining');
           continue;
         }
 
@@ -991,6 +1003,25 @@ class MathTextRenderer {
           final a = _readArg(expr, i);
           i = a.nextIndex;
           buf.write(_toPlainMath(a.content, depth: depth + 1));
+        } else if (cmd == 'bar' ||
+            cmd == 'overline' ||
+            cmd == 'vec' ||
+            cmd == 'hat' ||
+            cmd == 'dot' ||
+            cmd == 'ddot' ||
+            cmd == 'widetilde') {
+          final a = _readArg(expr, i);
+          i = a.nextIndex;
+          final combining = switch (cmd) {
+            'bar' || 'overline' => '\u0304',
+            'vec' => '\u20D7',
+            'hat' => '\u0302',
+            'dot' => '\u0307',
+            'ddot' => '\u0308',
+            'widetilde' => '\u0303',
+            _ => '',
+          };
+          buf.write('${_toPlainMath(a.content, depth: depth + 1)}$combining');
         } else if (cmd == 'circ') {
           buf.write('°');
         } else {

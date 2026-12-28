@@ -18,8 +18,47 @@ class MathPuaReport {
   final bool hasHeavyMathLayout;
 }
 
+/// 文档数学符号与图文混排质量报告（供 PDF / DOCX 导入预警与引导切换解析模式）。
+class DocumentMathQualityReport {
+  const DocumentMathQualityReport({
+    required this.puaCount,
+    required this.matrixPieceCount,
+    required this.tofuCount,
+    required this.brokenFormulaCount,
+    required this.inlineGraphicLines,
+    required this.unsupportedMediaCount,
+    required this.hasWarning,
+    this.warningReason,
+  });
+
+  final int puaCount;
+  final int matrixPieceCount;
+  final int tofuCount;
+  final int brokenFormulaCount;
+  final int inlineGraphicLines;
+  final int unsupportedMediaCount;
+  final bool hasWarning;
+  final String? warningReason;
+}
+
 class MathSymbolNormalizer {
   const MathSymbolNormalizer._();
+
+  // 检测文字层丢变量字母导致的残缺等式/选项，例如：
+  // `1 = 2 = 3`、`1＝ 2＝ 3`、`| 1| = | 2|`、`0 = A + B`（缺 R/Z/φ/I 等物理变量）
+  static final RegExp _brokenChainEqPattern = RegExp(
+    r'(?:^|[\s.．、\)）｜|︱])([0-3])\s*[=＝]\s*([0-3])\s*[=＝]\s*([0-3])(?=$|[\s\u25A0\u25A1\u25AF\u2612\uFFFD,;；。｜|︱A-Da-d])',
+  );
+  static final RegExp _brokenAbsEqPattern = RegExp(
+    r'[|｜︱]\s*\d\s*[|｜︱]\s*[=＝]\s*[|｜︱]\s*\d\s*[|｜︱]',
+  );
+  static final RegExp _brokenZeroSumPattern = RegExp(
+    r'(?:^|[\s.．、\)）])0\s*[=＝]\s*[A-Z]\s*\+\s*[A-Z](?:\s*\+\s*[A-Z])?(?=$|[\s,;；。])',
+  );
+  static final RegExp _emptyOptionsPattern = RegExp(
+    r'(?:^|[\s\n])A\s*[\.、．][\s\n]+B\s*[\.、．][\s\n]+C\s*[\.、．]',
+  );
+  static final RegExp _tofuRunPattern = RegExp(r'\u25A1{2,}');
 
   /// 快速检测字符串是否含 Windows Symbol / MT Extra 私用区字符（`U+F000–U+F0FF`）。
   static bool containsPua(String s) {
@@ -48,6 +87,98 @@ class MathSymbolNormalizer {
       puaCount: puaCount,
       matrixPieceCount: matrixPieceCount,
       hasHeavyMathLayout: heavy,
+    );
+  }
+
+  /// 综合评估文档数学排版质量（PUA 乱码、豆腐块缺字、丢字母残缺等式、
+  /// 行内公式图片/矢量墨迹、DOCX 跳过的不支持 WMF/EMF 媒体）。
+  static DocumentMathQualityReport analyzeDocumentQuality(
+    String raw, {
+    int inlineGraphicLines = 0,
+    int unsupportedMediaCount = 0,
+    bool isPdf = true,
+  }) {
+    var puaCount = 0;
+    var matrixPieceCount = 0;
+    var tofuCount = 0;
+    for (var i = 0; i < raw.length; i++) {
+      final cu = raw.codeUnitAt(i);
+      if (cu >= 0xF000 && cu <= 0xF0FF) {
+        puaCount++;
+        if (_isBracketPiece(cu)) {
+          matrixPieceCount++;
+        } else if (cu != 0xF04C &&
+            cu != 0xF051 &&
+            !_puaMap.containsKey(cu)) {
+          tofuCount++;
+        }
+      } else if (cu == 0xFFFD || cu == 0x25AF || cu == 0x2612) {
+        tofuCount++;
+      } else if (cu >= 0xE000 && cu <= 0xF8FF) {
+        tofuCount++;
+      }
+    }
+    // 仅统计连续 2 个以上的 □ 豆腐块，避免误伤单个填空框/项目符号 □/■
+    for (final m in _tofuRunPattern.allMatches(raw)) {
+      tofuCount += m.end - m.start;
+    }
+
+    var brokenFormulaCount = 0;
+    // 无 split 分配的逐行扫描
+    var lineStart = 0;
+    while (lineStart <= raw.length) {
+      final nl = raw.indexOf('\n', lineStart);
+      final lineEnd = nl < 0 ? raw.length : nl;
+      final t = raw.substring(lineStart, lineEnd).trim();
+      if (t.isNotEmpty) {
+        for (final m in _brokenChainEqPattern.allMatches(t)) {
+          // 排除 0=0=0 / 1=1=1 等合法连等
+          if (!(m.group(1) == m.group(2) && m.group(2) == m.group(3))) {
+            brokenFormulaCount++;
+          }
+        }
+        brokenFormulaCount += _brokenAbsEqPattern.allMatches(t).length;
+        brokenFormulaCount += _brokenZeroSumPattern.allMatches(t).length;
+      }
+      if (nl < 0) break;
+      lineStart = nl + 1;
+    }
+    // 支持跨行与同行空选项检测（A.\nB.\nC.）
+    brokenFormulaCount += _emptyOptionsPattern.allMatches(raw).length;
+
+    final reasons = <String>[];
+    if (puaCount >= 12 || matrixPieceCount >= 6) {
+      reasons.add('旧公式字体符号（$puaCount 处）');
+    }
+    if (tofuCount >= 6) {
+      reasons.add('豆腐块缺字乱码（$tofuCount 处）');
+    }
+    if (brokenFormulaCount >= 3) {
+      reasons.add('疑似丢字母残缺等式/空选项（$brokenFormulaCount 处）');
+    }
+    if (inlineGraphicLines >= 8) {
+      reasons.add('行内公式图形/符号缺失（$inlineGraphicLines 行）');
+    }
+    if (unsupportedMediaCount > 0) {
+      reasons.add('跳过不支持的旧式 WMF/EMF 公式图（$unsupportedMediaCount 张）');
+    }
+
+    final hasWarning = reasons.isNotEmpty;
+    final advice = isPdf
+        ? '建议切换「整页视觉」或「在线 OCR」重新导入'
+        : '建议切换「在线 OCR」或另存为 PDF 后使用「整页视觉」重新导入';
+    final warningReason =
+        hasWarning ? '检测到${reasons.join('、')}，$advice' : null;
+
+    return DocumentMathQualityReport(
+      puaCount: puaCount,
+      matrixPieceCount: matrixPieceCount,
+      tofuCount: tofuCount,
+      brokenFormulaCount: brokenFormulaCount,
+      inlineGraphicLines: inlineGraphicLines,
+      unsupportedMediaCount: unsupportedMediaCount,
+      hasWarning: hasWarning,
+      warningReason: warningReason,
     );
   }
 

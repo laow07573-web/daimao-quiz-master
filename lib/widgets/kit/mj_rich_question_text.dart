@@ -53,6 +53,48 @@ class MjRichQuestionText extends StatelessWidget {
       );
     }
 
+    // 单行段落中所有图片都是超紧凑行内公式图且未自定义 textBuilder 时，采用同行 Wrap 排布，
+    // 避免 23×25 或 150×25 的公式碎片强占一整行甚至被拉满屏幕。
+    final imageSlots = segments.whereType<QuestionImageSlot>().toList();
+    final hasNewline = text.contains('\n');
+    final allInlineCompact = !hasNewline &&
+        textBuilder == null &&
+        imageSlots.isNotEmpty &&
+        imageSlots.every((s) {
+          final img = _findImage(s.slot, images);
+          return img != null && _isInlineCompactFormula(img);
+        });
+
+    var occ = 0;
+    if (allInlineCompact) {
+      final inlineChildren = <Widget>[];
+      for (final seg in segments) {
+        if (seg is QuestionTextRun) {
+          final t = seg.text.trim();
+          if (t.isNotEmpty) {
+            inlineChildren.add(_buildText(context, seg.text, dir));
+          }
+        } else if (seg is QuestionImageSlot) {
+          inlineChildren.add(_QuestionImageBlock(
+            slot: seg.slot,
+            images: images,
+            heroGroup: heroGroup,
+            occurrence: occ++,
+            inline: true,
+          ));
+        }
+      }
+      return Directionality(
+        textDirection: dir,
+        child: Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 4,
+          runSpacing: 4,
+          children: inlineChildren,
+        ),
+      );
+    }
+
     final children = <Widget>[];
     for (final seg in segments) {
       if (seg is QuestionTextRun) {
@@ -62,7 +104,11 @@ class MjRichQuestionText extends StatelessWidget {
         }
       } else if (seg is QuestionImageSlot) {
         children.add(_QuestionImageBlock(
-            slot: seg.slot, images: images, heroGroup: heroGroup));
+          slot: seg.slot,
+          images: images,
+          heroGroup: heroGroup,
+          occurrence: occ++,
+        ));
         children.add(const SizedBox(height: MaoSpace.xs));
       }
     }
@@ -81,30 +127,47 @@ class MjRichQuestionText extends StatelessWidget {
       MathTextRenderer.buildText(value, style: style, textDirection: dir);
 }
 
+QuestionImage? _findImage(int slot, List<QuestionImage> images) {
+  for (final i in images) {
+    if (i.position == slot) return i;
+  }
+  return null;
+}
+
+bool _isCompactFormula(QuestionImage img) =>
+    img.width > 0 && img.height > 0 && img.width <= 360 && img.height <= 96;
+
+bool _isInlineCompactFormula(QuestionImage img) =>
+    img.width > 0 && img.height > 0 && img.width <= 320 && img.height <= 56;
+
 class _QuestionImageBlock extends StatelessWidget {
-  const _QuestionImageBlock(
-      {required this.slot, required this.images, this.heroGroup});
+  const _QuestionImageBlock({
+    required this.slot,
+    required this.images,
+    this.heroGroup,
+    this.occurrence = 0,
+    this.inline = false,
+  });
 
   final int slot;
   final List<QuestionImage> images;
   final String? heroGroup;
+  final int occurrence;
+  final bool inline;
 
-  /// 同题内稳定、可跨题区分的 Hero tag
-  String get _tag => heroGroup == null ? 'qimg-$slot' : 'qimg-$heroGroup-$slot';
+  /// 同题内稳定、可跨题与同题重复占位符区分的 Hero tag
+  String get _tag => heroGroup == null
+      ? 'qimg-$slot-$occurrence'
+      : 'qimg-$heroGroup-$slot-$occurrence';
 
   @override
   Widget build(BuildContext context) {
     final ac = AppThemeColors.of(context);
-    QuestionImage? img;
-    for (final i in images) {
-      if (i.position == slot) {
-        img = i;
-        break;
-      }
-    }
+    final img = _findImage(slot, images);
     if (img == null || img.content.isEmpty) return _missing(ac);
 
-    return GestureDetector(
+    final compact = _isCompactFormula(img);
+    final content = GestureDetector(
       onTap: () => Navigator.of(context).push(PageRouteBuilder<void>(
         // 查看页：fade 先落位压住旧内容，Hero 图同步从缩略位飞入全屏；
         // 进 MaoMotion.slow / 出 MaoMotion.exit，曲线统一 standard
@@ -121,33 +184,74 @@ class _QuestionImageBlock extends StatelessWidget {
           );
         },
         pageBuilder: (_, __, ___) =>
-            _ImageViewerPage(image: img!, heroTag: _tag),
+            _ImageViewerPage(image: img, heroTag: _tag),
       )),
       child: Hero(
         tag: _tag,
-        child: ClipRRect(
-          borderRadius: MaoRadius.cardBorder,
-          child: Builder(
-            builder: (ctx) {
-              final resolvedImg = img!;
-              final targetCacheW = (MediaQuery.sizeOf(ctx).width *
-                      MediaQuery.devicePixelRatioOf(ctx))
-                  .round()
-                  .clamp(480, 1440);
-              final needsResize =
-                  resolvedImg.width <= 0 || resolvedImg.width > targetCacheW;
-              return Image.memory(
-                resolvedImg.content,
-                fit: BoxFit.contain,
-                width: double.infinity,
-                cacheWidth: needsResize ? targetCacheW : null,
-                gaplessPlayback: true,
-                errorBuilder: (_, __, ___) => _missing(ac),
-              );
-            },
-          ),
-        ),
+        child: compact
+            ? Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                decoration: BoxDecoration(
+                  // 透明底黑字公式图统一垫白底，防止深色主题隐身
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: (img.width * 1.15).clamp(28.0, 360.0),
+                    maxHeight: (img.height * 1.35).clamp(24.0, 120.0),
+                  ),
+                  child: Image.memory(
+                    img.content,
+                    fit: BoxFit.contain,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, __, ___) => _missingCompact(),
+                  ),
+                ),
+              )
+            : ClipRRect(
+                borderRadius: MaoRadius.cardBorder,
+                child: Container(
+                  color: Colors.white,
+                  padding: const EdgeInsets.all(4),
+                  child: Builder(
+                    builder: (ctx) {
+                      final targetCacheW = (MediaQuery.sizeOf(ctx).width *
+                              MediaQuery.devicePixelRatioOf(ctx))
+                          .round()
+                          .clamp(480, 1440);
+                      final needsResize =
+                          img.width <= 0 || img.width > targetCacheW;
+                      return Image.memory(
+                        img.content,
+                        fit: BoxFit.contain,
+                        width: double.infinity,
+                        cacheWidth: needsResize ? targetCacheW : null,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => _missing(ac),
+                      );
+                    },
+                  ),
+                ),
+              ),
       ),
+    );
+
+    if (compact && !inline) {
+      return Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: content,
+      );
+    }
+    return content;
+  }
+
+  /// 紧凑槽位缺图提示（避免在小尺寸公式框内触发 RenderFlex overflow 或深色白底字盲区）
+  Widget _missingCompact() {
+    return const Icon(
+      Icons.image_not_supported_outlined,
+      size: 16,
+      color: Colors.black54,
     );
   }
 
@@ -186,7 +290,7 @@ class _ImageViewerPage extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       // 全屏看图需要中性纯黑压场，让图不受任何主题底色干扰——
-      // 这是刻意脱离主题色板的媒体查看器惯例
+      // 图片本身垫纯白底，确保透明黑字公式图在全屏查看时清晰可见
       backgroundColor: Colors.black,
       body: GestureDetector(
         onTap: () => Navigator.of(context).pop(),
@@ -195,7 +299,11 @@ class _ImageViewerPage extends StatelessWidget {
             maxScale: 6,
             child: Hero(
               tag: heroTag,
-              child: Image.memory(image.content, fit: BoxFit.contain),
+              child: Container(
+                color: Colors.white,
+                padding: const EdgeInsets.all(6),
+                child: Image.memory(image.content, fit: BoxFit.contain),
+              ),
             ),
           ),
         ),

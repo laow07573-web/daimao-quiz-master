@@ -1677,6 +1677,7 @@ $chunk
    - 页面上没有题目时返回 {"questions": []}
    - 题干跨多行时，合并成一个完整题干（去掉不必要的换行）
    - 配伍选择题（B 型题 / `[1~4 题共用选项]` / 共用备选答案）：将前面共用的 A~E 选项完整复制到组内每一道小题的 options 数组中，question_type 设为 single_choice（多选则 multi_choice），不得留空 options 或误判为填空题；题干括号中嵌有答案字母（如 `真溶液（A）。`）时提取到 correct_answer 并清空括号内的字母
+   - 数学/电工/物理公式、分数、根号、上下标与希腊字母（如 `R₁`、`Z₁`、`φ₁`、`√3`）必须完整保留并转为规范 Unicode 或用 `\$...\$` 包裹的 LaTeX（如 `\$\\frac{a}{b}\$`、`\$\\lim_{x\\to 0}\$`、`\$\\int_0^1 x\\,dx\$`），不得漏掉变量字母或符号
 ''';
 
   /// 单页视觉切题（供流式导入逐页调用）。
@@ -1793,13 +1794,20 @@ $chunk
       Uint8List jpeg, int bankId, String now,
       {AIParseCancellationToken? cancelToken}) async {
     try {
+      final useVision = _settings.useIndependentVisionModel;
+      final endpoint =
+          useVision ? _settings.effectiveVisionEndpoint : _settings.apiEndpoint;
+      final apiKey =
+          useVision ? _settings.effectiveVisionApiKey : _settings.apiKey;
+      final model =
+          useVision ? _settings.effectiveVisionModel.trim() : _settings.model;
       final b64 = base64Encode(jpeg);
       final response = await _postWithCancel(
         _client.post(
-          ApiEndpoint.resolve(_settings.apiEndpoint),
-          headers: await _headers(),
+          ApiEndpoint.resolve(endpoint),
+          headers: await _headersFor(endpoint, apiKey),
           body: jsonEncode({
-            'model': _settings.model,
+            'model': model,
             'messages': [
               {
                 'role': 'user',

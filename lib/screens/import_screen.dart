@@ -31,8 +31,12 @@ class _ImportScreenState extends State<ImportScreen> {
   List<String> _selectedFiles = [];
 
   /// 扫描版 PDF 的页范围与预估（只对「选中单个 PDF」生效）。
-  /// 页数来自 PdfImportService.pageCount（只读页数、不渲染）。
+  /// 信息来自 PdfImportService.probe（只读页数与前几页文字层、不渲染）。
   int? _pdfPageCount;
+  PdfProbeInfo? _pdfProbe;
+  PdfImportMode _pdfMode = PdfImportMode.standard;
+  bool _docxUseOnlineOcr = false;
+  int _probeSeq = 0;
   final _pageFromCtrl = TextEditingController();
   final _pageToCtrl = TextEditingController();
 
@@ -307,27 +311,50 @@ class _ImportScreenState extends State<ImportScreen> {
     );
   }
 
-  /// 探测选中 PDF 的页数，用于「页范围 + 预估」。
-  /// 只读页数、不渲染，代价很小；失败就静默不显示（不影响导入本身）。
+  /// 探测选中 PDF 的页数、是否疑似扫描件及数学公式乱码提示。
+  /// 只读页数与前几页文字层、不渲染；带序号防异步竞态，每次切换文件重置页范围防止旧范围截断新文件。
   Future<void> _probePdf() async {
-    if (_selectedFiles.length != 1 ||
-        !_selectedFiles.first.toLowerCase().endsWith('.pdf')) {
-      if (mounted && _pdfPageCount != null) {
-        setState(() => _pdfPageCount = null);
+    final seq = ++_probeSeq;
+    _pageFromCtrl.clear();
+    _pageToCtrl.clear();
+    if (mounted) {
+      context.read<AppState>().setImportPageRange(null, null);
+    }
+    final aiFiles = _selectedFiles.where(_isAiDoc).toList();
+    final targetPath = aiFiles.isEmpty ? null : aiFiles.first;
+    if (targetPath == null || !targetPath.toLowerCase().endsWith('.pdf')) {
+      if (mounted &&
+          (_pdfPageCount != null ||
+              _pdfProbe != null ||
+              _pdfMode != PdfImportMode.standard)) {
+        setState(() {
+          _pdfPageCount = null;
+          _pdfProbe = null;
+          _pdfMode = PdfImportMode.standard;
+        });
       }
       return;
     }
     try {
-      final n = await PdfImportService.pageCount(_selectedFiles.first);
-      if (!mounted) return;
+      final info = await PdfImportService.probe(targetPath);
+      if (!mounted || seq != _probeSeq) return;
+      final onlineReady = context.read<AppState>().settings.isOnlineOcrReady;
       setState(() {
-        _pdfPageCount = n;
-        if (_pageFromCtrl.text.trim().isEmpty) _pageFromCtrl.text = '1';
-        if (_pageToCtrl.text.trim().isEmpty) _pageToCtrl.text = '$n';
+        _pdfProbe = info;
+        _pdfPageCount = info.pageCount;
+        _pdfMode =
+            onlineReady ? PdfImportMode.onlineOcr : PdfImportMode.standard;
+        _pageFromCtrl.text = '1';
+        _pageToCtrl.text = '${info.pageCount}';
       });
       _applyRange();
     } catch (_) {
-      if (mounted) setState(() => _pdfPageCount = null);
+      if (!mounted || seq != _probeSeq) return;
+      setState(() {
+        _pdfPageCount = null;
+        _pdfProbe = null;
+        _pdfMode = PdfImportMode.standard;
+      });
     }
   }
 
@@ -643,12 +670,19 @@ class _ImportScreenState extends State<ImportScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              '共 ${_pdfPageCount!} 页 · ${_estimateLine(_pdfPageCount!)}',
+                              _pdfMode == PdfImportMode.onlineOcr
+                                  ? '共 ${_pdfPageCount!} 页 · 在线 OCR 将上传整份文档'
+                                  : (_pdfMode == PdfImportMode.pageVision
+                                      ? '共 ${_pdfPageCount!} 页 · 逐页交视觉模型识公式/图'
+                                      : (_pdfProbe?.likelyScanned == true
+                                          ? '共 ${_pdfPageCount!} 页 · ${_estimateLine(_pdfPageCount!)}'
+                                          : '共 ${_pdfPageCount!} 页 · 文字版 PDF（可本机直接提取）')),
                               style: TextStyle(
                                   fontSize: MaoType.body,
                                   color: ac.textSecondary),
                             ),
-                            if (_pdfPageCount! > 100)
+                            if (_pdfPageCount! > 100 &&
+                                _pdfMode != PdfImportMode.onlineOcr)
                               Padding(
                                 padding: const EdgeInsets.only(top: 4),
                                 child: Text(
@@ -658,55 +692,207 @@ class _ImportScreenState extends State<ImportScreen> {
                                       color: ac.warning),
                                 ),
                               ),
-                            const SizedBox(height: 8),
+                            if (_pdfMode != PdfImportMode.onlineOcr) ...[
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text('只导这些页',
+                                      style: TextStyle(
+                                          fontSize: MaoType.body,
+                                          color: ac.textSecondary)),
+                                  SizedBox(
+                                    width: 64,
+                                    child: TextField(
+                                      controller: _pageFromCtrl,
+                                      keyboardType: TextInputType.number,
+                                      enabled: !isProcessing,
+                                      decoration: const InputDecoration(
+                                          isDense: true,
+                                          labelText: '从',
+                                          border: OutlineInputBorder()),
+                                      onChanged: (_) => _applyRange(),
+                                    ),
+                                  ),
+                                  Text('–',
+                                      style:
+                                          TextStyle(color: ac.textSecondary)),
+                                  SizedBox(
+                                    width: 64,
+                                    child: TextField(
+                                      controller: _pageToCtrl,
+                                      keyboardType: TextInputType.number,
+                                      enabled: !isProcessing,
+                                      decoration: const InputDecoration(
+                                          isDense: true,
+                                          labelText: '到',
+                                          border: OutlineInputBorder()),
+                                      onChanged: (_) => _applyRange(),
+                                    ),
+                                  ),
+                                  Text('留空 = 全部',
+                                      style: TextStyle(
+                                          fontSize: MaoType.caption,
+                                          color: ac.textSecondary)),
+                                ],
+                              ),
+                            ],
+                            const SizedBox(height: 10),
+                            Text('解析模式',
+                                style: TextStyle(
+                                    fontSize: MaoType.caption,
+                                    fontWeight: FontWeight.w600,
+                                    color: ac.textPrimary)),
+                            const SizedBox(height: 6),
                             Wrap(
                               spacing: 8,
-                              runSpacing: 8,
-                              crossAxisAlignment: WrapCrossAlignment.center,
+                              runSpacing: 6,
                               children: [
-                                Text('只导这些页',
-                                    style: TextStyle(
-                                        fontSize: MaoType.body,
-                                        color: ac.textSecondary)),
-                                SizedBox(
-                                  width: 64,
-                                  child: TextField(
-                                    controller: _pageFromCtrl,
-                                    keyboardType: TextInputType.number,
-                                    enabled: !isProcessing,
-                                    decoration: const InputDecoration(
-                                        isDense: true,
-                                        labelText: '从',
-                                        border: OutlineInputBorder()),
-                                    onChanged: (_) => _applyRange(),
+                                for (final mode in PdfImportMode.values)
+                                  MJChip(
+                                    label: mode.label,
+                                    selected: _pdfMode == mode,
+                                    onTap: isProcessing
+                                        ? null
+                                        : () => setState(() => _pdfMode = mode),
                                   ),
-                                ),
-                                Text('–',
-                                    style: TextStyle(color: ac.textSecondary)),
-                                SizedBox(
-                                  width: 64,
-                                  child: TextField(
-                                    controller: _pageToCtrl,
-                                    keyboardType: TextInputType.number,
-                                    enabled: !isProcessing,
-                                    decoration: const InputDecoration(
-                                        isDense: true,
-                                        labelText: '到',
-                                        border: OutlineInputBorder()),
-                                    onChanged: (_) => _applyRange(),
-                                  ),
-                                ),
-                                Text('留空 = 全部',
-                                    style: TextStyle(
-                                        fontSize: MaoType.caption,
-                                        color: ac.textSecondary)),
                               ],
                             ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _pdfMode.hint,
+                              style: TextStyle(
+                                  fontSize: MaoType.caption,
+                                  color: ac.textSecondary),
+                            ),
+                            if (_pdfProbe?.hasFormulaWarning == true)
+                              Container(
+                                width: double.infinity,
+                                margin: const EdgeInsets.only(top: 8),
+                                padding: const EdgeInsets.all(MaoSpace.xs),
+                                decoration: BoxDecoration(
+                                  color: ac.warning.withOpacity(0.1),
+                                  borderRadius:
+                                      BorderRadius.circular(MaoRadius.small),
+                                  border: Border.all(
+                                      color: ac.warning.withOpacity(0.45)),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Icon(Icons.warning_amber_rounded,
+                                        size: 16, color: ac.warning),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        _pdfProbe!.warningHint!,
+                                        style: TextStyle(
+                                            fontSize: MaoType.caption,
+                                            color: ac.warning),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            if (_pdfMode == PdfImportMode.pageVision &&
+                                !appState.settings.useIndependentVisionModel &&
+                                (appState.settings.model
+                                        .toLowerCase()
+                                        .contains('deepseek-chat') ||
+                                    appState.settings.model
+                                        .toLowerCase()
+                                        .contains('deepseek-reasoner')))
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Text(
+                                  '提示：当前主模型（${appState.settings.model}）可能不支持看图，建议在「设置 → AI 接口」开启独立视觉模型（如 Qwen-VL / GLM-4V）',
+                                  style: TextStyle(
+                                      fontSize: MaoType.caption,
+                                      color: ac.warning),
+                                ),
+                              ),
+                            if (_pdfMode == PdfImportMode.onlineOcr &&
+                                !appState.settings.isOnlineOcrReady)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '尚未配置「在线解析」通道或 API Key',
+                                        style: TextStyle(
+                                            fontSize: MaoType.caption,
+                                            color: ac.danger),
+                                      ),
+                                    ),
+                                    TextButton(
+                                      onPressed: () => Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (_) => const SettingsScreen(
+                                              group: SettingsGroup.advanced),
+                                        ),
+                                      ),
+                                      child: const Text('去配置'),
+                                    ),
+                                  ],
+                                ),
+                              ),
                           ],
                         ),
                       ),
                       const SizedBox(height: 8),
                     ],
+                    if (_selectedFiles.where(_isAiDoc).isNotEmpty &&
+                        _selectedFiles
+                            .where(_isAiDoc)
+                            .first
+                            .toLowerCase()
+                            .endsWith('.docx') &&
+                        appState.settings.isOnlineOcrReady)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                MJChip(
+                                  dense: true,
+                                  label: '本地提取（保留 Word 图片）',
+                                  selected: !_docxUseOnlineOcr,
+                                  onTap: isProcessing
+                                      ? null
+                                      : () => setState(
+                                          () => _docxUseOnlineOcr = false),
+                                ),
+                                MJChip(
+                                  dense: true,
+                                  label: '在线 OCR（纯文本）',
+                                  selected: _docxUseOnlineOcr,
+                                  onTap: isProcessing
+                                      ? null
+                                      : () => setState(
+                                          () => _docxUseOnlineOcr = true),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              _docxUseOnlineOcr
+                                  ? '在线 OCR 可处理含旧式 WMF/EMF 公式的 Word，但不会保留原内嵌图片。'
+                                  : '默认本地提取可完整保留 Word 内嵌图片与原生公式。',
+                              style: TextStyle(
+                                  fontSize: MaoType.caption,
+                                  color: ac.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
                     for (var index = 0; index < _selectedFiles.length; index++)
                       Card(
                         margin: const EdgeInsets.only(bottom: 6),
@@ -721,8 +907,11 @@ class _ImportScreenState extends State<ImportScreen> {
                             icon: const Icon(Icons.close, size: 18),
                             onPressed: isProcessing
                                 ? null
-                                : () => setState(
-                                    () => _selectedFiles.removeAt(index)),
+                                : () {
+                                    setState(
+                                        () => _selectedFiles.removeAt(index));
+                                    _probePdf();
+                                  },
                           ),
                         ),
                       ),
@@ -867,12 +1056,72 @@ class _ImportScreenState extends State<ImportScreen> {
                                     .where((f) =>
                                         f.toLowerCase().endsWith('.json'))
                                     .toList();
+                                final firstAiIsPdf = aiFiles.isNotEmpty &&
+                                    aiFiles.first
+                                        .toLowerCase()
+                                        .endsWith('.pdf');
+                                final selectedMode = firstAiIsPdf
+                                    ? _pdfMode
+                                    : (_docxUseOnlineOcr &&
+                                            appState.settings.isOnlineOcrReady
+                                        ? PdfImportMode.onlineOcr
+                                        : PdfImportMode.standard);
+                                if (firstAiIsPdf &&
+                                    selectedMode == PdfImportMode.onlineOcr &&
+                                    !appState.settings.isOnlineOcrReady) {
+                                  showMaoDialog<void>(
+                                    context: context,
+                                    builder: (dlgCtx) => AlertDialog(
+                                      title: const Text('尚未配置在线解析'),
+                                      content: const Text(
+                                          '当前选择了「在线 OCR」模式，但尚未启用通道或填写 API Key。请前往「设置 → 高级 → 在线解析」完成配置，或切回「标准提取 / 整页视觉」。'),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () =>
+                                              Navigator.pop(dlgCtx),
+                                          child: const Text('知道了'),
+                                        ),
+                                        FilledButton.icon(
+                                          icon: const Icon(Icons.settings,
+                                              size: 16),
+                                          label: const Text('去配置'),
+                                          onPressed: () {
+                                            Navigator.pop(dlgCtx);
+                                            Navigator.push(
+                                              context,
+                                              MaterialPageRoute(
+                                                builder: (_) =>
+                                                    const SettingsScreen(
+                                                        group: SettingsGroup
+                                                            .advanced),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  return;
+                                }
+                                // 在线 OCR 上传整份文档，显式清掉旧页范围以免影响后续导入
+                                if (selectedMode == PdfImportMode.onlineOcr) {
+                                  appState.setImportPageRange(null, null);
+                                }
                                 MJImportTask.discarded = false;
                                 unawaited(appState.startBackgroundImport(
                                   jsonFiles: jsonFiles,
                                   aiFiles: aiFiles,
+                                  pdfMode: selectedMode,
                                 ));
-                                setState(() => _selectedFiles.clear());
+                                _pageFromCtrl.clear();
+                                _pageToCtrl.clear();
+                                setState(() {
+                                  _selectedFiles.clear();
+                                  _pdfPageCount = null;
+                                  _pdfProbe = null;
+                                  _pdfMode = PdfImportMode.standard;
+                                  _docxUseOnlineOcr = false;
+                                });
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
                                       content:

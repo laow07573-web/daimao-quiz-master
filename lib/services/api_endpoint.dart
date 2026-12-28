@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 /// API 地址归一化 + 连通性诊断（v1.28）
 ///
@@ -77,6 +78,9 @@ class ApiEndpoint {
     if (pct >= 0) {
       h = h.substring(0, pct);
     }
+    while (h.endsWith('.')) {
+      h = h.substring(0, h.length - 1);
+    }
     return h;
   }
 
@@ -92,15 +96,65 @@ class ApiEndpoint {
     return true;
   }
 
+  static bool _isBlockedIpv4Bytes(List<int> b) {
+    if (b.length != 4) return false;
+    // 0.0.0.0/8 (unspecified)
+    if (b[0] == 0) return true;
+    // 169.254.0.0/16 (cloud IMDS / link-local)
+    if (b[0] == 169 && b[1] == 254) return true;
+    // 100.100.100.200 (Alibaba Cloud metadata)
+    if (b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 200) return true;
+    return false;
+  }
+
   static bool _isBlockedMetadataOrLinkLocalHost(String host) {
     final h = _normalizeHost(host);
     if (h == '0.0.0.0' ||
         h == '::' ||
+        h == '0:0:0:0:0:0:0:0' ||
         h == 'metadata.google.internal' ||
         h == 'metadata') {
       return true;
     }
-    return h.startsWith('169.254.') || h.startsWith('fe80:');
+    if (h.startsWith('169.254.') ||
+        h.startsWith('fe80:') ||
+        h.startsWith('fd00:ec2:')) {
+      return true;
+    }
+    final addr = InternetAddress.tryParse(h);
+    if (addr != null) {
+      final raw = addr.rawAddress;
+      if (addr.type == InternetAddressType.IPv4) {
+        return _isBlockedIpv4Bytes(raw);
+      }
+      if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+        // :: (all zeros)
+        if (raw.every((x) => x == 0)) return true;
+        // fe80::/10 (IPv6 link-local: fe80..febf)
+        if (raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80) return true;
+        // fd00:ec2::254 (AWS IPv6 IMDS)
+        if (raw[0] == 0xfd &&
+            raw[1] == 0x00 &&
+            raw[2] == 0x0e &&
+            raw[3] == 0xc2 &&
+            raw[14] == 0x02 &&
+            raw[15] == 0x54) {
+          return true;
+        }
+        // IPv4-mapped IPv6 ::ffff:a.b.c.d
+        var isV4Mapped = true;
+        for (var i = 0; i < 10; i++) {
+          if (raw[i] != 0) {
+            isV4Mapped = false;
+            break;
+          }
+        }
+        if (isV4Mapped && raw[10] == 0xff && raw[11] == 0xff) {
+          return _isBlockedIpv4Bytes(raw.sublist(12, 16));
+        }
+      }
+    }
+    return false;
   }
 
   static bool _isSafeUri(Uri uri) {

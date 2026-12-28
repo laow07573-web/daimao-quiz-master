@@ -876,16 +876,40 @@ void main() {
       expect(pageCalls, 1);
       expect(res.failedChunks, 1);
 
-      // DeepSeekFileService 遇到轮询 401 在首轮即抛出异常而不空转 5 分钟
+      // DeepSeekFileService 调用 /v1/tools/ocr 遇 401 立即失败
       final tmpPdf = File('${tmpDir.path}/dummy.pdf');
       await tmpPdf.writeAsBytes(utf8.encode('%PDF-1.4\n'));
-      var pollCount = 0;
+      var dsCalls = 0;
       final ds = DeepSeekFileService(
         'sk-test-12345678',
-        client: MockClient.streaming((req, _) async {
+        client: MockClient.streaming((req, bodyStream) async {
+          await bodyStream.toBytes();
+          dsCalls++;
+          expect(req.url.path, '/v1/tools/ocr');
+          return http.StreamedResponse(
+            Stream.value(utf8.encode('{"error":{"message":"unauthorized"}}')),
+            401,
+          );
+        }),
+      );
+      await expectLater(
+        () => ds.extractText(tmpPdf),
+        throwsA(isA<DeepSeekFileException>()),
+      );
+      expect(dsCalls, 1);
+
+      // 异步轮询通道（Kimi / Moonshot）遇到轮询 401 在首轮即抛出异常而不空转，并清理远端文件
+      var pollCount = 0;
+      var deleted = false;
+      final moonshot = OnlineFileParseService(
+        provider: OnlineOcrProvider.moonshot,
+        apiKey: 'sk-test-12345678',
+        pollInterval: const Duration(milliseconds: 1),
+        client: MockClient.streaming((req, bodyStream) async {
+          await bodyStream.toBytes();
           if (req.method == 'POST') {
             return http.StreamedResponse(
-              Stream.value(utf8.encode('{"id":"file_1"}')),
+              Stream.value(utf8.encode('{"id":"file_1","status":"processing"}')),
               200,
             );
           }
@@ -896,14 +920,22 @@ void main() {
               401,
             );
           }
+          if (req.method == 'DELETE') {
+            deleted = true;
+            return http.StreamedResponse(
+              Stream.value(utf8.encode('{"deleted":true}')),
+              200,
+            );
+          }
           return http.StreamedResponse(Stream.value(utf8.encode('{}')), 200);
         }),
       );
       await expectLater(
-        () => ds.extractText(tmpPdf),
-        throwsA(isA<DeepSeekFileException>()),
+        () => moonshot.extractText(tmpPdf),
+        throwsA(isA<OnlineFileParseException>()),
       );
       expect(pollCount, 1);
+      expect(deleted, isTrue);
     });
 
     test('BackupCrypto 头字节受 GCM AAD 保护，篡改版本/迭代码拒绝解密', () {
