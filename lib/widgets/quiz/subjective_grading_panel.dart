@@ -239,7 +239,7 @@ class _SubjectiveGradingPanelState extends State<SubjectiveGradingPanel> {
                           style: MaoType.microStyle
                               .copyWith(color: ac.textTertiary)),
                       const SizedBox(height: 3),
-                      Text(
+                      MathTextRenderer.buildText(
                         widget.userAnswer.trim(),
                         style: MaoType.bodyStyle
                             .copyWith(color: ac.textPrimary, height: 1.5),

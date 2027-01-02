@@ -540,7 +540,7 @@ C. ︱ 1︱＝︱ 2︱＝︱ 3︱ D. 1＝ 2＝ 3
       expect(() => OmmlConverter.convertOmmlElement(parseOMath(nested)),
           returnsNormally);
 
-      // MathTextRenderer 正确渲染 \hat / \dot 与中文下标 $U_线$
+      // MathTextRenderer 使用堆叠 WidgetSpan 渲染 \hat / \dot（避免 MiSans 缺失组合变音符）
       final hatSpans = MathTextRenderer.buildInlineSpans(
         r'$\hat{x} + \dot{y}$',
         const TextStyle(fontSize: 15),
@@ -548,8 +548,9 @@ C. ︱ 1︱＝︱ 2︱＝︱ 3︱ D. 1＝ 2＝ 3
       final hatText = hatSpans.whereType<TextSpan>().map((s) => s.text).join();
       expect(hatText, isNot(contains('hat')));
       expect(hatText, isNot(contains('dot')));
-      expect(hatText, contains('\u0302'));
-      expect(hatText, contains('\u0307'));
+      expect(hatText, isNot(contains('\u0302')));
+      expect(hatText, isNot(contains('\u0307')));
+      expect(hatSpans.whereType<WidgetSpan>().length, equals(2));
 
       final cjkSubSpans = MathTextRenderer.buildInlineSpans(
         r'线电压 $U_线$ 与相电压',

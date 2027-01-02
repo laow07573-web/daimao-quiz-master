@@ -1112,7 +1112,7 @@ $chunk
 13. 题干与选项必须逐字照抄原文，不得改写、缩写、合并或省略任何内容；括号里的年份/级别/考试标签（如"(2016/2018 初级士)"、开头的"(共用题干题)"）属于题干正文，必须原样保留
 14. 每一道题都必须输出，一道都不能少；即使题干很短、看起来不完整，也原样输出，不得跳过、合并或并入上一题
 15. 配伍选择题（B 型题，如「[1~4 题共用选项]」「共用备选答案」，先列出 A~E 选项再列出多道简短小题如「1. 真溶液（A）。」）：必须将前面共用的全部 A~E 选项完整复制到组内**每一道小题**的 options 数组中，每道小题均设为 question_type="single_choice"（多选答案则 "multi_choice"），绝不可留空 options 或误判为填空题；题干括号内若已嵌答案字母，提取到 correct_answer 并将括号置空（如 "真溶液（）。"）
-16. 数学公式与乱码规范：严禁输出私用区乱码方块字符；若原文含数学公式/希腊字母/矩阵/行列式/推导符号，请统一还原为标准 Unicode（λ, α, β, γ, Λ, ∴, ∵, ⇒, ⇔, ≠, ∈, ×）或合法 LaTeX（\$...\$、\\frac{}{}、\\sqrt{}、\\begin{pmatrix}...\\end{pmatrix}、\\begin{vmatrix}...\\end{vmatrix}、\\begin{cases}...\\end{cases}）。单值/单公式计算题用 "calc"；多步推导、证明题（「证明…」）或包含 (1)(2) 多问的高数/线代题统一设为 "jie_da"（简答/问答自评），方便用户对照标准解答。
+16. 数学公式与乱码规范：严禁输出私用区乱码方块字符；若原文含数学公式/希腊字母/矩阵/行列式/推导符号，请统一还原为标准 Unicode（λ, α, β, γ, Λ, ∴, ∵, ⇒, ⇔, ≠, ∈, ×）或用 \$...\$ 包裹的 LaTeX（如 \$\\frac{a}{b}\$、\$\\sqrt{x}\$、\$\\begin{pmatrix}1 & 2 \\\\ 3 & 4\\end{pmatrix}\$）。**JSON 转义铁律：所有反斜杠在 JSON 字符串内必须双写为 `\\`（如 `\\frac`、`\\times`、`\\begin`、`\\right`、`\\theta`）**。单值/单公式计算题用 "calc"；多步推导、证明题（「证明…」）或包含 (1)(2) 多问的高数/线代题统一设为 "jie_da"（简答/问答自评），方便用户对照标准解答。
 17. 从右向左语言（RTL）规范：遇到阿拉伯语、希伯来语、波斯语等 RTL 题目时，严格按原文逻辑顺序保留，绝不倒序重排字符或数字；阿拉伯语选项标识（أ / ب / ج / د）依次映射进 options 数组，correct_answer 统一输出为 A / B / C / D。
 
 请直接返回 JSON：''';
@@ -1299,13 +1299,17 @@ $chunk
               detectedType == 'multi_choice')
           ? answer.toUpperCase()
           : answer;
-      final cleanTitle = MathSymbolNormalizer.normalize(title);
+      final cleanTitle =
+          MathSymbolNormalizer.normalize(repairCorruptedLatexControlChars(title));
       final cleanOpts = [
-        for (final o in opts) MathSymbolNormalizer.normalize(o),
+        for (final o in opts)
+          MathSymbolNormalizer.normalize(repairCorruptedLatexControlChars(o)),
       ];
-      final cleanAnswer = MathSymbolNormalizer.normalize(normalizedAnswer);
+      final cleanAnswer = MathSymbolNormalizer.normalize(
+          repairCorruptedLatexControlChars(normalizedAnswer));
       final cleanAnalysis = _nullIfEmpty(
-        MathSymbolNormalizer.normalize(raw['analysis']?.toString().trim() ?? ''),
+        MathSymbolNormalizer.normalize(repairCorruptedLatexControlChars(
+            raw['analysis']?.toString().trim() ?? '')),
       );
       out.add(Question(
         bankId: bankId,
@@ -1677,7 +1681,7 @@ $chunk
    - 页面上没有题目时返回 {"questions": []}
    - 题干跨多行时，合并成一个完整题干（去掉不必要的换行）
    - 配伍选择题（B 型题 / `[1~4 题共用选项]` / 共用备选答案）：将前面共用的 A~E 选项完整复制到组内每一道小题的 options 数组中，question_type 设为 single_choice（多选则 multi_choice），不得留空 options 或误判为填空题；题干括号中嵌有答案字母（如 `真溶液（A）。`）时提取到 correct_answer 并清空括号内的字母
-   - 数学/电工/物理公式、分数、根号、上下标与希腊字母（如 `R₁`、`Z₁`、`φ₁`、`√3`）必须完整保留并转为规范 Unicode 或用 `\$...\$` 包裹的 LaTeX（如 `\$\\frac{a}{b}\$`、`\$\\lim_{x\\to 0}\$`、`\$\\int_0^1 x\\,dx\$`），不得漏掉变量字母或符号
+   - 数学/电工/物理公式、分数、根号、上下标与希腊字母（如 `R₁`、`Z₁`、`φ₁`、`√3`）必须完整保留并转为规范 Unicode 或用 `\$...\$` 包裹的 LaTeX（如 `\$\\\\frac{a}{b}\$`、`\$\\\\lim_{x\\\\to 0}\$`、`\$\\\\int_0^1 x\\\\,dx\$`）；**JSON 字符串中所有反斜杠必须双写为 `\\\\`**，不得漏掉变量字母或符号
 ''';
 
   /// 单页视觉切题（供流式导入逐页调用）。
@@ -1923,6 +1927,106 @@ $chunk
     return s;
   }
   
+  static final RegExp _latexJsonEscapeHazard = RegExp(
+    r'(?:frac|forall|frown|flat|times|theta|vartheta|tau|tanh|text|textrm|textbf|textit|textsf|texttt|tilde|widetilde|tfrac|triangle|therefore|begin|beta|binom|bmod|Big|bigg|Bigg|bigl|bigr|Bigl|Bigr|boldsymbol|boxed|bot|bullet|right|rightarrow|Rightarrow|rho|varrho|rangle|rceil|rfloor|neq|nabla|notin|neg|nexists|nonumber|notag|natural)(?![A-Za-z])',
+  );
+
+  /// 在 `jsonDecode` 前修复 LLM 忘记双写反斜杠的 LaTeX JSON 字符串
+  /// （如 `"\frac{1}{2}"` / `"\times"` / `"\begin{pmatrix}"` / `"\right"`）。
+  @visibleForTesting
+  static String repairJsonLatexEscapes(String rawJson) {
+    final buf = StringBuffer();
+    var inString = false;
+    var i = 0;
+    final len = rawJson.length;
+    while (i < len) {
+      final ch = rawJson[i];
+      if (!inString) {
+        buf.write(ch);
+        if (ch == '"') inString = true;
+        i++;
+        continue;
+      }
+      if (ch == '"') {
+        buf.write(ch);
+        inString = false;
+        i++;
+        continue;
+      }
+      if (ch == r'\' && i + 1 < len) {
+        final next = rawJson[i + 1];
+        // 已是双反斜杠 `\\` 或合法 JSON 转义 `\"`, `\/`, `\uXXXX` → 原样保留
+        if (next == r'\' || next == '"' || next == '/' || next == 'u') {
+          buf.write(ch);
+          buf.write(next);
+          i += 2;
+          continue;
+        }
+        // \f \t \b \r \n 若后面紧跟已知无歧义 LaTeX 命令词，补成 `\\` 防止被 jsonDecode 吞成控制字符
+        if ((next == 'f' ||
+                next == 't' ||
+                next == 'b' ||
+                next == 'r' ||
+                next == 'n') &&
+            _latexJsonEscapeHazard.matchAsPrefix(rawJson, i + 1) != null) {
+          buf.write(r'\\');
+          buf.write(next);
+          i += 2;
+          continue;
+        }
+        // 其它非 JSON 合法转义（如 `\alpha`, `\sqrt`, `\cdot`, `\lim`）也必须双写
+        if (next != 'f' &&
+            next != 't' &&
+            next != 'b' &&
+            next != 'r' &&
+            next != 'n') {
+          buf.write(r'\\');
+          buf.write(next);
+          i += 2;
+          continue;
+        }
+        buf.write(ch);
+        buf.write(next);
+        i += 2;
+        continue;
+      }
+      buf.write(ch);
+      i++;
+    }
+    return buf.toString();
+  }
+
+  /// 修复历史或第三方返回 JSON 中已被错误解析成控制字符的 LaTeX 命令
+  /// （如 `<FF>rac` → `\frac`、`<BS>egin` → `\begin`、`<TAB>imes` → `\times`、`<CR>ight` → `\right`）。
+  @visibleForTesting
+  static String repairCorruptedLatexControlChars(String text) {
+    if (!text.contains('\f') &&
+        !text.contains('\b') &&
+        !text.contains('\t') &&
+        !text.contains('\r')) {
+      return text;
+    }
+    return text
+        .replaceAllMapped(
+          RegExp(r'\f(rac|orall|rown|lat)(?![A-Za-z])'),
+          (m) => '\\f${m.group(1)}',
+        )
+        .replaceAllMapped(
+          RegExp(
+              r'\x08(egin|eta|inom|mod|ig[lr]|ig[gl]r|oldsymbol|oxed|ot|ullet)(?![A-Za-z])'),
+          (m) => '\\b${m.group(1)}',
+        )
+        .replaceAllMapped(
+          RegExp(
+              r'\t(imes|heta|au|anh|ext|extrm|extbf|extit|extsf|exttt|ilde|frac|riangle|herefore)(?![A-Za-z])'),
+          (m) => '\\t${m.group(1)}',
+        )
+        .replaceAllMapped(
+          RegExp(r'\r(ight|ightarrow|ightleftharpoons|ho|angle|ceil|floor)(?![A-Za-z])'),
+          (m) => '\\r${m.group(1)}',
+        );
+  }
+
   static Map<String, dynamic> _extractJsonBody(String s) {
     // 剥前后花括号外的散落文本。
     final first = s.indexOf('{');
@@ -1930,7 +2034,12 @@ $chunk
     if (first >= 0 && last > first) {
       s = s.substring(first, last + 1);
     }
-    final decoded = jsonDecode(s);
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(s);
+    } on FormatException {
+      decoded = jsonDecode(repairJsonLatexEscapes(s));
+    }
     return decoded is Map<String, dynamic>
         ? decoded
         : (decoded is Map ? Map<String, dynamic>.from(decoded) : <String, dynamic>{});
@@ -2375,7 +2484,7 @@ $chunk
 SCORE: <0到10的整数>/10 | <PASS或FAIL，>=6分为PASS>
 **答对要点**：简明指出学生答对的核心步骤、概念或等价结论
 **遗漏/偏差**：精准定位缺失条件、漏写的步骤或算错的具体环节（用 !!关键词!! 标出关键错误；若完全正确可写"无明显偏差"）
-**参考补充**：按规范教辅表述补全最易丢分的关键句或公式（用 ==关键词== 标出核心词）
+**参考补充**：按规范教辅表述补全最易丢分的关键句或公式（用 ==关键词== 标出核心词；行内公式用 \$...\$、独立公式用 \$\$...\$\$ 包裹，严禁裸写 \\frac/\\sqrt，严禁在公式内嵌套 == 或 !!）
 
 $materialBlock【题目】${question.title}
 【参考答案】${question.correctAnswer}
@@ -2400,7 +2509,7 @@ $materialBlock【题目】${question.title}
         : '';
     final prompt = '''你是一个高精度的手写数学/理工/医学作答 OCR 转写引擎$subjectLine。
 请忠实转写图片中学生写下的所有文字、公式、推导步骤与最终结论：
-- 数学公式、分数、根号、行列式、矩阵一律使用标准 LaTeX（如 `\\begin{pmatrix} ... \\end{pmatrix}`、`\\begin{vmatrix} ... \\end{vmatrix}`、`\\frac{a}{b}`）；
+- 数学公式、分数、根号、行列式、矩阵一律用 `\$...\$`（行内）或 `\$\$...\$\$`（独立成段）包裹标准 LaTeX（如 `\$\$\\begin{pmatrix} ... \\end{pmatrix}\$\$`、`\$\$\\begin{vmatrix} ... \\end{vmatrix}\$\$`、`\$\\frac{a}{b}\$`），严禁输出裸 LaTeX 命令；
 - 严格忠实于图片原貌：不要纠正学生的计算错误，不要补写跳过的步骤，不要评价对错，不要添加解题解析；
 - 按图片书写顺序逐行输出，若有划掉/涂改的草稿请忽略涂改部分，仅保留最终保留的内容；
 - 若图片局部字迹模糊无法辨认，用 `[字迹模糊]` 标出，不要猜测。
@@ -2532,10 +2641,10 @@ $materialBlock【题目】${question.title}
 
 严格按以下格式输出（第一行必须严格遵守，便于解析）：
 SCORE: <0到10的整数>/10 | <PASS或FAIL，>=6分为PASS>
-**作答识别**：用简洁文本与标准 LaTeX 忠实摘录图片中学生的关键步骤与最终结论
+**作答识别**：用简洁文本忠实摘录图片中学生的关键步骤与最终结论（公式一律用 \$...\$ 或 \$\$...\$\$ 包裹）
 **答对要点**：简明指出学生答对的核心步骤、概念或等价结论
 **遗漏/偏差**：精准定位缺失条件、漏写的步骤或算错的具体环节（用 !!关键词!! 标出关键错误；若完全正确写"无明显偏差"）
-**参考补充**：按规范教辅表述补全关键推导或易漏条件（用 ==关键词== 标出核心词）
+**参考补充**：按规范教辅表述补全关键推导或易漏条件（用 ==关键词== 标出核心词；严禁在公式内嵌套 == 或 !!）
 
 $materialBlock【题目】${question.title}
 【参考答案】${question.correctAnswer}$typedBlock''';
@@ -2700,6 +2809,7 @@ ${question.options.isNotEmpty ? '选项：\n${question.optionsWithLabels.join('\
 $detail$marking
 # 输出格式
 - 用 Markdown 输出，**默认用段落和列表**。
+- 数学公式统一使用 `\$...\$`（行内）或 `\$\$...\$\$`（独立块级公式，首尾单独成行），严禁裸写 `\\frac`/`\\sqrt` 等无定界符 LaTeX；不要在公式内部嵌套 `==` 或 `!!`。
 - 只有当「对比多项、罗列多条」时，才用 Markdown 表格（| 表头 | ... | + | --- | 分隔行）；其余情况不要用表格。
 - 不要输出 JSON 或代码块包裹正文。''';
   }
@@ -3104,7 +3214,7 @@ $statsText
 请用**严谨、自然、直切本质**的学术解析语言作答：
 - 像正规权威教辅的答案解析一样，先亮出依据与思路，再把关键推导或概念辨析讲透；
 - **严禁模板化与凑数**：禁止使用死板的固定套话栏目，禁止强行编造口诀，不要复述题干凑字数，不要写空洞的总结语；
-- 若题干给出等价条件或公式，请准确使用标准 LaTeX 书写；
+- 数学公式格式：行内公式统一用 `\$...\$` 包裹，独立公式块统一用 `\$\$...\$\$`（或 `\\[` 与 `\\]`）包裹并单独成行；严禁裸写 `\\frac`/`\\sqrt` 等无定界符命令，严禁把 `==` 或 `!!` 写进公式内部；优先使用标准 LaTeX 表达分式、矩阵、行列式与积分；
 - 只有题目确实存在易混概念、边界条件或符号陷阱时，才补充简短的「易错提醒」。
 
 # 题目

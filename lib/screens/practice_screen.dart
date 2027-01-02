@@ -3,7 +3,11 @@ import '../services/theme_service.dart';
 import '../widgets/kit/mj_kit.dart';
 import 'package:flutter/material.dart';
 import '../models/question.dart';
+import '../utils/math_text_renderer.dart';
+import '../utils/option_shuffler.dart';
+import '../widgets/quiz/shuffle_mapping_note.dart';
 import '../utils/responsive.dart';
+import '../widgets/ai_response_widget.dart';
 import '../widgets/answer_sheet_widget.dart';
 import 'quiz_screen.dart';
 
@@ -158,6 +162,9 @@ class PracticeResultScreen extends StatefulWidget {
   /// v1.0.2 七项改进：复盘答题卡状态（已答 + 判定结果）
   final List<PracticeAnswerState> answerStates;
 
+  /// 若本场开启了选项乱序，保存各题的展示↔原始置换映射。
+  final Map<int, OptionShuffleMap> optionShuffles;
+
   const PracticeResultScreen(
       {super.key,
       required this.correct,
@@ -171,7 +178,8 @@ class PracticeResultScreen extends StatefulWidget {
       required this.wrongList,
       required this.questions,
       required this.answers,
-      this.answerStates = const []});
+      this.answerStates = const [],
+      this.optionShuffles = const {}});
 
   @override
   State<PracticeResultScreen> createState() => _PracticeResultScreenState();
@@ -268,6 +276,17 @@ class _PracticeResultScreenState extends State<PracticeResultScreen> {
                 ...widget.wrongList.map((w) {
                   final q = w['q'] as Question, ua = w['ua'] as String;
                   final idx = (w['idx'] as int?) ?? -1;
+                  final shuffle = idx >= 0 ? widget.optionShuffles[idx] : null;
+                  final isChoice = q.questionType == 'single_choice' ||
+                      q.questionType == 'multi_choice';
+                  final isMulti = q.questionType == 'multi_choice';
+                  final displayUa = (shuffle != null && isChoice)
+                      ? shuffle.originalAnswerToDisplay(ua, isMulti: isMulti)
+                      : ua;
+                  final displayCa = (shuffle != null && isChoice)
+                      ? shuffle.originalAnswerToDisplay(q.correctAnswer,
+                          isMulti: isMulti)
+                      : q.correctAnswer;
                   return Card(
                       key: idx >= 0 ? (_tileKeys[idx] ??= GlobalKey()) : null,
                       child: ExpansionTile(
@@ -276,12 +295,22 @@ class _PracticeResultScreenState extends State<PracticeResultScreen> {
                             radius: 16,
                             child:
                                 Icon(Icons.close, color: ac.danger, size: 16)),
-                        title: Text(q.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: MaoType.body)),
-                        subtitle: Text('你的答案: $ua  →  正确答案: ${q.correctAnswer}',
-                            style: const TextStyle(fontSize: MaoType.caption)),
+                        title: MathTextRenderer.buildText(
+                          q.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: MaoType.body,
+                            color: ac.textPrimary,
+                          ),
+                        ),
+                        subtitle: MathTextRenderer.buildText(
+                          '你的答案: $displayUa  →  正确答案: $displayCa',
+                          style: TextStyle(
+                            fontSize: MaoType.caption,
+                            color: ac.textSecondary,
+                          ),
+                        ),
                         children: [
                           Padding(
                               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -293,12 +322,25 @@ class _PracticeResultScreenState extends State<PracticeResultScreen> {
                                         style: TextStyle(
                                             fontWeight: FontWeight.bold,
                                             fontSize: MaoType.body)),
+                                    if (shuffle != null &&
+                                        shuffle.isShuffled) ...[
+                                      const SizedBox(height: 6),
+                                      ShuffleMappingNote(
+                                        hint: shuffle.mappingHint(),
+                                      ),
+                                    ],
                                     const SizedBox(height: 4),
-                                    Text(q.analysis ?? '暂无解析',
-                                        style: TextStyle(
+                                    (q.analysis?.trim().isNotEmpty ?? false)
+                                        ? AiResponseWidget(
+                                            text: q.analysis!.trim(),
                                             fontSize: MaoType.body,
                                             color: ac.textSecondary,
-                                            height: 1.5))
+                                          )
+                                        : Text('暂无解析',
+                                            style: TextStyle(
+                                                fontSize: MaoType.body,
+                                                color: ac.textSecondary,
+                                                height: 1.5))
                                   ]))
                         ],
                       ));

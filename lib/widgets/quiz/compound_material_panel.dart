@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import '../../models/question_image.dart';
 import '../../services/theme_service.dart';
 import '../../utils/design_tokens.dart';
+import '../../utils/math_text_renderer.dart';
+import '../../utils/question_image_tokens.dart';
 import '../kit/mj_kit.dart';
 import '../kit/mj_rich_question_text.dart';
 
@@ -124,8 +126,8 @@ class CompoundMaterialPanel extends StatelessWidget {
               child: collapsed
                   ? Padding(
                       padding: const EdgeInsets.only(top: MaoSpace.xs),
-                      child: Text(
-                        material.replaceAll('\n', ' '),
+                      child: MathTextRenderer.buildText(
+                        stripImageTokens(material).replaceAll('\n', ' '),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: MaoType.captionStyle

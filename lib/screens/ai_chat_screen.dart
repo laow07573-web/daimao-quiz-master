@@ -8,6 +8,8 @@ import '../models/question.dart';
 import '../services/app_state.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import '../utils/math_text_renderer.dart';
+import '../utils/question_image_tokens.dart';
 import '../utils/responsive.dart';
 import '../widgets/ai_response_widget.dart';
 import '../widgets/kit/mj_kit.dart';
@@ -274,8 +276,8 @@ class _QuestionContextCardState extends State<_QuestionContextCard> {
             ],
           ),
           const SizedBox(height: MaoSpace.xs - 2),
-          Text(
-            q.title,
+          MathTextRenderer.buildText(
+            stripImageTokens(q.title),
             maxLines: _expanded ? 12 : 2,
             overflow: TextOverflow.ellipsis,
             style: MaoType.captionStyle
@@ -290,8 +292,8 @@ class _QuestionContextCardState extends State<_QuestionContextCard> {
                 for (var i = 0; i < q.options.length; i++)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 2),
-                    child: Text(
-                      '${String.fromCharCode(65 + i)}. ${q.options[i]}',
+                    child: MathTextRenderer.buildText(
+                      '${String.fromCharCode(65 + i)}. ${stripImageTokens(q.options[i])}',
                       style: MaoType.captionStyle
                           .copyWith(color: ac.textSecondary),
                     ),
@@ -305,7 +307,7 @@ class _QuestionContextCardState extends State<_QuestionContextCard> {
               Icon(Icons.check_circle_outline, size: 14, color: ac.success),
               const SizedBox(width: 4),
               Expanded(
-                child: Text(
+                child: MathTextRenderer.buildText(
                   '答案 ${q.correctAnswer}',
                   maxLines: _expanded ? null : 2,
                   overflow: _expanded
@@ -416,9 +418,11 @@ class _ChatBubble extends StatelessWidget {
             : Border.all(color: ac.border, width: MaoShadow.hairline),
       ),
       child: isUser
-          ? Text(message.content,
+          ? MathTextRenderer.buildText(
+              message.content,
               style:
-                  MaoType.bodyStyle.copyWith(color: ac.onAccent, height: 1.5))
+                  MaoType.bodyStyle.copyWith(color: ac.onAccent, height: 1.5),
+            )
           : AiResponseWidget(text: message.content, fontSize: MaoType.body - 1),
     );
 

@@ -4,6 +4,7 @@ import '../../models/question.dart';
 import '../../models/question_image.dart';
 import '../../services/theme_service.dart';
 import '../../utils/design_tokens.dart';
+import '../../utils/math_text_renderer.dart';
 import '../../utils/text_direction_helper.dart';
 import '../kit/mj_kit.dart';
 import '../kit/mj_rich_question_text.dart';
@@ -409,15 +410,19 @@ class QuizResultFeedback extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('正确答案: $correctAnswer',
-            style: MaoType.h3Style
-                .copyWith(fontWeight: FontWeight.w600, color: ac.success)),
+        MathTextRenderer.buildText(
+          '正确答案: $correctAnswer',
+          style: MaoType.h3Style
+              .copyWith(fontWeight: FontWeight.w600, color: ac.success),
+        ),
         const SizedBox(height: MaoSpace.xxs),
         // v1.0.2 设计审查修复：答对时「你的答案」不再恒显示错误红色
-        Text('你的答案: $userAnswer',
-            style: MaoType.h3Style.copyWith(
-                fontWeight: FontWeight.w600,
-                color: isCorrect ? ac.success : ac.danger)),
+        MathTextRenderer.buildText(
+          '你的答案: $userAnswer',
+          style: MaoType.h3Style.copyWith(
+              fontWeight: FontWeight.w600,
+              color: isCorrect ? ac.success : ac.danger),
+        ),
       ],
     );
   }

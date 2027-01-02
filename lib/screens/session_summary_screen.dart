@@ -608,7 +608,7 @@ class _SubjectiveGradesReviewSection extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: Text(
+              child: MathTextRenderer.buildText(
                 '第 ${item.index} 题 · ${item.title}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -739,7 +739,7 @@ class _MultimodalGradesSummarySection extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: Text(
+              child: MathTextRenderer.buildText(
                 item.question.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,

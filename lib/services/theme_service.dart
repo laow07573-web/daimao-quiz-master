@@ -404,6 +404,7 @@ class ThemeService extends ChangeNotifier {
       useMaterial3: true,
       brightness: brightness,
       fontFamily: 'MiSans',
+      fontFamilyFallback: kMathFontFallback,
       colorScheme: scheme,
       scaffoldBackgroundColor: c.background,
       textTheme: textTheme,
@@ -420,6 +421,7 @@ class ThemeService extends ChangeNotifier {
         toolbarHeight: 56,
         titleTextStyle: MaoType.h2Style.copyWith(
           fontFamily: 'MiSans',
+          fontFamilyFallback: kMathFontFallback,
           fontSize: MaoType.h1,
           color: c.navForeground,
         ),
@@ -700,6 +702,7 @@ class ThemeService extends ChangeNotifier {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         textStyle: MaoType.captionStyle.copyWith(
           fontFamily: 'MiSans',
+          fontFamilyFallback: kMathFontFallback,
           color: c.textPrimary,
         ),
         decoration: BoxDecoration(
@@ -731,8 +734,24 @@ class ThemeService extends ChangeNotifier {
         labelLarge: MaoType.h3Style.copyWith(color: primary),
         labelMedium: MaoType.captionStyle.copyWith(color: secondary),
         labelSmall: MaoType.microStyle.copyWith(color: secondary),
-      ).apply(fontFamily: 'MiSans');
+      ).apply(
+        fontFamily: 'MiSans',
+        fontFamilyFallback: kMathFontFallback,
+      );
 }
+
+/// 数学与特殊符号跨平台字体回退链（覆盖 MiSans 缺失的箭头、集合、微积分、
+/// 双线体与希腊变体字符）。
+const List<String> kMathFontFallback = [
+  'Segoe UI Symbol',
+  'Cambria Math',
+  'Noto Sans Math',
+  'Noto Sans Symbols 2',
+  'Noto Sans Symbols',
+  'Apple Symbols',
+  'Roboto',
+  'sans-serif',
+];
 
 /// 出场压缩曲线：把运动压进路由窗口的前一段走完，随后保持落定值。
 ///

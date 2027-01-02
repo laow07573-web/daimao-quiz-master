@@ -317,6 +317,10 @@ class _DbErrorAppState extends State<_DbErrorApp> {
       );
 }
 
+/// 全局路由观察者（供主壳感知何时返回栈顶以安全展示非打扰更新弹窗）。
+final RouteObserver<ModalRoute<void>> appRouteObserver =
+    RouteObserver<ModalRoute<void>>();
+
 class FlashcardApp extends StatefulWidget {
   const FlashcardApp({
     super.key,
@@ -342,9 +346,10 @@ class _FlashcardAppState extends State<FlashcardApp> {
     },
   );
 
-  /// 路由观察者：把 push/pop 转给引导，让它跟着用户跳进二级页面继续指
+  /// 路由观察者：把 push/pop 转给引导，同时通知主壳栈顶变化
   late final List<NavigatorObserver> _guideObservers = [
     GuideRouteObserver(_guide),
+    appRouteObserver,
   ];
 
   @override

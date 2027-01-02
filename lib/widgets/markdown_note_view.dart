@@ -8,6 +8,7 @@ import '../utils/design_tokens.dart';
 import '../utils/draft_image_exporter.dart';
 import '../utils/math_text_renderer.dart';
 import '../utils/text_direction_helper.dart';
+import 'math_display_box.dart';
 
 /// 自研轻量 Markdown + Obsidian 富文本渲染器（专用于本地笔记）。
 ///
@@ -67,6 +68,7 @@ class MarkdownNoteView extends StatelessWidget {
     String input,
     TextStyle baseStyle, {
     required bool isDark,
+    Color? codeBg,
   }) {
     final spans = <InlineSpan>[];
     final buf = StringBuffer();
@@ -74,7 +76,8 @@ class MarkdownNoteView extends StatelessWidget {
         ? const Color(0xFF5C4B12).withOpacity(0.92)
         : const Color(0xFFFFF176).withOpacity(0.75);
     final highlightFg = isDark ? const Color(0xFFFFF3B0) : const Color(0xFF2A2100);
-    final codeBg = isDark ? const Color(0xFF2B2D30) : const Color(0xFFEEECE6);
+    final resolvedCodeBg =
+        codeBg ?? (isDark ? const Color(0xFF2B2D30) : const Color(0xFFEEECE6));
 
     void flush() {
       if (buf.isNotEmpty) {
@@ -90,29 +93,16 @@ class MarkdownNoteView extends StatelessWidget {
 
     var i = 0;
     while (i < input.length) {
-      // 0. 原子公式保护：$$...$$ / \[...\] / \(...\) / $...$ 内不解析 Markdown 语法，
-      //    避免 $A^* + B^*$ 或 $f(x) == g(x)$ 被拆断破坏。
+      // 0. 原子公式保护：$$...$$ / \[...\] / \(...\) / \begin{...}...\end{...} / $...$
+      //    内部不解析 Markdown 语法，避免 $A^* + B^*$ 或 \begin{pmatrix} a^* \end{pmatrix} 被拆断破坏。
       String? mathEnd;
-      if (input.startsWith(r'$$', i)) {
-        final close = input.indexOf(r'$$', i + 2);
-        if (close > i + 2) mathEnd = input.substring(i, close + 2);
-      } else if (input.startsWith(r'\[', i)) {
-        final close = input.indexOf(r'\]', i + 2);
-        if (close > i + 2) mathEnd = input.substring(i, close + 2);
-      } else if (input.startsWith(r'\(', i)) {
-        final close = input.indexOf(r'\)', i + 2);
-        if (close > i + 2) mathEnd = input.substring(i, close + 2);
-      } else if (input[i] == r'$' &&
-          (i == 0 || input[i - 1] != r'\') &&
-          (i + 1 < input.length && input[i + 1] != ' ')) {
-        var close = -1;
-        for (var k = i + 1; k < input.length; k++) {
-          if (input[k] == r'$' && input[k - 1] != r'\') {
-            if (k > i + 1 && input[k - 1] != ' ') close = k;
-            break;
-          }
-        }
-        if (close > i + 1) mathEnd = input.substring(i, close + 1);
+      if (input.startsWith(r'$$', i) ||
+          input.startsWith(r'\[', i) ||
+          input.startsWith(r'\(', i) ||
+          input.startsWith(r'\begin{', i) ||
+          (input[i] == r'$' && !MathTextRenderer.isEscapedAt(input, i))) {
+        final end = MathTextRenderer.findMathSpanEnd(input, i);
+        if (end != -1) mathEnd = input.substring(i, end);
       }
       if (mathEnd != null) {
         buf.write(mathEnd);
@@ -149,6 +139,7 @@ class MarkdownNoteView extends StatelessWidget {
                   input.substring(i + openMatch.end, closeRange.$1),
                   innerStyle,
                   isDark: isDark,
+                  codeBg: resolvedCodeBg,
                 ),
               );
               i = closeRange.$2;
@@ -182,6 +173,7 @@ class MarkdownNoteView extends StatelessWidget {
                   input.substring(i + openMatch.end, closeRange.$1),
                   innerStyle,
                   isDark: isDark,
+                  codeBg: resolvedCodeBg,
                 ),
               );
               i = closeRange.$2;
@@ -193,7 +185,7 @@ class MarkdownNoteView extends StatelessWidget {
 
       // 3. ==高亮==
       if (input.startsWith('==', i)) {
-        final close = input.indexOf('==', i + 2);
+        final close = _findClosingSkippingMath(input, '==', i + 2);
         if (close > i + 2) {
           flush();
           final inner = input.substring(i + 2, close);
@@ -212,7 +204,7 @@ class MarkdownNoteView extends StatelessWidget {
 
       // 4. **加粗**
       if (input.startsWith('**', i)) {
-        final close = input.indexOf('**', i + 2);
+        final close = _findClosingSkippingMath(input, '**', i + 2);
         if (close > i + 2) {
           flush();
           final inner = input.substring(i + 2, close);
@@ -225,7 +217,7 @@ class MarkdownNoteView extends StatelessWidget {
 
       // 5. ~~删除线~~
       if (input.startsWith('~~', i)) {
-        final close = input.indexOf('~~', i + 2);
+        final close = _findClosingSkippingMath(input, '~~', i + 2);
         if (close > i + 2) {
           flush();
           final inner = input.substring(i + 2, close);
@@ -250,7 +242,7 @@ class MarkdownNoteView extends StatelessWidget {
               text: code,
               style: baseStyle.copyWith(
                 fontFamily: 'monospace',
-                backgroundColor: codeBg,
+                backgroundColor: resolvedCodeBg,
                 fontSize: (baseStyle.fontSize ?? MaoType.body) * 0.92,
               ),
             ),
@@ -262,7 +254,7 @@ class MarkdownNoteView extends StatelessWidget {
 
       // 7. *斜体*（避开 ** 已处理）
       if (input[i] == '*' && (i + 1 >= input.length || input[i + 1] != '*')) {
-        final close = input.indexOf('*', i + 1);
+        final close = _findClosingSkippingMath(input, '*', i + 1);
         if (close > i + 1) {
           flush();
           final inner = input.substring(i + 1, close);
@@ -332,23 +324,171 @@ class MarkdownNoteView extends StatelessWidget {
         if (i < lines.length) i++;
         widgets.add(
           Container(
+            width: double.infinity,
             margin: const EdgeInsets.symmetric(vertical: 4),
             padding: const EdgeInsets.all(MaoSpace.sm),
             decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF1F2124) : const Color(0xFFF3F1EC),
-              borderRadius: BorderRadius.circular(MaoRadius.small),
+              color: ac.surfaceAlt,
+              borderRadius:
+                  BorderRadius.circular(ac.isTelemetry ? 12 : MaoRadius.small),
               border: Border.all(color: ac.border, width: MaoLine.width),
             ),
-            child: Text(
-              codeLines.join('\n'),
-              style: baseStyle.copyWith(
-                fontFamily: 'monospace',
-                fontSize: fontSize * 0.9,
-                height: 1.5,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Text(
+                codeLines.join('\n'),
+                style: baseStyle.copyWith(
+                  fontFamily: 'monospace',
+                  fontSize: fontSize * 0.9,
+                  height: 1.5,
+                ),
               ),
             ),
           ),
         );
+        continue;
+      }
+
+      // 多行展示公式块（$$...$$、\[...\]、\begin{...}...\end{...}）
+      final openMath = _findUnclosedDisplayMathStart(trimmed);
+      if (openMath != null) {
+        final (openIdx, closeToken, envName) = openMath;
+        final openTag = envName != null ? '\\begin{$envName}' : null;
+        final prefix = trimmed.substring(0, openIdx).trimRight();
+        if (prefix.isNotEmpty) {
+          widgets.add(
+            Text.rich(
+              TextSpan(
+                children: parseInlineSpans(
+                  prefix,
+                  baseStyle,
+                  isDark: isDark,
+                  codeBg: ac.surfaceAlt,
+                ),
+              ),
+              textDirection: detectTextDirection(prefix),
+            ),
+          );
+        }
+        final buf = StringBuffer(trimmed.substring(openIdx));
+        String? suffix;
+        var foundClose = false;
+        var envDepth = 1;
+        if (openTag != null) {
+          var scan = openIdx + openTag.length;
+          while (scan < trimmed.length) {
+            final no = _indexOfUnescaped(trimmed, openTag, scan);
+            final nc = _indexOfUnescaped(trimmed, closeToken, scan);
+            if (nc < 0) {
+              if (no >= 0) {
+                envDepth++;
+                scan = no + openTag.length;
+                continue;
+              }
+              break;
+            }
+            if (no >= 0 && no < nc) {
+              envDepth++;
+              scan = no + openTag.length;
+            } else {
+              envDepth--;
+              scan = nc + closeToken.length;
+            }
+          }
+        }
+        var guard = 0;
+        i++;
+        while (i < lines.length && guard < 60) {
+          final cur = lines[i];
+          buf.write('\n');
+          if (openTag == null) {
+            final closeIdx = _indexOfUnescaped(cur, closeToken, 0);
+            if (closeIdx >= 0) {
+              final endPos = closeIdx + closeToken.length;
+              buf.write(cur.substring(0, endPos));
+              final tail = cur.substring(endPos).trim();
+              if (tail.isNotEmpty) suffix = tail;
+              foundClose = true;
+              i++;
+              break;
+            }
+          } else {
+            var scan = 0;
+            var closedAt = -1;
+            while (scan < cur.length) {
+              final no = _indexOfUnescaped(cur, openTag, scan);
+              final nc = _indexOfUnescaped(cur, closeToken, scan);
+              if (nc < 0) {
+                if (no >= 0) {
+                  envDepth++;
+                  scan = no + openTag.length;
+                  continue;
+                }
+                break;
+              }
+              if (no >= 0 && no < nc) {
+                envDepth++;
+                scan = no + openTag.length;
+              } else {
+                envDepth--;
+                scan = nc + closeToken.length;
+                if (envDepth == 0) {
+                  closedAt = scan;
+                  break;
+                }
+              }
+            }
+            if (closedAt >= 0) {
+              buf.write(cur.substring(0, closedAt));
+              final tail = cur.substring(closedAt).trim();
+              if (tail.isNotEmpty) suffix = tail;
+              foundClose = true;
+              i++;
+              break;
+            }
+          }
+          buf.write(cur);
+          i++;
+          guard++;
+        }
+        final formulaText = buf.toString();
+        if (foundClose) {
+          final mathStyle = baseStyle.copyWith(
+            fontSize: fontSize + 0.5,
+            height: 1.35,
+          );
+          widgets.add(
+            MathDisplayBox(
+              child: Text.rich(
+                TextSpan(
+                  style: mathStyle,
+                  children: MathTextRenderer.buildInlineSpans(
+                    formulaText,
+                    mathStyle,
+                    display: true,
+                  ),
+                ),
+              ),
+            ),
+          );
+        } else {
+          widgets.add(Text(formulaText, style: baseStyle));
+        }
+        if (suffix != null) {
+          widgets.add(
+            Text.rich(
+              TextSpan(
+                children: parseInlineSpans(
+                  suffix,
+                  baseStyle,
+                  isDark: isDark,
+                  codeBg: ac.surfaceAlt,
+                ),
+              ),
+              textDirection: detectTextDirection(suffix),
+            ),
+          );
+        }
         continue;
       }
 
@@ -403,6 +543,7 @@ class MarkdownNoteView extends StatelessWidget {
                     height: 1.4,
                   ),
                   isDark: isDark,
+                  codeBg: ac.surfaceAlt,
                 ),
               ),
               textDirection: detectTextDirection(headingText),
@@ -436,6 +577,7 @@ class MarkdownNoteView extends StatelessWidget {
                   quoteLines.join('\n'),
                   baseStyle.copyWith(color: ac.textSecondary),
                   isDark: isDark,
+                  codeBg: ac.surfaceAlt,
                 ),
               ),
               textDirection: detectTextDirection(quoteLines.join('\n')),
@@ -468,6 +610,7 @@ class MarkdownNoteView extends StatelessWidget {
                         ulMatch.group(1)!,
                         baseStyle,
                         isDark: isDark,
+                        codeBg: ac.surfaceAlt,
                       ),
                     ),
                     textDirection: detectTextDirection(ulMatch.group(1)!),
@@ -505,6 +648,7 @@ class MarkdownNoteView extends StatelessWidget {
                         olMatch.group(2)!,
                         baseStyle,
                         isDark: isDark,
+                        codeBg: ac.surfaceAlt,
                       ),
                     ),
                     textDirection: detectTextDirection(olMatch.group(2)!),
@@ -522,7 +666,12 @@ class MarkdownNoteView extends StatelessWidget {
       widgets.add(
         Text.rich(
           TextSpan(
-            children: parseInlineSpans(line, baseStyle, isDark: isDark),
+            children: parseInlineSpans(
+              line,
+              baseStyle,
+              isDark: isDark,
+              codeBg: ac.surfaceAlt,
+            ),
           ),
           textDirection: detectTextDirection(line),
         ),
@@ -531,6 +680,116 @@ class MarkdownNoteView extends StatelessWidget {
     }
 
     return widgets;
+  }
+
+  static final RegExp _beginEnvRegex = RegExp(r'\\begin\{([A-Za-z*]+)\}');
+
+  static int _findClosingSkippingMath(String s, String marker, int from) {
+    var i = from;
+    while (i <= s.length - marker.length) {
+      if (s[i] == r'$' ||
+          s.startsWith(r'\(', i) ||
+          s.startsWith(r'\[', i) ||
+          s.startsWith(r'\begin{', i)) {
+        final mathEnd = MathTextRenderer.findMathSpanEnd(s, i);
+        if (mathEnd != -1) {
+          i = mathEnd;
+          continue;
+        }
+      }
+      if (s.startsWith(marker, i)) return i;
+      i++;
+    }
+    return -1;
+  }
+
+  static (int, String, String?)? _findUnclosedDisplayMathStart(String line) {
+    final codeRanges = _inlineCodeRanges(line);
+    bool inCode(int idx) {
+      for (final r in codeRanges) {
+        if (idx >= r.$1 && idx < r.$2) return true;
+      }
+      return false;
+    }
+
+    var pos = 0;
+    while (pos < line.length) {
+      final idx = line.indexOf(r'\[', pos);
+      if (idx < 0) break;
+      if (!inCode(idx) && !MathTextRenderer.isEscapedAt(line, idx)) {
+        final close = _indexOfUnescaped(line, r'\]', idx + 2);
+        if (close < 0) return (idx, r'\]', null);
+        pos = close + 2;
+        continue;
+      }
+      pos = idx + 2;
+    }
+    pos = 0;
+    while (pos < line.length) {
+      final idx = line.indexOf(r'$$', pos);
+      if (idx < 0) break;
+      if (!inCode(idx) && !MathTextRenderer.isEscapedAt(line, idx)) {
+        final close = _indexOfUnescaped(line, r'$$', idx + 2);
+        if (close < 0) return (idx, r'$$', null);
+        pos = close + 2;
+        continue;
+      }
+      pos = idx + 2;
+    }
+    for (final m in _beginEnvRegex.allMatches(line)) {
+      if (inCode(m.start) || MathTextRenderer.isEscapedAt(line, m.start)) {
+        continue;
+      }
+      final env = m.group(1)!;
+      if (!MathTextRenderer.isSupportedEnv(env)) continue;
+      final endTag = '\\end{$env}';
+      final openTag = '\\begin{$env}';
+      var depth = 1;
+      var scan = m.end;
+      while (scan < line.length && depth > 0) {
+        final no = _indexOfUnescaped(line, openTag, scan);
+        final nc = _indexOfUnescaped(line, endTag, scan);
+        if (nc < 0) break;
+        if (no >= 0 && no < nc) {
+          depth++;
+          scan = no + openTag.length;
+        } else {
+          depth--;
+          scan = nc + endTag.length;
+        }
+      }
+      if (depth > 0) {
+        return (m.start, endTag, env);
+      }
+    }
+    return null;
+  }
+
+  static List<(int, int)> _inlineCodeRanges(String line) {
+    final ranges = <(int, int)>[];
+    var i = 0;
+    while (i < line.length) {
+      if (line[i] == '`') {
+        final close = line.indexOf('`', i + 1);
+        if (close < 0) break;
+        ranges.add((i, close + 1));
+        i = close + 1;
+        continue;
+      }
+      i++;
+    }
+    return ranges;
+  }
+
+  static int _indexOfUnescaped(String s, String token, int from) {
+    var pos = from;
+    while (pos <= s.length - token.length) {
+      final idx = s.indexOf(token, pos);
+      if (idx < 0) return -1;
+      if (!MathTextRenderer.isEscapedAt(s, idx)) return idx;
+      pos = idx + 1;
+    }
+    return -1;
   }
 
   /// 查找嵌套同名 HTML 标签的配对闭合标签范围 `(innerEnd, afterClose)`。

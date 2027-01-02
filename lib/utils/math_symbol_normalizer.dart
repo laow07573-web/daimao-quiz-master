@@ -60,11 +60,17 @@ class MathSymbolNormalizer {
   );
   static final RegExp _tofuRunPattern = RegExp(r'\u25A1{2,}');
 
-  /// 快速检测字符串是否含 Windows Symbol / MT Extra 私用区字符（`U+F000–U+F0FF`）。
+  /// 快速检测字符串是否含 Windows Symbol / MT Extra 私用区字符（`U+E000–U+F8FF`）
+  /// 或 Unicode 数学字母数字符号（`U+1D400–U+1D7FF`，如 LaTeX/Word 导出的 `𝑥`、`𝑦`、`𝛼`）。
   static bool containsPua(String s) {
     for (var i = 0; i < s.length; i++) {
       final cu = s.codeUnitAt(i);
-      if (cu >= 0xF000 && cu <= 0xF0FF) return true;
+      if (cu >= 0xE000 && cu <= 0xF8FF) return true;
+      // UTF-16 代理对 U+1D400..U+1D7FF：高代理 0xD835，低代理 0xDC00..0xDFFF
+      if (cu == 0xD835 && i + 1 < s.length) {
+        final lo = s.codeUnitAt(i + 1);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) return true;
+      }
     }
     return false;
   }
@@ -185,8 +191,8 @@ class MathSymbolNormalizer {
   static bool _isBracketPiece(int cu) =>
       (cu >= 0xF0E6 && cu <= 0xF0FE && cu != 0xF0F1 && cu != 0xF0F2);
 
-  /// 归一化 Windows Symbol / MT Extra 私用区字符为标准 Unicode 数学符号。
-  /// 无 PUA 字符时直接返回原字符串（零分配快路径）。
+  /// 归一化 Windows Symbol / MT Extra / 残余私用区字符与 Unicode 数学字母数字符号
+  /// 为标准 Unicode / ASCII 数学符号。无异常码位时直接返回原字符串（零分配快路径）。
   static String normalize(String input) {
     if (!containsPua(input)) return input;
 
@@ -195,6 +201,30 @@ class MathSymbolNormalizer {
 
     for (var i = 0; i < len; i++) {
       final cu = input.codeUnitAt(i);
+
+      // Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF, surrogate pair 0xD835 + 0xDC00..0xDFFF)
+      if (cu == 0xD835 && i + 1 < len) {
+        final lo = input.codeUnitAt(i + 1);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          final cp = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00);
+          final ascii = _mapMathAlphanumeric(cp);
+          if (ascii != null) {
+            out.write(ascii);
+          } else {
+            out.writeCharCode(cu);
+            out.writeCharCode(lo);
+          }
+          i++;
+          continue;
+        }
+      }
+
+      if (cu >= 0xE000 && cu <= 0xF8FF && (cu < 0xF000 || cu > 0xF0FF)) {
+        // WPS/Founder/Apple Symbol 等其余 PUA 豆腐块安全清理
+        out.write(' ');
+        continue;
+      }
+
       if (cu < 0xF000 || cu > 0xF0FF) {
         out.writeCharCode(cu);
         continue;
@@ -232,6 +262,49 @@ class MathSymbolNormalizer {
         .replaceAll(RegExp(r'[ \t]{2,}'), ' ');
   }
 
+  /// 将 Unicode 数学字母数字符号（`U+1D400–U+1D7FF`）折叠为 MiSans 原生支持的 ASCII/希腊字符。
+  static String? _mapMathAlphanumeric(int cp) {
+    // 粗/斜/手写/花体/双线/无衬线/等宽 拉丁字母 A-Z (26) / a-z (26)
+    const upperA = 0x41;
+    const lowerA = 0x61;
+    // Bold (1D400..1D433), Italic (1D434..1D467), Bold Italic (1D468..1D49B),
+    // Script (1D49C..1D4CF), Bold Script (1D4D0..1D503), Fraktur (1D504..1D537),
+    // Double-struck (1D538..1D56B), Bold Fraktur (1D56C..1D59F),
+    // Sans (1D5A0..1D5D3), Sans Bold (1D5D4..1D607), Sans Italic (1D608..1D63B),
+    // Sans Bold Italic (1D63C..1D66F), Monospace (1D670..1D6A3)
+    if (cp >= 0x1D400 && cp <= 0x1D6A3) {
+      final offset = (cp - 0x1D400) % 52;
+      return offset < 26
+          ? String.fromCharCode(upperA + offset)
+          : String.fromCharCode(lowerA + (offset - 26));
+    }
+    // Dotless i / j
+    if (cp == 0x1D6A4) return 'i';
+    if (cp == 0x1D6A5) return 'j';
+    // Mathematical Greek: Bold / Italic / Bold Italic / Sans Bold / Sans Bold Italic
+    // Each block spans 58 code points: 25 upper + nabla + 25 lower + partial + 6 variants
+    const greekUpper = 'ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΘΣΤΥΦΧΨΩ';
+    const greekLower = 'αβγδεζηθικλμνξοπρςστυφχψω';
+    const greekVariants = 'ϵϑϰϕϱϖ';
+    if (cp >= 0x1D6A8 && cp <= 0x1D7C9) {
+      final idx = (cp - 0x1D6A8) % 58;
+      if (idx < 25) return greekUpper[idx];
+      if (idx == 25) return '∇';
+      if (idx >= 26 && idx < 51) return greekLower[idx - 26];
+      if (idx == 51) return '∂';
+      final vIdx = idx - 52;
+      if (vIdx >= 0 && vIdx < greekVariants.length) {
+        final ch = greekVariants[vIdx];
+        return ch == 'ϕ' ? 'φ' : ch;
+      }
+    }
+    // Mathematical Digits 0-9: Bold/Double-struck/Sans/Sans Bold/Mono
+    if (cp >= 0x1D7CE && cp <= 0x1D7FF) {
+      return String.fromCharCode(0x30 + ((cp - 0x1D7CE) % 10));
+    }
+    return null;
+  }
+
   static String _resolve0xF04C(String s, int i) {
     final prev = i > 0 ? s[i - 1] : '';
     final next = i + 1 < s.length ? s[i + 1] : '';
@@ -252,21 +325,21 @@ class MathSymbolNormalizer {
   }
 
   static String _resolve0xF051(String s, int i) {
-    // 位于行首/句首，或后面紧跟空白、矩阵/等式特征时按「∵」解释
-    final prev = i > 0 ? s[i - 1] : '\n';
-    final next = i + 1 < s.length ? s[i + 1] : '';
+    // 跳过前置空白后，在行首或紧跟句读标点（含逗号）时按「∵」解释，其余场景（如 sin Θ）保留「Θ」
+    var j = i - 1;
+    while (j >= 0 && (s[j] == ' ' || s[j] == '\t')) {
+      j--;
+    }
+    final prev = j >= 0 ? s[j] : '\n';
     if (prev == '\n' ||
         prev == '\r' ||
-        prev == ' ' ||
-        prev == '\t' ||
-        prev == '，' ||
-        prev == ',' ||
         prev == '。' ||
-        next == ' ' ||
-        next == 'A' ||
-        next == 'B' ||
-        next == 'λ' ||
-        next == '\uF06C') {
+        prev == '；' ||
+        prev == ';' ||
+        prev == '：' ||
+        prev == ':' ||
+        prev == ',' ||
+        prev == '，') {
       return '∵';
     }
     return 'Θ';
@@ -341,6 +414,7 @@ class MathSymbolNormalizer {
     0xF05D: ']',
     0xF05E: '⊥',
     0xF05F: '_',
+    0xF060: '‾',
 
     // 小写希腊字母
     0xF061: 'α',
@@ -352,7 +426,7 @@ class MathSymbolNormalizer {
     0xF067: 'γ',
     0xF068: 'η',
     0xF069: 'ι',
-    0xF06A: 'ϕ',
+    0xF06A: 'φ',
     0xF06B: 'κ',
     0xF06C: 'λ',
     0xF06D: 'μ',
@@ -375,6 +449,8 @@ class MathSymbolNormalizer {
     0xF07E: '∼',
 
     // 数学关系 / 集合 / 微积分符号
+    0xF0A1: 'ϒ',
+    0xF0A2: '′',
     0xF0A3: '≤',
     0xF0A4: '/',
     0xF0A5: '∞',
@@ -402,6 +478,7 @@ class MathSymbolNormalizer {
     0xF0C0: 'ℵ',
     0xF0C1: 'ℑ',
     0xF0C2: 'ℜ',
+    0xF0C3: '℘',
     0xF0C4: '⊗',
     0xF0C5: '⊕',
     0xF0C6: '∅',

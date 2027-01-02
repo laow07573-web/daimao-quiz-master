@@ -1,7 +1,10 @@
 ﻿#include "flutter_window.h"
 
+#include <shellapi.h>
+
 #include <cmath>
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -149,6 +152,81 @@ void FlutterWindow::SetupWindowChannel() {
           const COLORREF bg = get_color("bgRgb", caption);
           ApplyWindowTheme(is_dark, caption, text, border, bg);
           result->Success();
+          return;
+        }
+        if (call.method_name() == "openExternalUrl") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (!args) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          auto it = args->find(flutter::EncodableValue("url"));
+          if (it == args->end()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          const auto* url = std::get_if<std::string>(&it->second);
+          if (!url || url->empty() || url->size() > 512 ||
+              url->rfind("https://", 0) != 0) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          for (unsigned char c : *url) {
+            if (c < 0x21 || c > 0x7E || c == '\\' || c == '"') {
+              result->Success(flutter::EncodableValue(false));
+              return;
+            }
+          }
+          const size_t scheme_end = 8;  // strlen("https://")
+          const size_t path_pos = url->find('/', scheme_end);
+          const std::string authority =
+              path_pos == std::string::npos
+                  ? url->substr(scheme_end)
+                  : url->substr(scheme_end, path_pos - scheme_end);
+          if (authority.empty() || authority.find('@') != std::string::npos) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          std::string host = authority;
+          const size_t port_pos = authority.find(':');
+          if (port_pos != std::string::npos) {
+            if (authority.substr(port_pos) != ":443") {
+              result->Success(flutter::EncodableValue(false));
+              return;
+            }
+            host = authority.substr(0, port_pos);
+          }
+          for (char& ch : host) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+          }
+          const std::string path =
+              path_pos == std::string::npos ? "/" : url->substr(path_pos);
+          const bool allowed =
+              host == "maojuan.pages.dev" ||
+              (host == "laow07573-web.github.io" &&
+               path.rfind("/daimao-quiz-master/", 0) == 0) ||
+              (host == "github.com" &&
+               path.rfind("/laow07573-web/daimao-quiz-master/releases/", 0) ==
+                   0);
+          if (!allowed) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          const int needed = MultiByteToWideChar(
+              CP_UTF8, MB_ERR_INVALID_CHARS, url->c_str(),
+              static_cast<int>(url->size()), nullptr, 0);
+          if (needed <= 0) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          std::wstring wurl(needed, L'\0');
+          MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url->c_str(),
+                              static_cast<int>(url->size()), &wurl[0], needed);
+          const HINSTANCE res = ShellExecuteW(nullptr, L"open", wurl.c_str(),
+                                              nullptr, nullptr, SW_SHOWNORMAL);
+          const bool ok = reinterpret_cast<INT_PTR>(res) > 32;
+          result->Success(flutter::EncodableValue(ok));
           return;
         }
         result->NotImplemented();

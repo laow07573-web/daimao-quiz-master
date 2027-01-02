@@ -25,6 +25,7 @@ public class MainActivity extends FlutterActivity {
     private static final String NOTIFICATION_CHANNEL = "com.flashcard.app/notification";
     private static final String SYNC_CHANNEL = "com.flashcard.app/sync";
     private static final String CAMERA_CHANNEL = "com.flashcard.app/camera";
+    private static final String BROWSER_CHANNEL = "com.flashcard.app/browser";
     private static final int REQ_NOTIFICATION_PERMISSION = 2001;
     private static final int REQ_CAPTURE_PHOTO = 2002;
     private static final int REQ_CAMERA_PERMISSION = 2003;
@@ -295,6 +296,55 @@ public class MainActivity extends FlutterActivity {
                     result.notImplemented();
                 }
             });
+
+        // 安全外部 HTTPS 浏览器跳转（仅允许 https:// 协议，供版本更新下载使用）
+        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), BROWSER_CHANNEL)
+            .setMethodCallHandler((call, result) -> {
+                if (call.method.equals("openExternalUrl")) {
+                    try {
+                        String url = call.argument("url");
+                        if (!isTrustedUpdateUrl(url)) {
+                            result.success(false);
+                            return;
+                        }
+                        Uri uri = Uri.parse(url);
+                        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                        result.success(true);
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                } else {
+                    result.notImplemented();
+                }
+            });
+    }
+
+    private static boolean isTrustedUpdateUrl(String url) {
+        if (url == null || url.isEmpty() || url.length() > 512) return false;
+        if (!url.startsWith("https://") || url.indexOf('\\') >= 0) return false;
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c < 0x21 || c > 0x7E) return false;
+        }
+        Uri uri = Uri.parse(url);
+        if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+        if (uri.getUserInfo() != null && !uri.getUserInfo().isEmpty()) return false;
+        int port = uri.getPort();
+        if (port != -1 && port != 443) return false;
+        String host = uri.getHost();
+        if (host == null) return false;
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        String path = uri.getPath() == null ? "" : uri.getPath();
+        if ("maojuan.pages.dev".equals(host)) return true;
+        if ("laow07573-web.github.io".equals(host)) {
+            return path.startsWith("/daimao-quiz-master/");
+        }
+        if ("github.com".equals(host)) {
+            return path.startsWith("/laow07573-web/daimao-quiz-master/releases/");
+        }
+        return false;
     }
 
     private void launchCameraCapture() {

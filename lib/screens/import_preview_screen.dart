@@ -7,6 +7,7 @@ import '../services/app_state.dart';
 import '../services/debug_log_service.dart';
 import '../services/theme_service.dart';
 import '../utils/responsive.dart';
+import '../utils/math_text_renderer.dart';
 import '../utils/question_image_tokens.dart';
 import '../utils/text_direction_helper.dart';
 import '../widgets/kit/mj_kit.dart';
@@ -942,7 +943,7 @@ class _QuestionCard extends StatelessWidget {
                       color: ac.textPrimary,
                     ),
                   )
-                : Text(
+                : MathTextRenderer.buildText(
                     question.title.isEmpty ? '(空题干)' : question.title,
                     textDirection: detectTextDirection(question.title),
                     style: TextStyle(
@@ -967,7 +968,7 @@ class _QuestionCard extends StatelessWidget {
                 children: [
                   ...question.optionsWithLabels.map((o) {
                     final cleaned = stripImageTokens(o);
-                    return Text(
+                    return MathTextRenderer.buildText(
                       cleaned,
                       textDirection: detectTextDirection(cleaned),
                       style: TextStyle(
@@ -991,7 +992,7 @@ class _QuestionCard extends StatelessWidget {
               runSpacing: 2,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Text(
+                MathTextRenderer.buildText(
                   '答案: ${question.correctAnswer.isEmpty ? '(未识别)' : question.correctAnswer}',
                   textDirection: detectTextDirection(question.correctAnswer),
                   style: TextStyle(
@@ -1423,13 +1424,15 @@ class _ProofreadResultDialog extends StatelessWidget {
                           color: ac.accent,
                           fontWeight: FontWeight.w600)),
                   if (q != null)
-                    Text(q.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: MaoType.caption,
-                            color: ac.textSecondary,
-                            height: 1.4)),
+                    MathTextRenderer.buildText(
+                      stripImageTokens(q.title),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: MaoType.caption,
+                          color: ac.textSecondary,
+                          height: 1.4),
+                    ),
                   const SizedBox(height: 6),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -1438,22 +1441,26 @@ class _ProofreadResultDialog extends StatelessWidget {
                           size: 14, color: ac.danger),
                       const SizedBox(width: 4),
                       Expanded(
-                        child: Text(issue['issue']?.toString() ?? '',
-                            style: TextStyle(
-                                fontSize: MaoType.caption,
-                                color: ac.textPrimary,
-                                height: 1.4)),
+                        child: MathTextRenderer.buildText(
+                          issue['issue']?.toString() ?? '',
+                          style: TextStyle(
+                              fontSize: MaoType.caption,
+                              color: ac.textPrimary,
+                              height: 1.4),
+                        ),
                       ),
                     ],
                   ),
                   if ((issue['suggestion']?.toString() ?? '').isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 4, left: 18),
-                      child: Text('建议：${issue['suggestion']}',
-                          style: TextStyle(
-                              fontSize: MaoType.caption,
-                              color: ac.textSecondary,
-                              height: 1.4)),
+                      child: MathTextRenderer.buildText(
+                        '建议：${issue['suggestion']}',
+                        style: TextStyle(
+                            fontSize: MaoType.caption,
+                            color: ac.textSecondary,
+                            height: 1.4),
+                      ),
                     ),
                 ],
               ),

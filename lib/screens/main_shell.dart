@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../main.dart' show appRouteObserver;
 import '../services/app_state.dart';
 import '../services/theme_service.dart';
+import '../services/update_service.dart';
 import '../utils/design_tokens.dart';
 import '../utils/responsive.dart';
 import '../widgets/guide/guide_anchor.dart';
@@ -10,6 +14,7 @@ import '../widgets/guide/guide_controller.dart';
 import '../widgets/guide/guide_steps.dart';
 import '../widgets/kit/mj_kit.dart';
 import '../widgets/mao_top_bar.dart';
+import '../widgets/update_dialog.dart';
 import 'home_screen.dart';
 import 'guide_hub_screen.dart';
 import 'import_preview_screen.dart';
@@ -41,7 +46,7 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, RouteAware {
   /// 取证/诊断入口：--dart-define=MAOJUAN_GOTO=stats 启动直达统计页。
   /// 仅在显式构建参数下生效，正常包不受影响。
   static const String _goto = String.fromEnvironment('MAOJUAN_GOTO');
@@ -82,6 +87,31 @@ class _MainShellState extends State<MainShell>
   late final CurvedAnimation _pageCurved;
   late final Animation<double> _pageFade;
 
+  /// 后台更新检查（绝不在导入/刷题/引导期间打扰用户）。
+  Timer? _updateDelayTimer;
+  Timer? _updateRetryTimer;
+  AppUpdateInfo? _pendingUpdate;
+  String? _pendingUpdateCurrentVersion;
+  bool _showingUpdateDialog = false;
+  bool _updateCheckedThisSession = false;
+  bool _updatePromptedThisSession = false;
+  bool _prevImportActive = false;
+  AppState? _boundAppState;
+  ModalRoute<dynamic>? _subscribedRoute;
+
+  void _onAppStateForUpdate() {
+    final s = _boundAppState;
+    if (s == null || !mounted) return;
+    final active = s.importTaskActive;
+    if (_prevImportActive && !active && s.pendingImportResult == null) {
+      _updateRetryTimer?.cancel();
+      _updateRetryTimer = Timer(const Duration(milliseconds: 400), () {
+        if (mounted) _maybeShowUpdateDialog();
+      });
+    }
+    _prevImportActive = active;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -96,7 +126,9 @@ class _MainShellState extends State<MainShell>
     // 帧后再接线：引导要等主壳首帧布局落定才能量锚点矩形，
     // 也顺带避开在 initState 里访问 InheritedWidget
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _bindGuide();
+      if (!mounted) return;
+      _bindGuide();
+      _scheduleSilentUpdateCheck();
     });
   }
 
@@ -104,6 +136,101 @@ class _MainShellState extends State<MainShell>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _isDesktop = isDesktopPlatform(context);
+    final route = ModalRoute.of(context);
+    if (route != null && route != _subscribedRoute) {
+      if (_subscribedRoute != null) {
+        appRouteObserver.unsubscribe(this);
+      }
+      _subscribedRoute = route;
+      appRouteObserver.subscribe(this, route);
+    }
+    final appState = context.read<AppState>();
+    if (!identical(appState, _boundAppState)) {
+      _boundAppState?.removeListener(_onAppStateForUpdate);
+      _boundAppState = appState;
+      _prevImportActive = appState.importTaskActive;
+      appState.addListener(_onAppStateForUpdate);
+    }
+  }
+
+  @override
+  void didPopNext() {
+    // 用户从刷题/导入/设置返回主壳时，如先前已检测到新版本且未弹过，延时 400ms 安全补弹
+    if (_pendingUpdate != null && !_updatePromptedThisSession) {
+      _updateRetryTimer?.cancel();
+      _updateRetryTimer = Timer(const Duration(milliseconds: 400), () {
+        if (mounted) _maybeShowUpdateDialog();
+      });
+    }
+  }
+
+  void _scheduleSilentUpdateCheck() {
+    if (_updateCheckedThisSession || UpdateService.shouldSkipAutoCheck) return;
+    _updateDelayTimer?.cancel();
+    _updateDelayTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (mounted) unawaited(_checkUpdateSilently());
+    });
+  }
+
+  Future<void> _checkUpdateSilently() async {
+    if (_updateCheckedThisSession || !mounted) return;
+    _updateCheckedThisSession = true;
+    final res = await UpdateService.instance.checkForUpdate(manual: false);
+    if (!mounted) return;
+    if (res.status == UpdateCheckStatus.available && res.info != null) {
+      _pendingUpdate = res.info;
+      _pendingUpdateCurrentVersion = res.currentVersion;
+      _maybeShowUpdateDialog();
+    }
+  }
+
+  void _maybeShowUpdateDialog() {
+    if (!mounted ||
+        _pendingUpdate == null ||
+        _showingUpdateDialog ||
+        _updatePromptedThisSession ||
+        _showingImportResult) {
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent) return;
+    if (_guide?.active ?? false) return;
+    final appState = context.read<AppState>();
+    if (appState.importTaskActive || appState.pendingImportResult != null) {
+      return;
+    }
+    final info = _pendingUpdate!;
+    final curVer = _pendingUpdateCurrentVersion ?? UpdateService.instance.currentVersion;
+    _showingUpdateDialog = true;
+    _updatePromptedThisSession = true;
+    _pendingUpdate = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        _showingUpdateDialog = false;
+        return;
+      }
+      final curRoute = ModalRoute.of(context);
+      final state = context.read<AppState>();
+      if (curRoute == null ||
+          !curRoute.isCurrent ||
+          (_guide?.active ?? false) ||
+          state.importTaskActive ||
+          state.pendingImportResult != null ||
+          _showingImportResult) {
+        // 竞态下回退为待弹状态，等下次返回主壳或导入结束再补弹
+        _showingUpdateDialog = false;
+        _updatePromptedThisSession = false;
+        _pendingUpdate = info;
+        return;
+      }
+      showAppUpdateDialog(
+        context,
+        info,
+        currentVersion: curVer,
+      ).whenComplete(() {
+        _showingUpdateDialog = false;
+      });
+    });
   }
 
   void _onPageAnimStatus(AnimationStatus status) {
@@ -142,6 +269,14 @@ class _MainShellState extends State<MainShell>
 
   @override
   void dispose() {
+    _updateDelayTimer?.cancel();
+    _updateRetryTimer?.cancel();
+    _boundAppState?.removeListener(_onAppStateForUpdate);
+    _boundAppState = null;
+    if (_subscribedRoute != null) {
+      appRouteObserver.unsubscribe(this);
+      _subscribedRoute = null;
+    }
     _guide?.attachTabSwitcher(null);
     _pageAnim.removeStatusListener(_onPageAnimStatus);
     _pageCurved.dispose();
@@ -307,7 +442,7 @@ class _MainShellState extends State<MainShell>
 
   @override
   Widget build(BuildContext context) {
-    // 后台导入：只订阅 pendingImportResult，避免答题/流式解析/统计变化触发整个 MainShell 重建。
+    // 后台导入：只订阅 pendingImportResult 与 importTaskActive，避免答题/流式解析/统计变化触发整个 MainShell 重建。
     final pendingImport = context.select<AppState, ImportTaskResult?>(
       (s) => s.pendingImportResult,
     );

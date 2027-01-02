@@ -14,6 +14,31 @@
 
 ## [Unreleased]
 
+## [2.0.3] - 2027-01-02
+
+### 新增
+- **发起刷题「打乱选项排序」开关**：
+  - 新增 `OptionShuffler` / `OptionShuffleMap`（确定性 Fisher-Yates 置换，自动保留「以上都对 / 以上都不对 / A和B」等尾部汇总选项原位，并跳过填空/判断/两项以下题目）；
+  - 发起刷题弹窗新增「打乱选项排序」开关并持久化偏好，单场会话种子随断点续刷恢复、随退出/暂停/错题复习清空；数据库 `answer_records.user_answer` 与练习作答映射始终存储原始字母，答题页解析区与练习结果页共用 `ShuffleMappingNote` 提示字母映射。
+- **应用内检测更新与非强制更新弹窗**：
+  - 新增 `UpdateService`（三源容灾：`maojuan.pages.dev/version.json` → GitHub Pages `version.json` → GitHub Releases API）与非强制 `showAppUpdateDialog` 弹窗（展示新版本号、更新日期、更新日志及「忽略此版本」按钮）；
+  - `MainShell` 通过 `RouteAware` 与 `AppState` 监听在启动空闲 2.5 秒后静默检查，严禁在导入/刷题/新手引导期间打扰用户，返回主壳或导入结束后自动补弹；
+  - 设置中心新增「检查更新」快捷行，高级设置新增「版本与更新」卡片（支持忽略状态查看/取消忽略与官网直达）；Android（`MainActivity.java`）与 Windows（`flutter_window.cpp`）原生层镜像 HTTPS 白名单校验后拉起浏览器。
+
+### 改进
+- **全端数学公式与符号渲染体系升级**：
+  - `theme_service.dart` 补齐 `kMathFontFallback`，`MathSymbolNormalizer` 修复 `0xF0A2` / `0xF060` / `0xF0A1` / `0xF0C3`、`0xF06A` (`ϕ`→`φ`)、上下文感知 `0xF051` (`∵`/`Θ`) 与 `U+1D400–U+1D7FF` 数学字母数字折叠（跳过 Digamma `U+1D7CA/CB` 防误映射）；
+  - `MathTextRenderer` 补齐矩阵/对齐环境平衡 `\\`/`&` 切分、`\left.`/`\right|`、`\mathbb`、`\binom`、`\cfrac`、`\boxed`、`\cancel`、`\overset`/`\underset`/`\xrightarrow`、`\pmod`/`\bmod`、共享 `_maxMathDepth = 16` 递归保护、转义 `\$` 与 `\\$` 处理及 `\sqrt[3] {8}`；
+  - 顶部重音（`\vec`/`\hat`/`\widetilde`/`\dot`/`\ddot`）改用 `Stack` 自绘堆叠保持基线齐平（规避 MiSans 缺失组合变音符），块级公式统一使用带 `Scrollbar` 的 `MathDisplayBox` 容器；全端 12 处题干/选项/解析/编辑页面同步升级富文本与公式渲染。
+- **AI 解析与 Markdown 笔记本多行公式容错**：`AiResponseWidget` 与 `MarkdownNoteView` 补齐多行 `\[...\]` / `$$...$$` / 嵌套 `\begin{...}...\end{...}` 解析、行内反引号保护、表格单元格公式防误切列与无损 `**` 解析。
+- **正式版版本号升至 `2.0.3+25`**（`v2.0.3.25`），全量自动化测试增至 **1132 项**。
+
+### 修复
+- **双组代码与美术审查修复**：
+  - `AIService.repairJsonLatexEscapes` 消除 O(N²) `substring` 改用 `matchAsPrefix`，收窄 `_latexJsonEscapeHazard` 与 `repairCorruptedLatexControlChars` 词表（移除 `\ne` / `\to` / `\tan` / `\bar` 等易误伤正文的短词）；
+  - `UpdateService` 与双端原生 `openExternalUrl` 加固 HTTPS 允许列表（校验仓库路径前缀、端口 443、拒收反斜杠/用户信息/非 ASCII 字符及 `objects.githubusercontent.com`），限制响应体 512KB 上限；
+  - 修复 `MathTextRenderer` 深色模式硬编码黑墨兜底、`MainShell` 将重试定时器移出 `build()`、`SettingsScreen` 异步 `ScaffoldMessenger` 与取消忽略状态清理、`BankQuestionsScreen` 块级 Markdown 解析前换行、以及 `UpdateDialog` / `SettingsHubScreen` / `QuickStartScreen` / `PracticeResultScreen` 在精密仪表主题与小屏下的视觉细节。
+
 ## [2.0.2] - 2026-12-29
 
 ### 新增

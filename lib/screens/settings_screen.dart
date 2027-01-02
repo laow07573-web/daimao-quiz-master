@@ -18,10 +18,14 @@ import '../models/app_settings.dart';
 import '../services/device_service.dart';
 import '../services/sync/sync_engine.dart';
 import '../services/theme_service.dart';
+import '../services/update_service.dart';
+import '../utils/app_constants.dart';
+import '../utils/math_text_renderer.dart';
 import '../utils/responsive.dart';
 import '../widgets/kit/mj_kit.dart';
 import '../widgets/kit/mj_logo.dart';
 import '../widgets/kit/telemetry_kit.dart';
+import '../widgets/update_dialog.dart';
 import '../services/sync/sync_code.dart';
 import '../services/sync/sync_pair_payload.dart';
 import '../widgets/sync_qr_view.dart';
@@ -60,7 +64,7 @@ enum SettingsGroup {
         SettingsGroup.ai => 'API Key、模型、回答风格',
         SettingsGroup.appearance => '三套纸品主题、界面风格、深色模式',
         SettingsGroup.sync => '局域网、假期、每日提醒',
-        SettingsGroup.advanced => '标签、音效、日志、说明',
+        SettingsGroup.advanced => '标签、音效、日志、更新',
       };
 
   /// 该组包含的 sections 顶层索引（与 build 中 sections 字面量顺序一致）
@@ -284,6 +288,61 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool? _notificationGranted;
   String? _syncError;
   String? _reminderError;
+
+  // 版本与更新状态
+  bool _checkingUpdate = false;
+  bool _loadedIgnoredUpdate = false;
+  String? _ignoredUpdateVersion;
+  String? _updateStatusText;
+
+  Future<void> _loadIgnoredUpdate() async {
+    final v = await UpdateService.instance.getIgnoredVersion();
+    if (!mounted) return;
+    setState(() => _ignoredUpdateVersion = v);
+  }
+
+  Future<void> _handleCheckUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() {
+      _checkingUpdate = true;
+      _updateStatusText = null;
+    });
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final res = await UpdateService.instance.checkForUpdate(manual: true);
+      if (!mounted) return;
+      switch (res.status) {
+        case UpdateCheckStatus.available:
+        case UpdateCheckStatus.ignored:
+          if (res.info != null) {
+            setState(() {
+              _updateStatusText = '发现新版本 v${res.info!.version}';
+            });
+            await showAppUpdateDialog(
+              context,
+              res.info!,
+              currentVersion: res.currentVersion,
+              isManual: true,
+              wasIgnored: res.wasIgnored,
+            );
+            if (mounted) await _loadIgnoredUpdate();
+          }
+        case UpdateCheckStatus.upToDate:
+          setState(() {
+            _updateStatusText = '当前已是最新版本（${res.currentVersion}）';
+          });
+          messenger.showSnackBar(
+            SnackBar(content: Text('当前已是最新版本（${res.currentVersion}）')),
+          );
+        case UpdateCheckStatus.error:
+          final msg = res.errorMessage ?? '无法连接更新服务器，请稍后重试';
+          setState(() => _updateStatusText = msg);
+          messenger.showSnackBar(SnackBar(content: Text(msg)));
+      }
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
 
   Future<void> _changeAutoSync(bool enabled) async {
     if (_syncChanging) return;
@@ -607,6 +666,10 @@ class _SettingsScreenState extends State<SettingsScreen>
       if (!_loadedUntagged) {
         _loadedUntagged = true;
         _loadUntaggedCount();
+      }
+      if (!_loadedIgnoredUpdate) {
+        _loadedIgnoredUpdate = true;
+        _loadIgnoredUpdate();
       }
     }
     if ((needAll || group == SettingsGroup.sync) && !_loadedReminderPerm) {
@@ -3298,6 +3361,143 @@ class _SettingsScreenState extends State<SettingsScreen>
 
                   const SizedBox(height: 24),
 
+                  // 版本与更新（手动检查无视忽略状态，非强制更新）
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: ac.surfaceAlt,
+                      borderRadius: BorderRadius.circular(
+                        ac.isTelemetry ? 14 : MaoRadius.control,
+                      ),
+                      border: Border.all(
+                        color: ac.border,
+                        width: MaoLine.width,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.system_update_alt_rounded,
+                                color: ac.accent, size: 20),
+                            const SizedBox(width: 8),
+                            Text('版本与更新',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: MaoType.h3,
+                                    color: ac.textPrimary)),
+                            const Spacer(),
+                            Text(
+                              kAppVersion,
+                              style: MaoType.microStyle.copyWith(
+                                color: ac.textSecondary,
+                                fontFeatures: MaoType.tabular,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _updateStatusText ?? '应用启动后将在空闲时静默检查新版本（非强制）。',
+                          style: TextStyle(
+                            fontSize: MaoType.body,
+                            color: ac.textSecondary,
+                            height: 1.45,
+                          ),
+                        ),
+                        if (_ignoredUpdateVersion != null &&
+                            _ignoredUpdateVersion!.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '已忽略版本：v$_ignoredUpdateVersion',
+                                  style: MaoType.captionStyle
+                                      .copyWith(color: ac.textSecondary),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () async {
+                                  final messenger =
+                                      ScaffoldMessenger.of(context);
+                                  await UpdateService.instance
+                                      .clearIgnoredVersion();
+                                  if (!mounted) return;
+                                  setState(() {
+                                    _ignoredUpdateVersion = null;
+                                    _updateStatusText = null;
+                                  });
+                                  messenger.showSnackBar(
+                                    const SnackBar(
+                                        content: Text('已恢复该版本的更新提醒')),
+                                  );
+                                },
+                                style: TextButton.styleFrom(
+                                  minimumSize: const Size(0, 44),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10),
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                child: Text(
+                                  '取消忽略',
+                                  style: MaoType.captionStyle.copyWith(
+                                    color: ac.accent,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              icon: _checkingUpdate
+                                  ? SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.8,
+                                        color: ac.accent,
+                                      ),
+                                    )
+                                  : const Icon(Icons.refresh_rounded, size: 16),
+                              label: Text(_checkingUpdate ? '检查中…' : '检查更新'),
+                              onPressed:
+                                  _checkingUpdate ? null : _handleCheckUpdate,
+                            ),
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.open_in_new_rounded,
+                                  size: 15),
+                              label: const Text('打开官网'),
+                              onPressed: () async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                const siteUrl = AppUpdateInfo.defaultWebsiteUrl;
+                                final ok = await UpdateService.instance
+                                    .openUpdateUrl(siteUrl);
+                                if (!ok) {
+                                  await Clipboard.setData(
+                                      const ClipboardData(text: siteUrl));
+                                  messenger.showSnackBar(
+                                    const SnackBar(
+                                        content: Text('已复制官网地址，请在浏览器中打开')),
+                                  );
+                                }
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 24),
+
                   // 使用说明
                   Container(
                     padding: const EdgeInsets.all(16),
@@ -3938,10 +4138,12 @@ class _TaggingDialogState extends State<_TaggingDialog> {
                           failed ? Icons.warning_amber : Icons.label_outline,
                           size: 16,
                           color: failed ? ac.danger : ac.accent),
-                      title: Text(q.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: MaoType.caption)),
+                      title: MathTextRenderer.buildText(
+                        q.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: MaoType.caption),
+                      ),
                       trailing: Text(kp,
                           style: TextStyle(
                               fontSize: MaoType.body,

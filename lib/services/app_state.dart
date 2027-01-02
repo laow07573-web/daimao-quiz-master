@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import '../utils/image_occlusion.dart';
+import '../utils/option_shuffler.dart';
 import '../utils/subjective_grader.dart';
 import 'package:http/http.dart' as http;
 import '../models/question.dart';
@@ -391,12 +393,36 @@ class AppState extends ChangeNotifier {
   QuizOrderMode _quizOrderMode = QuizOrderMode.smart;
   QuizOrderMode get quizOrderMode => _quizOrderMode;
 
+  bool _shuffleOptions = false;
+  bool get shuffleOptions => _shuffleOptions;
+
+  int? _optionShuffleSeed;
+  bool get isOptionShuffleActive => _optionShuffleSeed != null;
+  final Map<String, OptionShuffleMap> _optionShuffleCache = {};
+
+  OptionShuffleMap? optionShuffleFor(Question question) {
+    final seed = _optionShuffleSeed;
+    if (seed == null) return null;
+    final key =
+        '$seed:${question.id ?? identityHashCode(question)}:${question.options.length}';
+    return _optionShuffleCache.putIfAbsent(
+      key,
+      () => OptionShuffler.buildForQuestion(question, seed: seed),
+    );
+  }
+
   Future<void> setQuizOrderMode(QuizOrderMode mode) async {
     _quizOrderMode = mode;
     await _db.setSetting(
       'quiz_order_mode',
       mode == QuizOrderMode.original ? 'original' : 'smart',
     );
+    notifyListeners();
+  }
+
+  Future<void> setShuffleOptions(bool enabled) async {
+    _shuffleOptions = enabled;
+    await _db.setSetting('quiz_shuffle_options', enabled ? '1' : '0');
     notifyListeners();
   }
   bool get hasPrevious => _currentQuestionIndex > 0;
@@ -1479,6 +1505,8 @@ class AppState extends ChangeNotifier {
     _quizOrderMode = orderModeRaw == 'original'
         ? QuizOrderMode.original
         : QuizOrderMode.smart;
+    _shuffleOptions =
+        (await _db.getSetting('quiz_shuffle_options') ?? '0') == '1';
     _initAIService();
     _settingsReloadRevision++;
     notifyListeners();
@@ -1870,6 +1898,7 @@ class AppState extends ChangeNotifier {
       }
     }
     _quizService.replaceQuestionById(updatedQuestion);
+    _optionShuffleCache.clear();
     notifyListeners();
     if (resetRecords) await bumpStatsRevision();
   }
@@ -2258,6 +2287,7 @@ class AppState extends ChangeNotifier {
     QuizOrderMode? orderMode,
     Set<String>? questionTypes,
     List<int>? bankIds,
+    bool? shuffleOptions,
   }) async {
     final targetBankIds = (bankIds != null && bankIds.isNotEmpty)
         ? bankIds
@@ -2271,6 +2301,10 @@ class AppState extends ChangeNotifier {
 
     final effectiveOrder =
         orderMode ?? (_noShuffle ? QuizOrderMode.original : _quizOrderMode);
+    final effectiveShuffle = shuffleOptions ?? _shuffleOptions;
+    _optionShuffleCache.clear();
+    _optionShuffleSeed =
+        effectiveShuffle ? (Random().nextInt(0x7FFFFFFE) + 1) : null;
     await _quizService.startQuiz(
       bankIds: targetBankIds,
       mode: targetBankIds.length > 1 ? 'mixed' : 'single',
@@ -2303,6 +2337,14 @@ class AppState extends ChangeNotifier {
       notifyListeners();
       return false;
     }
+    if (persistSession &&
+        _currentSession?.id != null &&
+        _optionShuffleSeed != null) {
+      await _db.setSetting(
+        'session_shuffle_seed_${_currentSession!.id}',
+        '$_optionShuffleSeed',
+      );
+    }
 
     notifyListeners();
     return true;
@@ -2325,6 +2367,8 @@ class AppState extends ChangeNotifier {
     _sequentialFrom = null;
     _sequentialTo = null;
     _sequentialOrdinals = null;
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
   }
 
   // ======================== 循序渐进（v1.30）========================
@@ -2426,6 +2470,8 @@ class AppState extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
     _skipFSRS = false;
 
     final ordinalById = <int, int>{
@@ -3753,7 +3799,13 @@ class AppState extends ChangeNotifier {
   /// 放弃当前会话（练习退出/未作答退出）：不保存记录、不产生幽灵会话
   Future<void> abortSession() async {
     _skipFSRS = false;
+    final sid = _currentSession?.id;
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
     await _quizService.abortSession();
+    if (sid != null) {
+      await _db.deleteSetting('session_shuffle_seed_$sid');
+    }
     _currentSession = null;
     _quizQuestions = [];
     _clearQuestionContext();
@@ -3768,6 +3820,8 @@ class AppState extends ChangeNotifier {
   /// 作答记录已逐题落库，下次继续时不丢进度
   Future<void> pauseSession() async {
     _skipFSRS = false;
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
     await _quizService.pauseSession();
     _quizService.reset();
     _currentSession = null;
@@ -3797,6 +3851,9 @@ class AppState extends ChangeNotifier {
     if (questions.isEmpty) return false;
     final records = await _db.getAnswerRecordsBySession(session.id!);
 
+    final rawSeed = await _db.getSetting('session_shuffle_seed_${session.id}');
+    _optionShuffleCache.clear();
+    _optionShuffleSeed = int.tryParse(rawSeed ?? '');
     _skipFSRS = false;
     _quizService.loadQuiz(questions: questions, session: session);
     _quizQuestions = await _withImages(questions);
@@ -3978,6 +4035,8 @@ class AppState extends ChangeNotifier {
     _sequentialOrdinals = retainedOrdinals;
     if (_quizQuestions.isEmpty) {
       _currentSession = null;
+      _optionShuffleSeed = null;
+      _optionShuffleCache.clear();
       _currentQuestionIndex = 0;
       _lastAnswerRecord = null;
       _currentAnalysis = null;
@@ -4049,7 +4108,13 @@ class AppState extends ChangeNotifier {
     _resumedAnsweredQids.clear();
     final skippedCount = _skippedIndices.length;
     _skippedIndices.clear();
+    final sid = _currentSession?.id;
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
     _currentSession = await _quizService.endSession(skippedCount: skippedCount);
+    if (sid != null) {
+      await _db.deleteSetting('session_shuffle_seed_$sid');
+    }
     _quizService.reset();
     // v1.0.2: 答题完成后续排明天提醒；不阻塞结算页转场动画（MethodChannel + 时区库较慢）
     unawaited(
@@ -4127,6 +4192,8 @@ class AppState extends ChangeNotifier {
     // 复习范围与错题本展示口径一致；同时保持 A3/A4 复合材料题成簇不打散。
     final selectedQuestions = QuizService.clusterCompoundQuestions(questions);
     _skipFSRS = false;
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
     _analysisLoading = false;
     _sequentialBankId = null;
     _sequentialFrom = null;
@@ -4182,6 +4249,8 @@ class AppState extends ChangeNotifier {
       return;
     }
     _skipFSRS = false;
+    _optionShuffleSeed = null;
+    _optionShuffleCache.clear();
     final picked = List<Question>.of(questions);
     if (shuffle) picked.shuffle();
     final ordered = QuizService.clusterCompoundQuestions(picked);

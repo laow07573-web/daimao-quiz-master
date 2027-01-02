@@ -214,6 +214,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
             String selectedKey,
             int questionCount,
             QuizOrderMode orderMode,
+            bool shuffleOptions,
             int statsRev,
           })>(
         selector: (_, s) => (
@@ -226,6 +227,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
           selectedKey: s.selectedBankIds.join(','),
           questionCount: s.selectedQuestionCount,
           orderMode: s.quizOrderMode,
+          shuffleOptions: s.shuffleOptions,
           statsRev: s.statsRevision,
         ),
         builder: (context, _, __) {
@@ -364,7 +366,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
                           label: '定向爆破',
                           trailingMeta: appState.selectedBankIds.isEmpty
                               ? '未选题库'
-                              : '${appState.selectedBankIds.length}库 · ${appState.selectedQuestionCount >= kQuestionCountAll ? '全部' : '${appState.selectedQuestionCount}题'} · ${appState.quizOrderMode == QuizOrderMode.original ? '原题库顺序' : '智能排序'}',
+                              : '${appState.selectedBankIds.length}库 · ${appState.selectedQuestionCount >= kQuestionCountAll ? '全部' : '${appState.selectedQuestionCount}题'} · ${appState.quizOrderMode == QuizOrderMode.original ? '原题库顺序' : '智能排序'}${appState.shuffleOptions ? ' · 乱序' : ''}',
                           iconColor: ac.accent,
                           onTap: appState.selectedBankIds.isEmpty
                               ? () {
@@ -488,19 +490,26 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
       maxWidth: kSheetMaxWidth,
       child: _StartQuizSheet(
         appState: appState,
-        onStart: (mode, count, orderMode, questionTypes) {
+        onStart: (mode, count, orderMode, questionTypes, shuffleOptions) {
           appState.setQuestionCount(count);
           unawaited(appState.setQuizOrderMode(orderMode));
+          unawaited(appState.setShuffleOptions(shuffleOptions));
           switch (mode) {
             case _StartMode.quiz:
               _startQuiz(appState,
-                  orderMode: orderMode, questionTypes: questionTypes);
+                  orderMode: orderMode,
+                  questionTypes: questionTypes,
+                  shuffleOptions: shuffleOptions);
             case _StartMode.practice:
               _startPractice(appState,
-                  orderMode: orderMode, questionTypes: questionTypes);
+                  orderMode: orderMode,
+                  questionTypes: questionTypes,
+                  shuffleOptions: shuffleOptions);
             case _StartMode.memorize:
               _startMemorize(appState,
-                  orderMode: orderMode, questionTypes: questionTypes);
+                  orderMode: orderMode,
+                  questionTypes: questionTypes,
+                  shuffleOptions: shuffleOptions);
           }
         },
       ),
@@ -511,11 +520,13 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
     AppState appState, {
     required QuizOrderMode orderMode,
     Set<String>? questionTypes,
+    required bool shuffleOptions,
   }) async {
     if (_vacationBlocked(appState)) return;
     await appState.startQuiz(
       orderMode: orderMode,
       questionTypes: questionTypes,
+      shuffleOptions: shuffleOptions,
     );
     if (!mounted) return;
     if (appState.quizQuestions.isEmpty) {
@@ -532,6 +543,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
     AppState appState, {
     required QuizOrderMode orderMode,
     Set<String>? questionTypes,
+    required bool shuffleOptions,
   }) async {
     if (_vacationBlocked(appState)) return;
     if (appState.selectedBankIds.isEmpty) {
@@ -551,6 +563,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
       persistSession: false,
       orderMode: orderMode,
       questionTypes: questionTypes,
+      shuffleOptions: shuffleOptions,
     );
     if (!mounted) return;
     if (appState.quizQuestions.isEmpty) {
@@ -567,6 +580,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
     AppState appState, {
     required QuizOrderMode orderMode,
     Set<String>? questionTypes,
+    required bool shuffleOptions,
   }) async {
     if (_vacationBlocked(appState)) return;
     if (appState.selectedBankIds.isEmpty) {
@@ -586,6 +600,7 @@ class _QuickStartScreenState extends State<QuickStartScreen> {
       persistSession: false,
       orderMode: orderMode,
       questionTypes: questionTypes,
+      shuffleOptions: shuffleOptions,
     );
     if (!mounted) return;
     if (appState.quizQuestions.isEmpty) {
@@ -748,6 +763,7 @@ class _StartQuizSheet extends StatefulWidget {
     int count,
     QuizOrderMode orderMode,
     Set<String>? questionTypes,
+    bool shuffleOptions,
   ) onStart;
 
   @override
@@ -770,6 +786,7 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
 
   late int _count = widget.appState.selectedQuestionCount;
   late QuizOrderMode _orderMode = widget.appState.quizOrderMode;
+  late bool _shuffleOptions = widget.appState.shuffleOptions;
   bool _custom = false;
   _StartMode _mode = _StartMode.quiz;
   final Set<String> _selectedTypes = {};
@@ -930,6 +947,8 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
                 ),
               ],
             ),
+            const SizedBox(height: MaoSpace.xs + 2),
+            _shuffleOptionsCard(),
             const SizedBox(height: MaoSpace.md),
             Text('刷题模式',
                 style: MaoType.captionStyle.copyWith(color: ac.textSecondary)),
@@ -959,12 +978,94 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
                       ? null
                       : Set<String>.from(_selectedTypes);
                   Navigator.of(context).pop();
-                  widget.onStart(_mode, count, _orderMode, types);
+                  widget.onStart(
+                    _mode,
+                    count,
+                    _orderMode,
+                    types,
+                    _shuffleOptions,
+                  );
                 },
               ),
             ),
           ],
         );
+  }
+
+  Widget _shuffleOptionsCard() {
+    final ac = AppThemeColors.of(context);
+    final selected = _shuffleOptions;
+    final cardRadius =
+        ac.isTelemetry ? BorderRadius.circular(14) : MaoRadius.controlBorder;
+    return MaoPressScale(
+      scale: 0.985,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: cardRadius,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => setState(() => _shuffleOptions = !_shuffleOptions),
+          borderRadius: cardRadius,
+          child: AnimatedContainer(
+            duration: MaoMotion.effective(context, MaoMotion.stateChange),
+            curve: MaoMotion.standard,
+            padding: const EdgeInsets.symmetric(
+              horizontal: MaoSpace.sm,
+              vertical: MaoSpace.xs + 2,
+            ),
+            decoration: BoxDecoration(
+              color: selected ? ac.accentSoft : ac.surfaceAlt,
+              borderRadius: cardRadius,
+              border: Border.all(
+                color: selected ? ac.accent : ac.border,
+                width: MaoLine.width,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.shuffle_rounded,
+                  size: 17,
+                  color: selected ? ac.accent : ac.textSecondary,
+                ),
+                const SizedBox(width: MaoSpace.sm),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '打乱选项排序',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: MaoType.bodyStyle.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: selected ? ac.accent : ac.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        '随机打乱单选/多选题选项位置，防背字母',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: MaoType.microStyle
+                            .copyWith(color: ac.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: MaoSpace.xs),
+                Switch.adaptive(
+                  value: selected,
+                  activeColor: ac.accent,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onChanged: (v) => setState(() => _shuffleOptions = v),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _orderButton({
@@ -1049,9 +1150,13 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
   Widget _modeRow(_StartMode mode, IconData icon, String label, String desc) {
     final ac = AppThemeColors.of(context);
     final selected = _mode == mode;
+    final rowRadius =
+        ac.isTelemetry ? BorderRadius.circular(10) : MaoRadius.smallBorder;
+    final checkRadius =
+        ac.isTelemetry ? BorderRadius.circular(4) : MaoRadius.chipBorder;
     return InkWell(
       onTap: () => setState(() => _mode = mode),
-      borderRadius: MaoRadius.smallBorder,
+      borderRadius: rowRadius,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: MaoSpace.xs),
         child: Row(
@@ -1065,7 +1170,7 @@ class _StartQuizSheetState extends State<_StartQuizSheet> {
                   color: selected ? ac.accent : ac.border,
                   width: 1.2,
                 ),
-                borderRadius: MaoRadius.chipBorder,
+                borderRadius: checkRadius,
               ),
               child: selected
                   ? Icon(Icons.check_rounded, size: 12, color: ac.onAccent)

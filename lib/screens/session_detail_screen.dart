@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/quiz_session.dart';
 import '../services/app_state.dart';
+import '../utils/math_text_renderer.dart';
 import '../utils/responsive.dart';
 import '../utils/text_direction_helper.dart';
 
@@ -249,7 +250,7 @@ class _RecordTile extends StatelessWidget {
                   tone: isCorrect ? MJTagTone.success : MJTagTone.danger),
               const SizedBox(width: MaoSpace.xs),
               Expanded(
-                child: Text(
+                child: MathTextRenderer.buildText(
                   title,
                   textDirection: detectTextDirection(title),
                   maxLines: 3,
@@ -261,13 +262,13 @@ class _RecordTile extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          Text(
+          MathTextRenderer.buildText(
             '你的答案：${userAnswer.isEmpty ? '（未作答）' : userAnswer}',
             textDirection: detectTextDirection(userAnswer),
             style: TextStyle(fontSize: MaoType.body, color: ac.textSecondary),
           ),
           if (correctAnswer.isNotEmpty)
-            Text(
+            MathTextRenderer.buildText(
               '正确答案：$correctAnswer',
               textDirection: detectTextDirection(correctAnswer),
               style: TextStyle(

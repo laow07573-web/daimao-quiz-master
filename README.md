@@ -152,7 +152,7 @@
 在 Windows PowerShell 中计算已下载文件的哈希（将文件名替换为实际版本）：
 
 ```powershell
-Get-FileHash .\MaoJuan-v2.0.2-windows-setup.exe -Algorithm SHA256
+Get-FileHash .\MaoJuan-v2.0.3-windows-setup.exe -Algorithm SHA256
 ```
 
 将输出的 `Hash` 与同版本 `SHA256SUMS.txt` 中对应行逐字核对，一致即确认文件完整未被篡改。Android 端可使用任意本地哈希校验工具比对 `-android-arm64.apk` 对应行。
@@ -188,7 +188,7 @@ Get-FileHash .\MaoJuan-v2.0.2-windows-setup.exe -Algorithm SHA256
 | **本地数据存储** | 全量数据存放在本机 SQLite（schema v13，外键级联 + 索引优化 + 事务一致性），无账号、无遥测、无云端上传 |
 | **密钥与备份加密** | API Key（含独立视觉模型 Key）均经 AES-256-GCM 加密，Android 优先接入系统 Keystore；默认备份自动剥离全部 Key，勾选含 Key 导出时强制使用口令整包加密 |
 | **防篡改与混淆** | 正式包开启代码混淆与发布签名校验，阻止二次打包篡改 |
-| **自动化验证** | **1112 项自动化测试**覆盖判题引擎、多模态双阶段管线、DOCX/OMML 图文与 PDF 栅格图区检测、多通道在线解析、公式等价、RTL 排版、14 题模板往返、Markdown / Obsidian 导出、FSRS、局域网同步与零卡顿动效回归，每次推送由 [GitHub Actions](https://github.com/laow07573-web/daimao-quiz-master/actions) 自动执行 |
+| **自动化验证** | **1132 项自动化测试**覆盖判题引擎、选项乱序映射、应用内更新校验、多行 LaTeX / 公式渲染与 JSON 转义修复、多模态双阶段管线、DOCX/OMML 图文与 PDF 栅格图区检测、多通道在线解析、RTL 排版、14 题模板往返、Markdown / Obsidian 导出、FSRS、局域网同步与零卡顿动效回归，每次推送由 [GitHub Actions](https://github.com/laow07573-web/daimao-quiz-master/actions) 自动执行 |
 
 **技术栈**：Flutter 3.24 · Dart 3.5 · SQLite (`sqflite`) · Provider · FSRS-5 · AES-256-GCM · ML Kit OCR · Wintab · UDP 局域网发现
 
@@ -200,13 +200,13 @@ Get-FileHash .\MaoJuan-v2.0.2-windows-setup.exe -Algorithm SHA256
 ```bash
 flutter pub get
 flutter analyze --no-fatal-infos   # 应输出 0 error / 0 warning
-flutter test                       # 全量测试（共 1112 项）
+flutter test                       # 全量测试（共 1132 项）
 flutter build apk --release --obfuscate --split-debug-info=build/symbols
 flutter build windows --release
 ```
 
 - **Windows 完整门禁脚本**：推荐使用 `powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1`，它会自动隔离临时 `LOCALAPPDATA` 测试库并在结束后清理，避免旧测试库残留引发误报。
-- **版本号单一来源**：以 `pubspec.yaml` 的 `version:` 字段（当前 `2.0.2+24`）为唯一来源，正式构建通过 `--dart-define=APP_VERSION=v<版本>.<构建号>` 注入，并由 `test/version_single_source_test.dart` 自动校验一致性。
+- **版本号单一来源**：以 `pubspec.yaml` 的 `version:` 字段（当前 `2.0.3+25`）为唯一来源，正式构建通过 `--dart-define=APP_VERSION=v<版本>.<构建号>` 注入，并由 `test/version_single_source_test.dart` 自动校验一致性。
 - **签名与密钥安全**：`android/key.properties`、`**/*.jks`、`**/*.keystore` 均已排除在 `.gitignore` 外，永不入库，请自行生成并离线备份。
 
 #### 版本演进历程
@@ -216,6 +216,7 @@ flutter build windows --release
 - **2026.12（v2.0.0）** — 推出多模态作答判分与独立视觉模型、高数公式键盘与复杂矩阵防误判、Markdown 侧滑笔记与 Obsidian 导出、10 大原生题型与 19 题试验库、近 24h 错题速刷、RTL 自动排版、局域网 `SYNC-E01~E13` 错误码与 3×3 视觉系统
 - **2026.12（v2.0.1）** — 完成全量代码审查（P0–P3）修复、Windows 桌面端与平板端原生体验升级，以及 **Mao Motion 4.0–4.2** 全链路零卡顿动效与高刷优化
 - **2026.12（v2.0.2）** — 重构多通道在线解析（根治 `HTTP 550`），补齐 DOCX 内嵌图片提取、透明公式白底合成与 OMML 公式转换，重构 PDF 矢量图防腰斩检测、跨题防串图归属、混排公式质量预警与「标准提取 / 整页视觉 / 在线 OCR」模式切换，并完成双组安全与边界代码审查修复
+- **2027.01（v2.0.3）** — 发起刷题新增「打乱选项排序」防背字母开关与字母映射提示；彻底修复 AI 解析及全端 12 处页面的多行 LaTeX / 数学符号 / MiSans 缺字乱码与 JSON 反斜杠吞字；新增三源容灾的应用内非强制更新检测弹窗（「忽略此版本」+ 设置页手动检查）并完成代码与美术双审查修复
 
 </details>
 

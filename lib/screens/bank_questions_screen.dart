@@ -7,8 +7,11 @@ import '../models/question_bank.dart';
 import '../services/app_state.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import '../utils/math_text_renderer.dart';
+import '../utils/question_image_tokens.dart';
 import '../utils/responsive.dart';
 import '../utils/text_direction_helper.dart';
+import '../widgets/ai_response_widget.dart';
 import '../widgets/guide/guide_anchor.dart';
 import '../widgets/guide/guide_steps.dart';
 import '../widgets/kit/mj_kit.dart';
@@ -449,8 +452,8 @@ class _QuestionCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const SizedBox(height: 4),
-                Text(
-                  question.title,
+                MathTextRenderer.buildText(
+                  stripImageTokens(question.title),
                   textDirection: detectTextDirection(question.title),
                   maxLines: expanded ? null : 3,
                   overflow:
@@ -491,29 +494,43 @@ class _QuestionCard extends StatelessWidget {
                         for (final opt in question.options)
                           Padding(
                             padding: const EdgeInsets.only(top: 2),
-                            child: Text(opt,
-                                textDirection: detectTextDirection(opt),
-                                style: TextStyle(
-                                    fontSize: MaoType.body,
-                                    color: ac.textSecondary)),
+                            child: MathTextRenderer.buildText(
+                              stripImageTokens(opt),
+                              textDirection: detectTextDirection(opt),
+                              style: TextStyle(
+                                  fontSize: MaoType.body,
+                                  color: ac.textSecondary),
+                            ),
                           ),
                       ],
                       const SizedBox(height: 6),
-                      Text('答案：${question.correctAnswer}',
-                          textDirection:
-                              detectTextDirection(question.correctAnswer),
-                          style: TextStyle(
-                              fontSize: MaoType.body,
-                              fontWeight: FontWeight.w600,
-                              color: ac.textPrimary)),
+                      MathTextRenderer.buildText(
+                        '答案：${question.correctAnswer}',
+                        textDirection:
+                            detectTextDirection(question.correctAnswer),
+                        style: TextStyle(
+                            fontSize: MaoType.body,
+                            fontWeight: FontWeight.w600,
+                            color: ac.textPrimary),
+                      ),
                       if (analysis.isNotEmpty) ...[
                         const SizedBox(height: 4),
-                        Text('解析：$analysis',
-                            textDirection: detectTextDirection(analysis),
-                            style: TextStyle(
-                                fontSize: MaoType.body,
-                                height: 1.45,
-                                color: ac.textSecondary)),
+                        Builder(builder: (_) {
+                          final cleaned = stripImageTokens(analysis).trimLeft();
+                          final startsBlock = cleaned.startsWith('#') ||
+                              cleaned.startsWith('```') ||
+                              cleaned.startsWith('|') ||
+                              cleaned.startsWith(r'\[') ||
+                              cleaned.startsWith(r'$$') ||
+                              cleaned.startsWith(r'\begin{');
+                          return AiResponseWidget(
+                            text: startsBlock
+                                ? '**解析：**\n$cleaned'
+                                : '**解析：**$cleaned',
+                            fontSize: MaoType.body,
+                            color: ac.textSecondary,
+                          );
+                        }),
                       ],
                     ],
                   ),

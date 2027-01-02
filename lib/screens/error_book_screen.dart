@@ -15,6 +15,7 @@ import '../utils/app_constants.dart';
 import '../utils/cloze_parser.dart';
 import '../utils/design_tokens.dart';
 import '../utils/format_utils.dart';
+import '../utils/math_text_renderer.dart';
 import '../utils/question_image_tokens.dart';
 import '../utils/responsive.dart';
 import '../utils/text_direction_helper.dart';
@@ -609,7 +610,7 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
+                              MathTextRenderer.buildText(
                                 '${i + 1}. ${ClozeParser.stripSyntax(stripImageTokens(q.title))}',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
@@ -1039,11 +1040,13 @@ class _ErrorBookScreenState extends State<ErrorBookScreen> {
                           }
                         }),
                         controlAffinity: ListTileControlAffinity.leading,
-                        title: Text(it.question.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: MaoType.bodyStyle
-                                .copyWith(color: ac.textPrimary)),
+                        title: MathTextRenderer.buildText(
+                          stripImageTokens(it.question.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: MaoType.bodyStyle
+                              .copyWith(color: ac.textPrimary),
+                        ),
                         subtitle: Text(questionStatLine(it),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -2766,7 +2769,7 @@ class _ErrorQuestionTile extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Expanded(
-                              child: Text(
+                              child: MathTextRenderer.buildText(
                                 cleanTitle,
                                 textDirection: detectTextDirection(cleanTitle),
                                 maxLines: expanded ? null : 2,
@@ -2830,7 +2833,7 @@ class _ErrorQuestionTile extends StatelessWidget {
                               color: ac.surface,
                               border: Border.all(color: ac.border),
                             ),
-                            child: Text(
+                            child: MathTextRenderer.buildText(
                               '材料：${stripImageTokens(q.material!)}',
                               style: MaoType.captionStyle
                                   .copyWith(color: ac.textSecondary),
@@ -2841,7 +2844,7 @@ class _ErrorQuestionTile extends StatelessWidget {
                           for (var i = 0; i < q.options.length; i++)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 3),
-                              child: Text(
+                              child: MathTextRenderer.buildText(
                                 '${String.fromCharCode(65 + i)}. ${stripImageTokens(q.options[i])}',
                                 style: MaoType.captionStyle.copyWith(
                                   color: q.correctAnswer
@@ -2865,7 +2868,7 @@ class _ErrorQuestionTile extends StatelessWidget {
                             const MJTag('答案', tone: MJTagTone.success),
                             const SizedBox(width: 8),
                             Expanded(
-                              child: Text(
+                              child: MathTextRenderer.buildText(
                                 q.correctAnswer.isEmpty
                                     ? '（未填写）'
                                     : q.correctAnswer,
@@ -2880,10 +2883,10 @@ class _ErrorQuestionTile extends StatelessWidget {
                         if (q.analysis != null &&
                             q.analysis!.trim().isNotEmpty) ...[
                           const SizedBox(height: 6),
-                          Text(
-                            stripImageTokens(q.analysis!),
-                            style: MaoType.captionStyle
-                                .copyWith(color: ac.textSecondary),
+                          AiResponseWidget(
+                            text: stripImageTokens(q.analysis!),
+                            fontSize: MaoType.caption,
+                            color: ac.textSecondary,
                           ),
                         ],
                         const SizedBox(height: MaoSpace.sm),

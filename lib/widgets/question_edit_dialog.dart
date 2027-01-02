@@ -3,6 +3,8 @@ import '../models/question.dart';
 import '../models/question_image.dart';
 import '../services/theme_service.dart';
 import '../utils/design_tokens.dart';
+import '../utils/math_text_renderer.dart';
+import '../utils/question_image_tokens.dart';
 
 /// 编辑对话框的保存结果（v1.30：补上解析、题型与「重置记录」）。
 class QuestionEditResult {
@@ -131,8 +133,8 @@ class _QuestionEditDialogState extends State<QuestionEditDialog> {
             ),
             if (hasOptions) ...[
               const SizedBox(height: 6),
-              Text(
-                '选项（此项不可在此编辑）：${widget.question.options.join(' / ')}',
+              MathTextRenderer.buildText(
+                '选项（此项不可在此编辑）：${widget.question.options.map(stripImageTokens).join(' / ')}',
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
                 style: MaoType.captionStyle.copyWith(color: ac.textSecondary),

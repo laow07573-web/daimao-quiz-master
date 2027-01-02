@@ -20,10 +20,12 @@ import '../services/theme_service.dart';
 import '../utils/draft_image_exporter.dart';
 import '../utils/format_utils.dart';
 import '../utils/math_text_renderer.dart';
+import '../utils/option_shuffler.dart';
 import '../utils/text_direction_helper.dart';
 import '../widgets/kit/mj_kit.dart';
 import '../utils/subjective_grader.dart';
 import '../widgets/quiz/quiz_question_card.dart';
+import '../widgets/quiz/shuffle_mapping_note.dart';
 import '../widgets/quiz/cloze_card_panel.dart';
 import '../widgets/quiz/compound_material_panel.dart';
 import '../widgets/quiz/image_occlusion_panel.dart';
@@ -1307,9 +1309,13 @@ class _QuizScreenState extends State<QuizScreen>
         _submitCalcAnswer(appState);
       case 'multi_choice':
         if (_selectedOptions.isEmpty) return;
+        final shuffle = appState.optionShuffleFor(q);
         final answer = _selectedOptions.toList()..sort();
         _selectedOptions.clear();
-        _handleSubmitAnswer(appState, answer.join(','));
+        final canonical = shuffle != null
+            ? shuffle.displayAnswerToOriginal(answer.join(','), isMulti: true)
+            : answer.join(',');
+        _handleSubmitAnswer(appState, canonical);
       case 'ming_jie' || 'jian_da' || 'jie_da':
         _submitTextAnswer(appState);
     }
@@ -1481,24 +1487,34 @@ class _QuizScreenState extends State<QuizScreen>
       );
     }
     final isTF = question.questionType == 'true_false';
+    final shuffle = isTF ? null : appState.optionShuffleFor(question);
+    final displayOptions =
+        (!isTF && shuffle != null) ? shuffle.applyOptions(options) : options;
     final correctSet = isTF
         ? {
             QuizService.normalizeTrueFalse(question.correctAnswer) ??
                 question.correctAnswer.trim()
           }
         : question.questionType == 'multi_choice'
-            ? normalizeChoiceAnswer(question.correctAnswer)
+            ? (shuffle != null
+                    ? shuffle.originalAnswerToDisplay(question.correctAnswer,
+                        isMulti: true)
+                    : normalizeChoiceAnswer(question.correctAnswer))
                 .split(',')
                 .map((e) => e.trim().toUpperCase())
                 .where((e) => e.isNotEmpty)
                 .toSet()
             : {
-                normalizeChoiceAnswer(question.correctAnswer)
+                (shuffle != null
+                        ? shuffle.originalAnswerToDisplay(
+                            question.correctAnswer,
+                            isMulti: false)
+                        : normalizeChoiceAnswer(question.correctAnswer))
                     .toUpperCase()
                     .trim()
               };
     return Column(
-        children: List.generate(options.length, (i) {
+        children: List.generate(displayOptions.length, (i) {
       final label = question.questionType == 'true_false'
           ? (i == 0 ? '对' : '错')
           : String.fromCharCode(65 + i);
@@ -1506,7 +1522,7 @@ class _QuizScreenState extends State<QuizScreen>
           question.questionType == 'true_false' ? (i == 0 ? '对' : '错') : label);
       return QuizOptionRow(
         label: label,
-        text: options[i],
+        text: displayOptions[i],
         images: question.images,
         selected: false,
         // 正确项绿勾高亮，其余按答后弱化样式（surfaceAlt 底 + 灰字）衬托
@@ -1543,26 +1559,37 @@ class _QuizScreenState extends State<QuizScreen>
   }) {
     final options = question.options;
     final isMulti = question.questionType == 'multi_choice';
-    final correctNorm = normalizeChoiceAnswer(question.correctAnswer)
-        .toUpperCase()
-        .trim();
+    final shuffle = appState.optionShuffleFor(question);
+    final displayOptions =
+        shuffle != null ? shuffle.applyOptions(options) : options;
+    final correctDisplay = shuffle != null
+        ? shuffle.originalAnswerToDisplay(question.correctAnswer,
+            isMulti: isMulti)
+        : normalizeChoiceAnswer(question.correctAnswer);
+    final correctNorm = correctDisplay.toUpperCase().trim();
     final correctAnswers = isMulti
         ? correctNorm.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
         : {correctNorm};
     final lastRecord = appState.lastAnswerRecord;
     final userRaw = lastRecord?.userAnswer ?? '';
-    final userNorm = normalizeChoiceAnswer(userRaw).toUpperCase().trim();
+    final userDisplay = shuffle != null
+        ? shuffle.originalAnswerToDisplay(userRaw, isMulti: isMulti)
+        : normalizeChoiceAnswer(userRaw);
+    final userNorm = userDisplay.toUpperCase().trim();
     final userAnswers = isMulti
         ? userNorm.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet()
         : {userNorm};
-    final practiceAnswer =
+    final practiceCanonical =
         _practiceAnswersMap[appState.currentQuestionIndex] ?? '';
+    final practiceAnswer = (shuffle != null && practiceCanonical.isNotEmpty)
+        ? shuffle.originalAnswerToDisplay(practiceCanonical, isMulti: isMulti)
+        : practiceCanonical;
     final practiceSel = isMulti
         ? practiceAnswer.split(',').where((e) => e.isNotEmpty).toSet()
         : {practiceAnswer};
     final qKey = question.id ?? appState.currentQuestionIndex;
 
-    final optionWidgets = options.asMap().entries.map((entry) {
+    final optionWidgets = displayOptions.asMap().entries.map((entry) {
       final idx = entry.key;
       final label = String.fromCharCode(65 + idx);
       final QuizOptionState state;
@@ -1628,7 +1655,13 @@ class _QuizScreenState extends State<QuizScreen>
                     : () {
                         final answer = _selectedOptions.toList()..sort();
                         _selectedOptions.clear();
-                        _handleSubmitAnswer(appState, answer.join(','));
+                        final canonical = shuffle != null
+                            ? shuffle.displayAnswerToOriginal(
+                                answer.join(','),
+                                isMulti: true,
+                              )
+                            : answer.join(',');
+                        _handleSubmitAnswer(appState, canonical);
                       },
               ),
             ),
@@ -1654,70 +1687,19 @@ class _QuizScreenState extends State<QuizScreen>
       return _buildTextAnswerInput(appState, ac, qt);
     }
     final options = question.options;
-    final isMulti = question.questionType == 'multi_choice';
-    final isPractice = widget.quizMode == QuizMode.practice;
-    // 练习模式已选内容（可修改）
-    final practiceAnswer =
-        _practiceAnswersMap[appState.currentQuestionIndex] ?? '';
-    final practiceSel = isMulti
-        ? practiceAnswer.split(',').where((e) => e.isNotEmpty).toSet()
-        : {practiceAnswer};
-
     // P2-5：无选项的单选/多选（AI 解析漏了选项）渲染成空白作答区会让用户
     // 永远无法作答。显性提示 + 就地编辑入口，不渲染任何提交按钮。
     if (options.isEmpty) {
       return _buildMissingOptionsHint(appState, ac);
     }
 
-    final optionWidgets = options.asMap().entries.map((entry) {
-      final int idx = entry.key;
-      final option = entry.value;
-      final label = String.fromCharCode(65 + idx);
-      final selected = isPractice
-          ? practiceSel.contains(label)
-          : _selectedOptions.contains(label);
-
-      return QuizOptionRow(
-        label: label,
-        text: option,
-        images: question.images,
-        selected: selected,
-        onTap: () => _onOptionTap(appState, question, label),
-      );
-    }).toList();
-
-    // v1.0.2 统一重构：练习模式多选点击即存（无确认按钮），正常模式需确认提交
-    if (isMulti && !isPractice) {
-      return Column(
-        children: [
-          _arrangeOptionWidgets(optionWidgets),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              icon: const Icon(Icons.check_circle),
-              label: Text('确认提交 (已选${_selectedOptions.length}项)',
-                  style: const TextStyle(fontSize: MaoType.h3)),
-              style: ElevatedButton.styleFrom(
-                backgroundColor:
-                    _selectedOptions.isEmpty ? ac.surfaceAlt : ac.accent,
-                foregroundColor:
-                    _selectedOptions.isEmpty ? ac.textSecondary : ac.onAccent,
-              ),
-              onPressed: _selectedOptions.isEmpty
-                  ? null
-                  : () {
-                      final answer = _selectedOptions.toList()..sort();
-                      _selectedOptions.clear();
-                      _handleSubmitAnswer(appState, answer.join(','));
-                    },
-            ),
-          ),
-        ],
-      );
-    }
-
-    return _arrangeOptionWidgets(optionWidgets);
+    return _buildUnifiedChoiceOptions(
+      appState,
+      question,
+      ac,
+      isAnswered: false,
+      isPractice: widget.quizMode == QuizMode.practice,
+    );
   }
 
   /// 缺选项题目的兜底：说明原因 + 编辑入口。
@@ -1781,17 +1763,26 @@ class _QuizScreenState extends State<QuizScreen>
     HapticFeedback.selectionClick();
     final isPractice = widget.quizMode == QuizMode.practice;
     final isMulti = question.questionType == 'multi_choice';
+    final shuffle = appState.optionShuffleFor(question);
     if (isPractice) {
-      // v1.0.2 统一重构：练习只记录答案，不提交不判定
+      // v1.0.2 统一重构：练习只记录答案（规范原始字母），不提交不判定
       if (isMulti) {
-        final x = (_practiceAnswersMap[appState.currentQuestionIndex] ?? '')
-            .split(',')
-            .where((e) => e.isNotEmpty)
-            .toSet();
+        final rawCur = _practiceAnswersMap[appState.currentQuestionIndex] ?? '';
+        final displayCur = (shuffle != null && rawCur.isNotEmpty)
+            ? shuffle.originalAnswerToDisplay(rawCur, isMulti: true)
+            : rawCur;
+        final x = displayCur.split(',').where((e) => e.isNotEmpty).toSet();
         x.contains(label) ? x.remove(label) : x.add(label);
-        _recordPracticeAnswer(appState, (x.toList()..sort()).join(','));
+        final displayJoined = (x.toList()..sort()).join(',');
+        final canonical = (shuffle != null && displayJoined.isNotEmpty)
+            ? shuffle.displayAnswerToOriginal(displayJoined, isMulti: true)
+            : displayJoined;
+        _recordPracticeAnswer(appState, canonical);
       } else {
-        _recordPracticeAnswer(appState, label);
+        final canonical = shuffle != null
+            ? shuffle.displayAnswerToOriginal(label, isMulti: false)
+            : label;
+        _recordPracticeAnswer(appState, canonical);
       }
       return;
     }
@@ -1805,7 +1796,10 @@ class _QuizScreenState extends State<QuizScreen>
       });
     } else {
       _selectedOptions.clear();
-      _handleSubmitAnswer(appState, label);
+      final canonical = shuffle != null
+          ? shuffle.displayAnswerToOriginal(label, isMulti: false)
+          : label;
+      _handleSubmitAnswer(appState, canonical);
     }
   }
 
@@ -3144,12 +3138,22 @@ class _QuizScreenState extends State<QuizScreen>
     if (lastRecord == null) return const SizedBox.shrink();
     final correct = question.correctAnswer;
     final user = lastRecord.userAnswer;
-    DebugLogService.instance.logResultFeedback(correct, user ?? 'null');
+    final isChoice = question.questionType == 'single_choice' ||
+        question.questionType == 'multi_choice';
+    final isMulti = question.questionType == 'multi_choice';
+    final shuffle = isChoice ? appState.optionShuffleFor(question) : null;
+    final displayCorrect = (shuffle != null && shuffle.isShuffled)
+        ? shuffle.originalAnswerToDisplay(correct, isMulti: isMulti)
+        : correct;
+    final displayUser = (shuffle != null && shuffle.isShuffled && user != null)
+        ? shuffle.originalAnswerToDisplay(user, isMulti: isMulti)
+        : (user ?? '');
+    DebugLogService.instance.logResultFeedback(displayCorrect, user ?? 'null');
     return _resultSwitch(
       key: ValueKey('feedback-${lastRecord.isCorrect}-$user'),
       child: QuizResultFeedback(
-        correctAnswer: correct,
-        userAnswer: user ?? '',
+        correctAnswer: displayCorrect,
+        userAnswer: displayUser,
         isCorrect: lastRecord.isCorrect,
       ),
     );
@@ -3168,6 +3172,9 @@ class _QuizScreenState extends State<QuizScreen>
   /// 统一解析区：将「本地解析」与「AI 解析」合并为单一入口按钮。
   /// - 优先展示本地解析（0 Token、瞬时打开），卡片底部附「使用 AI 深度解析」轻量升阶入口；
   /// - 无本地解析时，点击「查看解析」直接回退调用 AI 解析。
+  Widget _buildShuffleMappingNote(String hint, AppThemeColors ac) =>
+      ShuffleMappingNote(hint: hint);
+
   Widget _buildUnifiedAnalysisSection(
       AppState appState, Question question, AppThemeColors ac) {
     final localText = question.analysis?.trim() ?? '';
@@ -3238,6 +3245,14 @@ class _QuizScreenState extends State<QuizScreen>
                       ],
                     ),
                     const SizedBox(height: 8),
+                    if (appState.optionShuffleFor(question)?.isShuffled ==
+                        true) ...[
+                      _buildShuffleMappingNote(
+                        appState.optionShuffleFor(question)!.mappingHint(),
+                        ac,
+                      ),
+                      const SizedBox(height: 6),
+                    ],
                     MjRichQuestionText(
                       text: localText,
                       images: question.images,
@@ -3367,6 +3382,13 @@ class _QuizScreenState extends State<QuizScreen>
               ],
             ),
             const SizedBox(height: 10),
+            if (appState.optionShuffleFor(question)?.isShuffled == true) ...[
+              _buildShuffleMappingNote(
+                appState.optionShuffleFor(question)!.mappingHint(),
+                ac,
+              ),
+              const SizedBox(height: 8),
+            ],
             if (appState.currentAnalysis != null) ...[
               // v12 配图：解析里的图随文本段内联（文本仍走原 markdown 渲染）
               MjRichQuestionText(
@@ -3792,6 +3814,11 @@ class _QuizScreenState extends State<QuizScreen>
       if (!mounted) return;
       final acc =
           qs.isNotEmpty ? (correct / qs.length * 100).toStringAsFixed(1) : '0';
+      final optionShuffles = <int, OptionShuffleMap>{
+        for (var i = 0; i < qs.length; i++)
+          if (appState.optionShuffleFor(qs[i])?.isShuffled == true)
+            i: appState.optionShuffleFor(qs[i])!,
+      };
       nav.pushReplacement(
         MaterialPageRoute(
           builder: (_) => PracticeResultScreen(
@@ -3808,6 +3835,7 @@ class _QuizScreenState extends State<QuizScreen>
             answers: _practiceAnswersMap,
             // v1.0.2 七项改进：复盘答题卡
             answerStates: answerStates,
+            optionShuffles: optionShuffles,
           ),
         ),
       );
