@@ -1,0 +1,22 @@
+{
+  "version": "2.0.3",
+  "tag": "v2.0.3",
+  "publishedAt": "2027-01-02",
+  "title": "猫卷 v2.0.3",
+  "notes": [
+    "【新增】",
+    "发起刷题新增「打乱选项排序」开关，支持单选/多选防背字母，自动保留特殊选项原位并在解析/练习结果中标注字母映射",
+    "新增应用内更新检测与非强制更新弹窗（刷题与导入期间绝不打扰，支持「忽略此版本」与设置页手动检查）",
+    "【修复与优化】",
+    "彻底修复 AI 解析多行 \\[...\\]/$$...$$/对齐与矩阵公式乱码、MiSans 字体缺字豆腐块及 LLM 返回 JSON 未双写反斜杠导致的公式吞字",
+    "全端 12 处纯文本题干/选项/解析界面统一升级公式与符号渲染，优化深浅色及 3 套主题视觉细节"
+  ],
+  "releasePageUrl": "https://github.com/laow07573-web/daimao-quiz-master/releases/tag/v2.0.3",
+  "websiteUrl": "https://maojuan.pages.dev/",
+  "downloads": {
+    "androidArm64": "https://laow07573-web.github.io/daimao-quiz-master/downloads/MaoJuan-v2.0.3-android-arm64.apk",
+    "androidUniversal": "https://laow07573-web.github.io/daimao-quiz-master/downloads/MaoJuan-v2.0.3-android-universal.apk",
+    "windowsSetup": "https://laow07573-web.github.io/daimao-quiz-master/downloads/MaoJuan-v2.0.3-windows-setup.exe",
+    "windowsPortable": "https://laow07573-web.github.io/daimao-quiz-master/downloads/MaoJuan-v2.0.3-windows-portable.zip"
+  }
+}

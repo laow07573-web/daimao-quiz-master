@@ -1,0 +1,4 @@
+35cb6489a4cdf45a70351bc2d5a43222b6d0892bda5b1d7f24c026cde8b45864  MaoJuan-v2.0.3-android-arm64.apk
+728b35c8645c7ab17759ab3f52f3ec1bc88a12b6cc716c68e5f33c26d674877e  MaoJuan-v2.0.3-android-universal.apk
+b7f7731df59df54a63a6a129eb788f20bf533543f10ceaad32a00debfc35c759  MaoJuan-v2.0.3-windows-setup.exe
+6b9e79d4d9486cfc5ba48d083666d0595387f5265465915147ca94f720763799  MaoJuan-v2.0.3-windows-portable.zip
